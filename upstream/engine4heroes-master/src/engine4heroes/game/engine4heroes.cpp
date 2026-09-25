@@ -362,11 +362,15 @@ int main( int argc, char ** argv )
                 std::cout << "Parsed OK: " << argv[2] << "\n"
                           << "  dimension=" << map.dimension << " numLevels=" << static_cast<int>( map.numLevels ) << "\n"
                           << "  heroes=" << map.heroes.size() << "\n";
-                for ( const auto & hero : map.heroes )
+                for ( const auto & hero : map.heroes ) {
                     std::cout << "    row=" << hero.row << " col=" << hero.col << " level=" << hero.level << " player=" << static_cast<int>( hero.player )
                               << " class=" << static_cast<int>( hero.mainClass ) << ( hero.randomClass ? "(random)" : "" )
                               << " gender=" << static_cast<int>( hero.gender ) << ( hero.randomGender ? "(random)" : "" )
-                              << " portrait=" << hero.portrait << "  \"" << hero.name << "\"\n";
+                              << " portrait=" << hero.portrait << "  \"" << hero.name << "\"";
+                    for ( size_t i = 0; i < hero.customSkills.size(); ++i )
+                        std::cout << ( i == 0 ? " skills:" : "" ) << " " << static_cast<int>( hero.customSkills[i] );
+                    std::cout << "\n";
+                }
                 std::cout << "  armies=" << map.armies.size() << "\n";
                 {
                     std::map<int, int> creatureIds;
@@ -381,7 +385,16 @@ int main( int argc, char ** argv )
                         const int32_t first = army.creatures.empty() ? -1 : static_cast<int32_t>( army.creatures.front().first );
                         std::cout << "    army row=" << army.row << " col=" << army.col << " player=" << static_cast<int>( army.player )
                                   << ( army.hasHero ? " hero" : "" ) << " first=" << first << " \"" << AdvActor::creatureKeyword( first ) << "\" x"
-                                  << ( army.creatures.empty() ? 0 : army.creatures.front().second ) << " level" << AdvActor::creatureLevel( first ) << "\n";
+                                  << ( army.creatures.empty() ? 0 : army.creatures.front().second ) << " level" << AdvActor::creatureLevel( first )
+                                  << ( army.giveStartingTroops ? " starting-troops" : "" );
+                        if ( army.hasHero ) {
+                            // The whole army by slot: the hero, then each stack as slot:count creature.
+                            std::cout << " slots: hero@" << static_cast<int>( army.heroSlot );
+                            for ( size_t i = 0; i < army.creatures.size(); ++i )
+                                std::cout << " " << ( i < army.slots.size() ? static_cast<int>( army.slots[i] ) : -1 ) << ":" << army.creatures[i].second << " "
+                                          << AdvActor::creatureKeyword( army.creatures[i].first );
+                        }
+                        std::cout << "\n";
                     }
                 }
                 for ( size_t level = 0; level < map.vertices.size(); ++level ) {
@@ -888,8 +901,9 @@ int main( int argc, char ** argv )
             std::cout << std::endl;
             return EXIT_SUCCESS;
         }
-        if ( argc == 3 && std::string( argv[1] ) == "--dump-layers" ) {
-            // <resource.h4d>: each layer's name, size and offset, in file order.
+        if ( ( argc == 3 || argc == 4 ) && std::string( argv[1] ) == "--dump-layers" ) {
+            // <resource.h4d> [<out dir>]: each layer's name, size and offset, in file order; with a
+            // directory, each layer is also saved there as <index>.bmp.
             if ( !Assets::initializeResources() ) {
                 std::cerr << "Unable to initialize game resources." << std::endl;
                 return EXIT_FAILURE;
@@ -897,10 +911,45 @@ int main( int argc, char ** argv )
             const std::vector<uint8_t> data = Assets::getRawResource( argv[2] );
             std::vector<std::string> names;
             const std::vector<engine4heroes::Sprite> images = data.empty() ? std::vector<engine4heroes::Sprite>{} : File::getImages( argv[2], data, &names );
-            for ( size_t i = 0; i < images.size(); ++i )
+            for ( size_t i = 0; i < images.size(); ++i ) {
                 std::cout << ( i < names.size() ? names[i] : std::string( "?" ) ) << "\t" << images[i].width() << "x" << images[i].height() << "\tat "
                           << images[i].x() << "," << images[i].y() << "\n";
+                if ( argc == 4 && !images[i].empty() )
+                    engine4heroes::save( images[i], std::string( argv[3] ) + "/" + std::to_string( i ) + ".bmp" );
+            }
             std::cout << images.size() << " layers" << std::endl;
+            return data.empty() ? EXIT_FAILURE : EXIT_SUCCESS;
+        }
+        if ( argc == 3 && std::string( argv[1] ) == "--dump-table" ) {
+            // <table.name.h4d>: u32 row count, then per row a u16 column count and that many
+            // u16-length strings. Prints one row a line, the cells tab-separated.
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            const std::vector<uint8_t> data = Assets::getRawResource( argv[2] );
+            size_t at = 4;
+            const auto u16 = [&data, &at]() {
+                if ( at + 2 > data.size() )
+                    return 0;
+                const int value = data[at] | ( data[at + 1] << 8 );
+                at += 2;
+                return value;
+            };
+            const uint32_t rows = data.size() >= 4 ? ( data[0] | ( data[1] << 8 ) | ( data[2] << 16 ) | ( static_cast<uint32_t>( data[3] ) << 24 ) ) : 0;
+            for ( uint32_t row = 0; row < rows && at < data.size(); ++row ) {
+                const int columns = u16();
+                std::cout << row;
+                for ( int column = 0; column < columns; ++column ) {
+                    const int length = u16();
+                    if ( at + static_cast<size_t>( length ) > data.size() )
+                        break;
+                    std::cout << "\t" << std::string( reinterpret_cast<const char *>( data.data() + at ), static_cast<size_t>( length ) );
+                    at += static_cast<size_t>( length );
+                }
+                std::cout << "\n";
+            }
+            std::cout << rows << " rows" << std::endl;
             return data.empty() ? EXIT_FAILURE : EXIT_SUCCESS;
         }
         if ( argc == 3 && std::string( argv[1] ) == "--dump-flag" ) {

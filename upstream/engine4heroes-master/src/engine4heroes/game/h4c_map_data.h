@@ -159,6 +159,9 @@ namespace H4Map
         uint8_t defenseBonus{ 0 };
         uint8_t speedBonus{ 0 };
         uint8_t spellPointsBonus{ 0 };
+        // The editor's custom skills (H4HeroParser "has custom skills" + 36 bytes, one per skill id),
+        // empty when the map leaves the class's own.
+        std::vector<uint8_t> customSkills;
     };
 
     // A placed army stack: a wandering monster group, or the escort of a hero. Slots keep the
@@ -171,6 +174,13 @@ namespace H4Map
         uint8_t player{}; // 6 = neutral (wandering monsters)
         bool hasHero{ false }; // a hero travels with this army, so it draws as the hero
         std::vector<std::pair<uint16_t, uint16_t>> creatures; // (creature id, amount)
+        // Each stack's combat slot (0-6), in the order of `creatures`, and the hero's (-1 without
+        // one): H4CombatSlotParser's seven slots keep their places.
+        std::vector<uint8_t> slots;
+        int8_t heroSlot{ -1 };
+        // H4ArmyObject's "give starting troops" byte: at game start the army gets a week's growth
+        // of its player's two level-1 creatures (resolveRandomObjects, SKILLS.md 6h).
+        bool giveStartingTroops{ false };
     };
 
     // A placed non-army object (decoration, building, wall piece, ...), as saved in the map. Rock

@@ -60,6 +60,8 @@
 #include "ui_text.h"
 #include "zzlib.h"
 
+#include <SDL_mouse.h>
+
 namespace
 {
     // Persisted across dialog opens (survives closing/reopening "Show:", but not process restart),
@@ -2961,6 +2963,11 @@ namespace Game
         return problem;
     }
 
+    engine4heroes::Sprite artifactIcon( const std::string & artifact )
+    {
+        return findArtifactIcon( artifact );
+    }
+
     std::string artifactPickUpText( const std::string & artifact )
     {
         const ArtifactText * text = findArtifactText( artifact );
@@ -2992,6 +2999,244 @@ namespace Game
                                const std::function<void()> & updateBackground )
     {
         return showMaterialsDialog( title, message, materials, {}, false, updateBackground, true );
+    }
+
+    void showRightClickHelp( const std::string & text, const int32_t anchorX, const int32_t anchorY, const std::string & previewPath )
+    {
+        if ( text.empty() )
+            return;
+        auto & display = engine4heroes::Display::instance();
+        auto & eventHandler = LocalEvent::Get();
+        engine4heroes::Image snapshot;
+        engine4heroes::Copy( display, snapshot );
+
+        // FUN_00844FD0: the first letter capitalised (FUN_008E135E).
+        std::string message = text;
+        message[0] = static_cast<char>( std::toupper( static_cast<unsigned char>( message[0] ) ) );
+        constexpr int32_t lineHeight = 18;
+        const engine4heroes::FontType font{ engine4heroes::FontSize::ADVENTURE_MESSAGE, engine4heroes::FontColor::GRAY };
+        const int32_t textWidth = fitTextWidth( message, font, lineHeight, 0, display.width() - 150 );
+        const std::vector<std::string> lines = wrapWords( message, font, textWidth );
+        const int32_t textHeight = std::min( static_cast<int32_t>( lines.size() ) * lineHeight, display.height() - 200 );
+        const LayerFrame scroll = getLayerFrame( textHeight < 60 ? ImageId::LAYERS_DIALOG_TITLE : ImageId::LAYERS_TEXT_BACKGROUND_LARGE );
+        const int32_t scrollWidth = scroll.padLeft + textWidth + scroll.padRight;
+        const int32_t scrollHeight = scroll.padTop + textHeight + scroll.padBottom;
+        const LayerFrame frame = getLayerFrame( ImageId::LAYERS_DIALOG_GENERIC );
+        // No title and no button: the frame's padding around the message alone. 🟡 Whether the
+        // layout's 10 px gap after the message stays when no row follows it is not traced; left out.
+        const int32_t width = frame.padLeft + scrollWidth + frame.padRight;
+        const int32_t height = frame.padTop + scrollHeight + frame.padBottom;
+        // FUN_005595D0( 0, 0, screen, 1, 0, 0 ) on a parent at the anchor: centred across it, the
+        // top at it, then kept on the screen (FUN_008CD890).
+        const int32_t x = std::clamp( anchorX - width / 2, 0, std::max( 0, display.width() - width ) );
+        const int32_t y = std::clamp( anchorY, 0, std::max( 0, display.height() - height ) );
+        drawLayerFrame( frame, { x, y, width, height }, display );
+        const int32_t scrollX = x + frame.padLeft;
+        const int32_t scrollY = y + frame.padTop;
+        drawLayerFrame( scroll, { scrollX, scrollY, scrollWidth, scrollHeight }, display );
+        for ( size_t i = 0; i < lines.size() && static_cast<int32_t>( i ) * lineHeight < textHeight; ++i )
+            engine4heroes::Text{ lines[i], font }.draw( scrollX + scroll.padLeft, scrollY + scroll.padTop + static_cast<int32_t>( i ) * lineHeight, textWidth, display );
+        if ( !previewPath.empty() ) {
+            engine4heroes::save( display, previewPath );
+            engine4heroes::Copy( snapshot, display );
+            return;
+        }
+        display.render();
+        // It stays while the right button is held.
+        while ( eventHandler.HandleEvents( true, true ) ) {
+            if ( ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_RIGHT ) ) == 0 )
+                break;
+        }
+        engine4heroes::Copy( snapshot, display );
+        display.render();
+    }
+
+    int32_t showSplitDialog( const std::string & title, const engine4heroes::Sprite * creature, const int32_t sourceCount, const int32_t destCount,
+                             const int32_t anchorX, const int32_t anchorY, const std::string & previewPath )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & eventHandler = LocalEvent::Get();
+        // layers.dialog.split_creatures.h4d: frame (561x432), Background, title, left_box /
+        // right_box (the two stacks), source_number / dest_number, scrollbar, ok_button,
+        // cancel_button - all placed by their own offsets.
+        std::map<std::string, engine4heroes::Sprite> layers;
+        {
+            const std::string resource = "layers.dialog.split_creatures.h4d";
+            const std::vector<uint8_t> data = Assets::getRawResource( resource );
+            std::vector<std::string> names;
+            std::vector<engine4heroes::Sprite> images = data.empty() ? std::vector<engine4heroes::Sprite>{} : File::getImages( resource, data, &names );
+            for ( size_t i = 0; i < images.size() && i < names.size(); ++i ) {
+                std::string name = names[i];
+                std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                layers[name] = std::move( images[i] );
+            }
+        }
+        const auto layer = [&layers]( const char * name ) -> const engine4heroes::Sprite * {
+            const auto found = layers.find( name );
+            return found == layers.end() ? nullptr : &found->second;
+        };
+        const engine4heroes::Sprite * frameArt = layer( "frame" );
+        if ( frameArt == nullptr )
+            return -1;
+        const auto rectOf = [&]( const char * name ) {
+            const engine4heroes::Sprite * piece = layer( name );
+            return piece == nullptr ? engine4heroes::Rect{ 0, 0, 0, 0 } : engine4heroes::Rect{ piece->x(), piece->y(), piece->width(), piece->height() };
+        };
+
+        // FUN_00872EF0: the total is shared between the two stacks, each keeping at least one (the
+        // validate handler's defaults, both 1); the right one starts with what it has, clamped.
+        const int32_t total = sourceCount + destCount;
+        const int32_t minimum = 1;
+        const int32_t maximum = std::max( minimum, total - 1 );
+        int32_t dest = std::clamp( destCount, minimum, maximum );
+        const int32_t page = ( maximum - minimum + 4 ) / 5; // the scrollbar's page (FUN_00872EF0 +0x110)
+
+        // Its bottom centre at the cursor, kept on the screen (FUN_008D1470 / FUN_008CD890).
+        const int32_t width = frameArt->x() + frameArt->width();
+        const int32_t height = frameArt->y() + frameArt->height();
+        const int32_t x = std::clamp( anchorX - width / 2, 0, std::max( 0, display.width() - width ) );
+        const int32_t y = std::clamp( anchorY - height, 0, std::max( 0, display.height() - height ) );
+
+        engine4heroes::Image snapshot;
+        engine4heroes::Copy( display, snapshot );
+        const engine4heroes::Rect okArea = rectOf( "ok_button" );
+        const engine4heroes::Rect cancelArea = rectOf( "cancel_button" );
+        engine4heroes::Button okayButton{ ImageId::LAYERS_BUTTON_OK, 3, 2 };
+        okayButton.setPosition( x + okArea.x, y + okArea.y );
+        engine4heroes::Button cancelButton{ ImageId::LAYERS_BUTTON_CANCEL, 3, 2 };
+        cancelButton.setPosition( x + cancelArea.x, y + cancelArea.y );
+
+        // The scrollbar (FUN_0083AC10 on the "scrollbar" rectangle): layers.control.horizontal_scroll's
+        // left button (52 px), its track - the 95 px Background repeated - and right button (56 px),
+        // with the 28 px thumb across the track. 🟡 How the original stretches the track is not traced.
+        const engine4heroes::Rect bar = rectOf( "scrollbar" );
+        const engine4heroes::Rect leftArrow{ x + bar.x, y + bar.y, 52, 41 };
+        const engine4heroes::Rect rightArrow{ x + bar.x + bar.width - 56, y + bar.y, 56, 41 };
+        const engine4heroes::Rect track{ x + bar.x + 52, y + bar.y, std::max( 28, bar.width - 52 - 56 ), 40 };
+        const auto thumbX = [&]() { return track.x + ( maximum > minimum ? ( dest - minimum ) * ( track.width - 28 ) / ( maximum - minimum ) : 0 ); };
+
+        const auto redraw = [&]() {
+            engine4heroes::Copy( snapshot, display );
+            // The window is a "dialog.generic" 9-slice frame (its base FUN_00676FB0, as t_basic_dialog)
+            // the size of the "frame" marker, with the layout's Background art (the title scroll, the
+            // two boxes and the number scrolls) on it.
+            drawLayerFrame( getLayerFrame( ImageId::LAYERS_DIALOG_GENERIC ), { x, y, width, height }, display );
+            if ( const engine4heroes::Sprite * background = layer( "background" ) )
+                engine4heroes::Blit( *background, display, x + background->x(), y + background->y() );
+            const engine4heroes::Rect titleArea = rectOf( "title" );
+            const engine4heroes::Text titleText{ title, { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY } };
+            titleText.draw( x + titleArea.x + ( titleArea.width - titleText.width() ) / 2, y + titleArea.y + ( titleArea.height - titleText.height() ) / 2, display );
+            // Each box shows the creature. 🟡 The original puts its animated combat figure there
+            // (FUN_00604F10, record +0x44); the engine shows the 82 px portrait.
+            for ( const char * box : { "left_box", "right_box" } ) {
+                const engine4heroes::Rect area = rectOf( box );
+                if ( creature != nullptr && !creature->empty() )
+                    engine4heroes::Blit( *creature, display, x + area.x + ( area.width - creature->width() ) / 2, y + area.y + ( area.height - creature->height() ) / 2 );
+            }
+            for ( const auto & [name, value] : { std::pair<const char *, int32_t>{ "source_number", total - dest }, { "dest_number", dest } } ) {
+                const engine4heroes::Rect area = rectOf( name );
+                const engine4heroes::Text number{ std::to_string( value ), { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY } };
+                number.draw( x + area.x + ( area.width - number.width() ) / 2, y + area.y + ( area.height - number.height() ) / 2, display );
+            }
+            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 7 ), display, leftArrow.x, leftArrow.y ); // as the options sliders: 7 left, 3 right
+            for ( int32_t tx = track.x; tx < track.x + track.width; tx += 95 ) {
+                const engine4heroes::Sprite & piece = Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 0 );
+                engine4heroes::Blit( piece, 0, 0, display, tx, track.y, std::min( piece.width(), track.x + track.width - tx ), piece.height() );
+            }
+            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 3 ), display, rightArrow.x, rightArrow.y );
+            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 4 ), display, thumbX(), track.y + 2 );
+            okayButton.draw( display );
+            cancelButton.draw( display );
+            display.render();
+        };
+        redraw();
+        if ( !previewPath.empty() ) {
+            engine4heroes::save( display, previewPath );
+            engine4heroes::Copy( snapshot, display );
+            return dest;
+        }
+        bool draggingThumb = false;
+        while ( eventHandler.HandleEvents( true, true ) ) {
+            bool changed = false;
+            const engine4heroes::Point mouse = eventHandler.getMouseCursorPos();
+            const bool leftDown = ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_LEFT ) ) != 0;
+            if ( eventHandler.MouseClickLeft( leftArrow ) && dest > minimum ) {
+                --dest;
+                changed = true;
+            }
+            else if ( eventHandler.MouseClickLeft( rightArrow ) && dest < maximum ) {
+                ++dest;
+                changed = true;
+            }
+            if ( leftDown && eventHandler.isMouseLeftButtonPressedInArea( track ) ) {
+                const int32_t thumb = thumbX();
+                if ( !draggingThumb && ( mouse.x < thumb || mouse.x >= thumb + 28 ) && eventHandler.MouseClickLeft( track ) ) {
+                    // A click beside the thumb moves it a page.
+                    dest = std::clamp( dest + ( mouse.x < thumb ? -page : page ), minimum, maximum );
+                    changed = true;
+                }
+                else if ( mouse.x >= thumb && mouse.x < thumb + 28 ) {
+                    draggingThumb = true;
+                }
+            }
+            if ( draggingThumb ) {
+                if ( !leftDown ) {
+                    draggingThumb = false;
+                }
+                else if ( maximum > minimum ) {
+                    const int32_t wanted = minimum + ( ( mouse.x - track.x - 14 ) * ( maximum - minimum ) + ( track.width - 28 ) / 2 ) / std::max( 1, track.width - 28 );
+                    const int32_t clamped = std::clamp( wanted, minimum, maximum );
+                    if ( clamped != dest ) {
+                        dest = clamped;
+                        changed = true;
+                    }
+                }
+            }
+            changed |= okayButton.setReleaseIndex( eventHandler.isMouseCursorPosInArea( okayButton.area() ) ? 1 : 3 );
+            changed |= cancelButton.setReleaseIndex( eventHandler.isMouseCursorPosInArea( cancelButton.area() ) ? 1 : 3 );
+            if ( changed )
+                redraw();
+            okayButton.drawOnState( eventHandler.isMouseLeftButtonPressedAndHeldInArea( okayButton.area() ) );
+            cancelButton.drawOnState( eventHandler.isMouseLeftButtonPressedAndHeldInArea( cancelButton.area() ) );
+            const bool okay = eventHandler.MouseClickLeft( okayButton.area() ) || eventHandler.isKeyPressed( engine4heroes::Key::KEY_ENTER );
+            const bool cancel = eventHandler.MouseClickLeft( cancelButton.area() ) || eventHandler.isKeyPressed( engine4heroes::Key::KEY_ESCAPE );
+            if ( okay || cancel ) {
+                engine4heroes::Copy( snapshot, display );
+                display.render();
+                return okay ? dest : -1;
+            }
+        }
+        return -1;
+    }
+
+    engine4heroes::Rect drawHelpBalloon( const std::string & text, const int32_t mouseX, const int32_t mouseY )
+    {
+        auto & display = engine4heroes::Display::instance();
+        if ( text.empty() )
+            return { 0, 0, 0, 0 };
+        // t_help_balloon (FUN_00727490, drawn by FUN_007277E0): the text in font size 17 - the
+        // font table at 0x00A84798 gives prose antique 18 - wrapped to the screen width - 8, in a
+        // box 8 px larger: a 1 px black edge around a (255,255,216) fill.
+        constexpr int32_t lineHeight = 18;
+        const engine4heroes::FontType font{ engine4heroes::FontSize::ADVENTURE_MESSAGE, engine4heroes::FontColor::GRAY };
+        const std::vector<std::string> lines = wrapWords( text, font, display.width() - 8 );
+        int32_t textWidth = 0;
+        for ( const std::string & line : lines )
+            textWidth = std::max( textWidth, engine4heroes::Text{ line, font }.width() );
+        const int32_t width = textWidth + 8;
+        const int32_t height = static_cast<int32_t>( lines.size() ) * lineHeight + 8;
+        // Above the cursor, its bottom left corner at the hot spot; below it (20 px down) when there
+        // is no room above; moved left to stay on the screen.
+        int32_t x = mouseX;
+        const int32_t y = mouseY < height ? mouseY + 20 : mouseY - height;
+        if ( x + width > display.width() )
+            x = display.width() - width;
+        const engine4heroes::Rect box{ std::max( 0, x ), y, width, height };
+        engine4heroes::Fill( display, box.x, box.y, box.width, box.height, 0xFF000000u );
+        engine4heroes::Fill( display, box.x + 1, box.y + 1, box.width - 2, box.height - 2, 0xFFD8FFFFu ); // red in the low byte
+        for ( size_t i = 0; i < lines.size(); ++i )
+            engine4heroes::Text{ lines[i], font }.draw( box.x + 4, box.y + 4 + static_cast<int32_t>( i ) * lineHeight, textWidth, display );
+        return box;
     }
 
     void previewStatDialog()

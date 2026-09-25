@@ -46,6 +46,7 @@
 #include "serialize.h"
 #include "terrain_assets.h"
 #include "terrain_patches.h"
+#include "ui_button.h"
 #include "ui_text.h"
 
 #include <SDL_keyboard.h>
@@ -1138,6 +1139,25 @@ namespace
             int32_t defense{ 0 }; // +0x20: Arena +3, Sapphire of Defense +6
             int32_t speed{ 0 }; // +0x28: Mercenary Camp +1, Emerald of Speed +2
             int32_t spellPoints{ 0 }; // +0x2C, the maximum: Opal of Magic +6
+            // The hero's army: seven slots (t_creature_array), the hero in one of them. Filled from
+            // the map's army record the first time the adventure screen opens (ArmyStack::slots /
+            // heroSlot), then rearranged by dragging in the army strip.
+            struct ArmySlot
+            {
+                bool hero{ false };
+                int32_t creature{ -1 };
+                int32_t count{ 0 };
+                bool empty() const
+                {
+                    return !hero && count <= 0;
+                }
+            };
+            std::array<ArmySlot, 7> army{};
+            bool armyFilled{ false };
+            // The army screen's choices: the combat formation (0 loose, 1 tight, 2 square) and
+            // whether potions sort to the bottom of the backpack. ❓ Not yet: combat uses neither.
+            int32_t formation{ 0 };
+            bool sortPotions{ false };
             int32_t dreamTeacherVisits{ 0 }; // +0x7A0: the next Dream Teacher gives (visits + 1) x 500
             // What the hero carries, as "artifacts.<kind>.<Name>" names, in the order it got them.
             // ❓ Not yet: equipping them into slots and their effects.
@@ -1247,6 +1267,231 @@ namespace
         return found == rows.end() ? nullptr : &found->second;
     }
 
+    // heroes4.exe's 36 skills by id (the (id, keyword) pairs at 0x00994500; SKILLS.md 7): the nine
+    // primary skills 0-8, then three secondary skills per primary, in primary order. The keyword
+    // names the skill's rows in table.skills.h4d ("<keyword>_<mastery>") and, case-insensitively,
+    // its icon layer. Note "toughness" is the primary Combat skill and "combat" is Melee.
+    constexpr std::array<const char *, 36> skillKeywords{ "tactics",     "toughness",   "scouting",   "nobility",    "life",        "order",
+                                                          "death",       "chaos",       "nature",     "offense",     "defense",     "leadership",
+                                                          "combat",      "archery",     "resistance", "pathfinding", "seamanship",  "stealth",
+                                                          "estates",     "mining",      "diplomacy",  "healing",     "spirit",      "resurrection",
+                                                          "enchantment", "mind",        "charm",      "black",       "demonology",  "necromancy",
+                                                          "conjuration", "pyromancy",   "sorcery",    "herbalism",   "meditation",  "summoning" };
+    // The masteries 0-4 (0x00994620).
+    constexpr std::array<const char *, 5> masteryKeywords{ "basic", "advanced", "expert", "master", "grandmaster" };
+    // A skill's primary skill (FUN_00853B60).
+    int32_t primarySkillOf( const int32_t skill )
+    {
+        return skill < 9 ? skill : ( skill - 9 ) / 3;
+    }
+
+    // The skills a hero starts with (SKILLS.md 7): the map's custom skills when the editor set
+    // them (one byte per skill id: 255 none, 0-4 Basic-Grandmaster), otherwise its class's own at
+    // Basic - the list after the alignment in the class record (0x00989440, 32 bytes a class: id,
+    // keyword, alignment, skills ending in -1). 🟡 That the class list is what a new hero starts
+    // with is inferred from its content (Barbarian: Combat, Melee, Magic Resistance), not traced
+    // into hero creation. ❓ Not yet: the skills a hero above level 1 has gained.
+    std::vector<std::pair<int32_t, int32_t>> startingSkills( const H4Map::Hero & hero )
+    {
+        std::vector<std::pair<int32_t, int32_t>> skills;
+        if ( !hero.customSkills.empty() ) {
+            for ( size_t skill = 0; skill < hero.customSkills.size() && skill < skillKeywords.size(); ++skill )
+                if ( hero.customSkills[skill] <= 4 )
+                    skills.emplace_back( static_cast<int32_t>( skill ), hero.customSkills[skill] );
+            return skills;
+        }
+        // Knight, Priest, Lord, Mage, Death Knight, Necromancer, Thief, Sorcerer, Archer, Druid, Barbarian.
+        static const std::array<std::vector<int32_t>, 11> classSkills{ { { 0, 10 }, { 4, 21 }, { 3, 18 }, { 5, 24 }, { 0, 9 }, { 6, 27 }, { 2, 17 }, { 7, 30 }, { 1, 13 }, { 8, 33 }, { 1, 12, 14 } } };
+        if ( hero.mainClass < classSkills.size() )
+            for ( const int32_t skill : classSkills[hero.mainClass] )
+                skills.emplace_back( skill, 0 );
+        return skills;
+    }
+
+    // The hero's skills in the order the army info panel shows them (FUN_0064D7E0): each primary
+    // skill's tree weighs the sum of (mastery + 1) over the hero's skills in it; heavier trees come
+    // first, a tie goes to the lower primary id, and within a tree the lower skill id (the primary)
+    // leads. The panel has room for the first eight.
+    std::vector<std::pair<int32_t, int32_t>> panelSkillOrder( std::vector<std::pair<int32_t, int32_t>> skills )
+    {
+        std::array<int32_t, 9> weight{};
+        for ( const auto & [skill, mastery] : skills )
+            weight[static_cast<size_t>( primarySkillOf( skill ) )] += mastery + 1;
+        std::stable_sort( skills.begin(), skills.end(), [&weight]( const auto & a, const auto & b ) {
+            const int32_t treeA = primarySkillOf( a.first ), treeB = primarySkillOf( b.first );
+            if ( treeA == treeB )
+                return a.first < b.first;
+            if ( weight[static_cast<size_t>( treeA )] != weight[static_cast<size_t>( treeB )] )
+                return weight[static_cast<size_t>( treeA )] > weight[static_cast<size_t>( treeB )];
+            return treeA < treeB;
+        } );
+        if ( skills.size() > 8 )
+            skills.resize( 8 );
+        return skills;
+    }
+
+    // A creature type's abilities, in the order the original keeps them (creature record +0xC0).
+    // heroes4.exe hard-codes them: the static initializer FUN_00654820 builds one list per creature
+    // (FUN_00654F30 / 655000 / 6551D0 / 6553B0 take one to four abilities), and FUN_00655F90
+    // copies each into its record. The names are the ability keywords of the (id, keyword) pairs at
+    // 0x00A63C80 - the rows of table.creature_abilities.h4d and the icon layers of
+    // layers.icons.skills.creature.<size>.h4d (SKILLS.md 7). Creatures missing here have none.
+    const std::vector<const char *> & creatureAbilities( const int32_t creatureId )
+    {
+        static const std::map<int32_t, std::vector<const char *>> abilities{
+            { 0, { "flying", "elemental", "insubstantial" } }, // air elemental
+            { 1, { "flying", "resurrection" } }, // archangel
+            { 2, { "ranged", "mechanical", "long_range", "siege_machine" } }, // ballista
+            { 3, { "stealth" } }, // bandit
+            { 4, { "strength" } }, // behemoth
+            { 5, { "ranged", "flying", "random_curse" } }, // beholder
+            { 6, { "flying", "magic_immunity", "breath_attack" } }, // black dragon
+            { 7, { "flying", "undead", "skeletal", "panic" } }, // bone dragon
+            { 8, { "ranged", "normal_melee", "short_range" } }, // centaur
+            { 9, { "no_retaliation", "3_headed_attack" } }, // cerberus
+            { 10, { "first_strike", "charging" } }, // champion
+            { 11, { "ranged", "long_range" } }, // crossbowman
+            { 12, { "strikes_twice", "death_protection" } }, // crusader
+            { 13, { "ranged", "area_effect" } }, // cyclops
+            { 14, { "ranged", "poison" } }, // venom spawn
+            { 15, { "teleport", "summons_demons", "life_protection" } }, // archdevil
+            { 16, { "first_strike", "first_strike_immunity", "mechanical" } }, // dragon golem
+            { 17, { "magic_resistance" } }, // dwarf
+            { 18, { "elemental", "magic_resistance" } }, // earth elemental
+            { 19, { "flying", "fire_shield", "fire_attack", "fire_resistance" } }, // efreet
+            { 20, { "ranged", "shoots_twice", "ranged_first_strike" } }, // elf
+            { 21, { "flying", "spellcaster", "magic_mirror" } }, // faerie dragon
+            { 22, { "ranged", "elemental", "fire_attack", "fire_resistance" } }, // fire elemental
+            { 23, { "flying", "elemental", "stone_skin" } }, // gargoyle
+            { 24, { "flying", "spellcaster" } }, // genie
+            { 25, { "flying", "undead", "aging", "insubstantial" } }, // ghost
+            { 26, { "strikes_twice", "berserk" } }, // berserker
+            { 27, { "mechanical", "magic_resistance" } }, // gold golem
+            { 28, { "flying", "unlimited_retaliation" } }, // griffin
+            { 29, { "ranged", "giantslayer" } }, // halfling
+            { 30, { "flying", "no_retaliation", "strike_and_return" } }, // harpy
+            { 31, { "no_retaliation", "hydra_strike" } }, // hydra
+            { 32, { "freeze", "cold_attack", "cold_resistance" } }, // ice demon
+            { 33, { "flying", "mana_leech" } }, // imp
+            { 34, { "fortune" } }, // leprechaun
+            { 35, { "spellcaster" } }, // mage
+            { 36, { "flying", "first_strike", "binding" } }, // mantis
+            { 37, { "ranged", "normal_melee", "unlimited_shots", "stone_gaze" } }, // medusa
+            { 38, { "hypnotize" } }, // mermaid
+            { 39, { "block" } }, // minotaur
+            { 40, { "ranged", "death_protection" } }, // monk
+            { 41, { "undead", "curse" } }, // mummy
+            { 42, { "no_retaliation" } }, // naga
+            { 43, { "terror" } }, // nightmare
+            { 44, { "first_strike" } }, // nomad
+            { 45, { "bloodlust" } }, // ogre mage
+            { 46, { "ranged", "normal_melee", "short_range" } }, // orc
+            { 47, { "taxpayer" } }, // peasant
+            { 48, { "flying", "rebirth", "breath_attack", "fire_resistance" } }, // phoenix
+            { 49, { "long_weapon", "first_strike_immunity" } }, // pikeman
+            { 50, { "sea_bonus" } }, // pirate
+            { 51, { "mirth" } }, // satyr
+            { 52, { "devouring" } }, // sea monster
+            { 53, { "undead", "skeletal" } }, // skeleton
+            { 54, { "stunning" } }, // squire
+            { 55, { "flying", "no_retaliation" } }, // sprite
+            { 56, { "flying", "lightning" } }, // thunderbird
+            { 57, { "ranged", "normal_melee", "chaos_protection" } }, // titan
+            { 58, { "blind" } }, // troglodyte
+            { 59, { "regeneration" } }, // troll
+            { 60, { "blinding" } }, // unicorn
+            { 61, { "undead", "flying", "no_retaliation", "vampire" } }, // vampire
+            { 62, { "elemental", "spellcaster", "cold_resistance", "cold_attack" } }, // water elemental
+            { 63, { "first_strike" } }, // white tiger
+            { 64, { "strikes_twice" } }, // wolf
+            { 65, { "undead", "toughness" } }, // zombie
+            { 66, { "ranged", "weakness" } }, // waspwort
+            { 67, { "magic_resistance", "stone_skin", "first_strike_immunity" } }, // goblin knight
+            { 68, { "teleport", "spellcaster", "magic_mirror" } }, // evil sorceress
+            { 69, { "ranged", "shoots_twice", "area_effect", "normal_melee" } }, // gargantuan
+            { 70, { "charging", "undead", "terror", "regeneration" } }, // dark champion
+            { 71, { "ranged", "mechanical", "no_ranged_penalties", "large_area_effect" } }, // catapult
+            { 72, { "magic_immunity", "berserk" } }, // frenzied gnasher
+            { 73, { "arc_breath_attack", "magic_resistance" } }, // mega dragon
+        };
+        static const std::vector<const char *> none;
+        const auto found = abilities.find( creatureId );
+        return found == abilities.end() ? none : found->second;
+    }
+
+    // An interface element's help texts, from table.interface.h4d (text.h4r): columns Window, Item,
+    // Balloon Text, Right Click Text. heroes4.exe's windows keep them at t_window +0x44 (the balloon,
+    // vtable +0x10 reads it) and +0x80 (right click, vtable +0x50 shows it); FUN_0074BE10 fills both
+    // from the table's row for the item. "shared" rows serve every window (UI.md 5, "Help texts").
+    std::pair<std::string, std::string> interfaceHelp( const std::string & window, const std::string & item )
+    {
+        static const std::map<std::pair<std::string, std::string>, std::pair<std::string, std::string>> rows = []() {
+            std::map<std::pair<std::string, std::string>, std::pair<std::string, std::string>> result;
+            const std::vector<uint8_t> data = Assets::getRawResource( "table.interface.h4d" );
+            if ( data.size() < 4 )
+                return result;
+            ROStreamBuf stream( data );
+            const uint32_t count = stream.getLE32();
+            for ( uint32_t row = 0; row < count && !stream.fail(); ++row ) {
+                const uint16_t cellCount = stream.getLE16();
+                std::vector<std::string> cells;
+                for ( uint16_t cell = 0; cell < cellCount && !stream.fail(); ++cell ) {
+                    const uint16_t length = stream.getLE16();
+                    cells.push_back( length == 0 ? std::string() : stream.getString( length ) );
+                }
+                // The first row of a (window, item) pair wins (the table repeats a few).
+                if ( cells.size() >= 4 && !cells[0].empty() && !cells[1].empty() )
+                    result.emplace( std::make_pair( cells[0], cells[1] ), std::make_pair( cells[2], cells[3] ) );
+            }
+            return result;
+        }();
+        const auto found = rows.find( { window, item } );
+        return found == rows.end() ? std::pair<std::string, std::string>{} : found->second;
+    }
+
+    // Replaces each "%<name>" in `text` by its value (the original's FUN_0074FF80 does this for its
+    // strings: "%distance Movement").
+    std::string fillText( std::string text, const std::vector<std::pair<std::string, std::string>> & values )
+    {
+        for ( const auto & [name, value] : values ) {
+            const std::string key = "%" + name;
+            for ( size_t at = text.find( key ); at != std::string::npos; at = text.find( key, at + value.size() ) )
+                text.replace( at, key.size(), value );
+        }
+        return text;
+    }
+
+    // A text table's rows by their lower-cased first cell (layout as table.creatures.h4d); each row
+    // is its cells after the keyword. For table.skills.h4d ("<skill>_<mastery>": Name, Help Text)
+    // and table.creature_abilities.h4d ("<ability>": Name, Help Text).
+    const std::map<std::string, std::vector<std::string>> & keywordTable( const std::string & resource )
+    {
+        static std::map<std::string, std::map<std::string, std::vector<std::string>>> tables;
+        const auto cached = tables.find( resource );
+        if ( cached != tables.end() )
+            return cached->second;
+        std::map<std::string, std::vector<std::string>> & result = tables[resource];
+        const std::vector<uint8_t> data = Assets::getRawResource( resource );
+        if ( data.size() < 4 )
+            return result;
+        ROStreamBuf stream( data );
+        const uint32_t count = stream.getLE32();
+        for ( uint32_t row = 0; row < count && !stream.fail(); ++row ) {
+            const uint16_t cellCount = stream.getLE16();
+            std::vector<std::string> cells;
+            for ( uint16_t cell = 0; cell < cellCount && !stream.fail(); ++cell ) {
+                const uint16_t length = stream.getLE16();
+                cells.push_back( length == 0 ? std::string() : stream.getString( length ) );
+            }
+            if ( cells.size() >= 2 && !cells[0].empty() ) {
+                std::string key = cells[0];
+                std::transform( key.begin(), key.end(), key.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                result[key] = std::vector<std::string>( cells.begin() + 1, cells.end() );
+            }
+        }
+        return result;
+    }
+
     // Names joined the way the original's lists read: "A", "A and B", "A, B and C".
     std::string joinList( const std::vector<std::string> & items )
     {
@@ -1336,11 +1581,12 @@ namespace
     // A hero's 52 px portrait: the layer named after its keyword in one of the per-alignment files
     // "layers.portraits.<alignment>.52.h4d" (the size heroes4.exe's army list asks for,
     // FUN_00541830 -> vtable +0x48 with 0x34). Empty if no file has it.
-    engine4heroes::Sprite heroPortrait52( const std::string & keyword )
+    // `size` is 52 or 82 (layers.portraits.<alignment>.<size>.h4d).
+    engine4heroes::Sprite heroPortrait52( const std::string & keyword, const int32_t size = 52 )
     {
         for ( const char * alignment : { "life", "order", "death", "chaos", "nature", "might" } ) {
             std::vector<std::string> names;
-            std::vector<engine4heroes::Sprite> images = loadLayers( std::string( "layers.portraits." ) + alignment + ".52.h4d", &names );
+            std::vector<engine4heroes::Sprite> images = loadLayers( std::string( "layers.portraits." ) + alignment + "." + std::to_string( size ) + ".h4d", &names );
             for ( size_t i = 0; i < images.size() && i < names.size(); ++i ) {
                 std::string name = names[i];
                 std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
@@ -2107,7 +2353,7 @@ namespace Game
         //   army_frame, or army_frame_highlight for the selected army, over them;
         //   empty_background (with army_frame) on a ring with no army.
         // The engine plays one hero, so the first ring is its army and the others are empty.
-        // ❓ Not yet: the scrollbar ("Army_Scrollbar"), right-click help, the town list.
+        // ❓ Not yet: the scrollbar ("Army_Scrollbar"), the town list. Help: panelHelpAt.
         struct ArmyRingArt
         {
             engine4heroes::Sprite frame;
@@ -2156,11 +2402,31 @@ namespace Game
         }
         const engine4heroes::Sprite heroPortrait52Art = heroPortrait52( heroKeyword( startingHero, map.gameSeed ) );
         const engine4heroes::Sprite heroPortrait = scaledSprite( heroPortrait52Art, ringScale );
-        // The hero's own army record (its escort), for the strength.
-        const H4Map::ArmyStack * heroArmy = nullptr;
-        for ( const H4Map::ArmyStack & army : map.armies )
-            if ( army.hasHero && army.level == heroLevel && army.row == startingHero.row && army.col == startingHero.col )
-                heroArmy = &army;
+        // The hero's army: its seven slots, first filled from the map's army record (the escort
+        // keeps its slots, the hero is in its own). Without a record the hero is alone in slot 0.
+        using ArmySlotInfo = Kingdom::HeroState::ArmySlot;
+        static std::array<ArmySlotInfo, 7> noArmy{};
+        std::array<ArmySlotInfo, 7> & army = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].army : noArmy;
+        if ( heroPlayer < kingdom.heroes.size() && !kingdom.heroes[heroPlayer].armyFilled ) {
+            kingdom.heroes[heroPlayer].armyFilled = true;
+            army = {};
+            const H4Map::ArmyStack * record = nullptr;
+            for ( const H4Map::ArmyStack & stack : map.armies )
+                if ( stack.hasHero && stack.level == heroLevel && stack.row == startingHero.row && stack.col == startingHero.col )
+                    record = &stack;
+            const int32_t heroSlot = record != nullptr && record->heroSlot >= 0 && record->heroSlot < 7 ? record->heroSlot : 0;
+            army[static_cast<size_t>( heroSlot )].hero = true;
+            if ( record != nullptr ) {
+                for ( size_t i = 0; i < record->creatures.size(); ++i ) {
+                    size_t slot = i < record->slots.size() ? record->slots[i] : 7;
+                    if ( slot >= 7 || !army[slot].empty() ) // no place of its own: the first free one
+                        for ( slot = 0; slot < 7 && !army[slot].empty(); ++slot ) {
+                        }
+                    if ( slot < 7 && record->creatures[i].second > 0 )
+                        army[slot] = { false, record->creatures[i].first, record->creatures[i].second };
+                }
+            }
+        }
         // The ring's movement: what is left today, but 0 when the next step of the army's path costs
         // more than that (FUN_00541830 against FUN_00523220) - the army cannot go on today.
         const auto ringMovement = [&]() {
@@ -2177,21 +2443,21 @@ namespace Game
             int64_t strength = 0;
             if ( heroPlayer < kingdom.heroes.size() )
                 strength += static_cast<int64_t>( levelOfExperience( kingdom.heroes[heroPlayer].experience ) + 1 ) * 100;
-            if ( heroArmy != nullptr )
-                for ( const auto & [creature, count] : heroArmy->creatures )
-                    strength += static_cast<int64_t>( count ) * AdvActor::creatureStrength( creature );
+            for ( const ArmySlotInfo & slot : army )
+                if ( !slot.hero && slot.count > 0 )
+                    strength += static_cast<int64_t>( slot.count ) * AdvActor::creatureStrength( slot.creature );
             return static_cast<int32_t>( std::min<int64_t>( strength, std::numeric_limits<int32_t>::max() ) );
         };
         // How many pixels of each bar show, from the bottom. Movement: height x left / 1500, at most
         // the height. Strength, on a log scale from 100 (empty) to 18000 (full): height x
         // trunc((ln s - ln 100) x 1000) / trunc((ln 18000 - ln 100) x 1000) - the doubles at
         // 0x0097B318 / 0x0097B308 / 0x0097B310.
-        const auto moveFill = [&ringArt]( const int32_t movement ) {
-            const int32_t height = ringArt.moveBar.height();
+        const auto moveFill = [&ringArt]( const int32_t movement, const int32_t barHeight = -1 ) {
+            const int32_t height = barHeight >= 0 ? barHeight : ringArt.moveBar.height();
             return std::clamp( height * movement / 1500, 0, height );
         };
-        const auto strengthFill = [&ringArt]( const int32_t strength ) {
-            const int32_t height = ringArt.strengthBar.height();
+        const auto strengthFill = [&ringArt]( const int32_t strength, const int32_t barHeight = -1 ) {
+            const int32_t height = barHeight >= 0 ? barHeight : ringArt.strengthBar.height();
             if ( strength <= 0 )
                 return 0;
             const int32_t value = static_cast<int32_t>( ( std::log( static_cast<double>( strength ) ) - std::log( 100.0 ) ) * 1000.0 );
@@ -2268,26 +2534,15 @@ namespace Game
         //     the eight skill holders ("Creature Icon Holders", "creature_skill_1".."8");
         //   - a creature array window (FUN_006439C0, style 3) in the "army" region: the army's
         //     seven slots as creature rings, two staggered rows.
-        // The engine's army is its hero in slot 0 and its escort after it. 🟡 Where the original
-        // puts the hero among the seven slots is not traced.
-        // ❓ Not yet: skills and creature abilities in the holders, the creatures' class line, the
-        // Damage box's bonus (FUN_00725860), help texts, dragging creatures between slots.
-        struct ArmySlotInfo
-        {
-            bool hero{ false };
-            int32_t creature{ -1 };
-            int32_t count{ 0 };
-        };
-        const auto armySlots = [&]() {
-            std::vector<ArmySlotInfo> slots;
-            slots.push_back( { true, -1, 1 } );
-            if ( heroArmy != nullptr )
-                for ( const auto & [creature, count] : heroArmy->creatures )
-                    if ( slots.size() < 7 && count > 0 )
-                        slots.push_back( { false, creature, count } );
-            return slots;
-        };
+        // The army is the hero's seven slots (`army`, from the map record). Help texts: panelHelpAt.
+        // Dragging stacks: the strip's handling in the event loop and dropArmyStack.
+        // The seven slots, empty ones included (ArmySlotInfo::empty).
+        const auto armySlots = [&]() { return std::vector<ArmySlotInfo>( army.begin(), army.end() ); };
+        // The slot the info area shows: the hero's to begin with.
         int32_t selectedArmySlot = 0;
+        for ( size_t i = 0; i < army.size(); ++i )
+            if ( army[i].hero )
+                selectedArmySlot = static_cast<int32_t>( i );
         // The creature rings (layers.icons.creature_rings.h4d): each slot is one of nine ring
         // pieces - top_left, top, top_right, left, middle, right, bottom_left, bottom,
         // bottom_right, with _Highlight (selected) and _Disabled forms - whose art starts at the
@@ -2315,6 +2570,17 @@ namespace Game
             }
             return art;
         }();
+        // A hero's ring has no count: its inset carries the red health bar and the blue mana bar,
+        // each in its border (health_bar / mana_bar and their _border pieces), as in heroes4.exe.
+        // Both are full - the engine has no wounded heroes and never spends mana. 🟡 How they
+        // shorten is not traced.
+        const auto drawHeroInset = [&creatureRingArt]( engine4heroes::Image & target, const int32_t originX, const int32_t originY ) {
+            for ( const char * name : { "inset", "health_bar_border", "health_bar", "mana_bar_border", "mana_bar" } ) {
+                const auto piece = creatureRingArt.pieces.find( name );
+                if ( piece != creatureRingArt.pieces.end() )
+                    engine4heroes::Blit( piece->second, target, originX + piece->second.x(), originY + piece->second.y() );
+            }
+        };
         const auto layerByName = []( const std::string & resource ) {
             std::map<std::string, engine4heroes::Sprite> result;
             std::vector<std::string> names;
@@ -2329,6 +2595,21 @@ namespace Game
         // "<n> Morale" / "<n> Luck", n = -10..10 (FUN_007A30A0 / FUN_0075D4F0 clamp and name them).
         const std::map<std::string, engine4heroes::Sprite> moraleIcons = layerByName( "layers.icons.morale.34.h4d" );
         const std::map<std::string, engine4heroes::Sprite> creatureIcons = layerByName( "layers.icons.creatures.52.h4d" );
+        // The split dialog's boxes show the 82 px portrait.
+        const std::map<std::string, engine4heroes::Sprite> creatureIcons82 = layerByName( "layers.icons.creatures.82.h4d" );
+        // The skill holders' art (FUN_00851F20 / FUN_00851C90; the holders are 53 px, so the 52 px
+        // sets): layers.icons.skills.<primary>.52.h4d holds a primary skill's tree - one icon per
+        // skill, named by its keyword - and the mastery marks "Advanced" (top right quarter),
+        // "Expert" (right half), "Master" and "Grandmaster" (whole) that go over the icon; Basic
+        // has none. layers.icons.skills.creature.52.h4d has one icon per creature ability.
+        const std::array<std::map<std::string, engine4heroes::Sprite>, 9> skillIcons = [&layerByName]() {
+            static constexpr std::array<const char *, 9> trees{ "tactics", "combat", "scouting", "nobility", "life", "order", "death", "chaos", "nature" };
+            std::array<std::map<std::string, engine4heroes::Sprite>, 9> icons;
+            for ( size_t i = 0; i < trees.size(); ++i )
+                icons[i] = layerByName( std::string( "layers.icons.skills." ) + trees[i] + ".52.h4d" );
+            return icons;
+        }();
+        const std::map<std::string, engine4heroes::Sprite> abilityIcons = layerByName( "layers.icons.skills.creature.52.h4d" );
         const auto creatureIcon = [&]( const int32_t creature ) -> const engine4heroes::Sprite * {
             std::string keyword = AdvActor::creatureKeyword( creature );
             std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
@@ -2384,7 +2665,8 @@ namespace Game
         const std::map<std::string, engine4heroes::Sprite> infoPieces = [&]() {
             std::map<std::string, engine4heroes::Sprite> pieces;
             for ( const char * name : { "creature_name", "hero_class", "health_icon", "damage_icon", "move_icon", "mana_icon", "creature_health", "creature_damage",
-                                        "creature_move", "creature_mana", "luck", "morale", "creature icon holders", "army" } ) {
+                                        "creature_move", "creature_mana", "luck", "morale", "creature icon holders", "army", "creature_skill_1", "creature_skill_2",
+                                        "creature_skill_3", "creature_skill_4", "creature_skill_5", "creature_skill_6", "creature_skill_7", "creature_skill_8" } ) {
                 const auto found = adventureFrame.named.find( name );
                 if ( found == adventureFrame.named.end() )
                     continue;
@@ -2429,7 +2711,8 @@ namespace Game
                 bottom = std::max( bottom, r.y + r.height );
             };
             for ( const char * name : { "creature_name", "hero_class", "health_icon", "damage_icon", "move_icon", "mana_icon", "creature_health", "creature_damage",
-                                        "creature_move", "creature_mana", "luck", "morale", "creature icon holders", "army" } )
+                                        "creature_move", "creature_mana", "luck", "morale", "creature icon holders", "army", "creature_skill_1", "creature_skill_2",
+                                        "creature_skill_3", "creature_skill_4", "creature_skill_5", "creature_skill_6", "creature_skill_7", "creature_skill_8" } )
                 if ( const engine4heroes::Sprite * piece = namedPiece( name ) )
                     add( pieceRect( *piece ) );
             if ( const engine4heroes::Sprite * army = namedPiece( "army" ) )
@@ -2448,9 +2731,27 @@ namespace Game
                                    creatureRingArt.portrait.width, creatureRingArt.portrait.height } );
             return rects;
         };
+        // What the eight holders of the army info show for a slot (FUN_0064CC00): (skill id x 5 +
+        // mastery, skill keyword) for a hero's skills in panel order, or (-1, ability keyword) for a
+        // creature's abilities.
+        const auto armyHolderIcons = [&]( const ArmySlotInfo & slot ) {
+            std::vector<std::pair<int32_t, std::string>> icons;
+            if ( slot.hero ) {
+                for ( const auto & [skill, mastery] : panelSkillOrder( startingSkills( startingHero ) ) )
+                    icons.emplace_back( skill * 5 + mastery, skillKeywords[static_cast<size_t>( skill )] );
+            }
+            else {
+                for ( const char * ability : creatureAbilities( slot.creature ) )
+                    if ( icons.size() < 8 )
+                        icons.emplace_back( -1, ability );
+            }
+            return icons;
+        };
         // The hero's class name: strings.text row "<class keyword>" (FUN_0072B460 -> FUN_00737750).
         static constexpr std::array<const char *, 11> heroClassNames{ "Knight", "Priest", "Lord", "Mage", "Death Knight", "Necromancer",
                                                                       "Thief", "Sorcerer", "Archer", "Druid", "Barbarian" };
+        // The slot whose stack is being dragged away whole: drawn empty meanwhile.
+        int32_t liftedArmySlot = -1;
         std::tuple<int32_t, int32_t, int32_t> shownArmyInfo{ -1, -1, -1 };
         const auto drawArmyInfo = [&]( const bool present ) {
             const engine4heroes::Rect & area = armyInfoArea;
@@ -2465,8 +2766,12 @@ namespace Game
                     engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
             }
             const std::vector<ArmySlotInfo> slots = armySlots();
-            if ( selectedArmySlot < 0 || selectedArmySlot >= static_cast<int32_t>( slots.size() ) )
-                selectedArmySlot = 0;
+            // An empty slot shows nothing: fall back to the hero's, or the first stack.
+            if ( selectedArmySlot < 0 || selectedArmySlot >= static_cast<int32_t>( slots.size() ) || slots[static_cast<size_t>( selectedArmySlot )].empty() ) {
+                const auto hero = std::find_if( slots.begin(), slots.end(), []( const ArmySlotInfo & s ) { return s.hero; } );
+                const auto stack = std::find_if( slots.begin(), slots.end(), []( const ArmySlotInfo & s ) { return !s.empty(); } );
+                selectedArmySlot = static_cast<int32_t>( hero != slots.end() ? hero - slots.begin() : stack != slots.end() ? stack - slots.begin() : 0 );
+            }
             const ArmySlotInfo & slot = slots[static_cast<size_t>( selectedArmySlot )];
             const Kingdom::HeroState * hero = heroPlayer < kingdom.heroes.size() ? &kingdom.heroes[heroPlayer] : nullptr;
             const int32_t movement = hero != nullptr ? hero->movement : 0;
@@ -2492,11 +2797,21 @@ namespace Game
             // hero_level.dialog), and its stats from its level L (t_hero +0x6A0):
             //   hit points  (100 + artifact %) x ((100 L - 100) / 10 + 100) / 100  (FUN_0072A1F0);
             //   damage      16 + (16 L - 16) / 10  to  24 + (24 L - 24) / 10  (FUN_0072A090 / FUN_0072A130);
-            //   mana        "%i / %i": current (+0x798) of 10 + 10 per magic skill level step + the
-            //               hero's spell point bonus (+0x2C) (FUN_00729FF0).
-            // A creature: "<count> <name>" and its table.creatures row. Move is "%i / %i", the
-            // army's movement left and its day's movement, in hundreds.
+            //   mana        "%i / %i": current (+0x798) of 10 + (5 m + 5) x 2 for each of the five
+            //               spell point skills it has at mastery m (the ids at 0x00989000:
+            //               Healing, Enchantment, Occultism, Conjuration, Herbalism) + artifacts +
+            //               the hero's spell point bonus (+0x2C) (FUN_00729FF0).
+            //   skills      in the eight holders, in FUN_0064D7E0's order (panelSkillOrder).
+            // A creature: "<count> <name>", its table.creatures row, and its abilities in the
+            // holders (record +0xC0). It has no class line: FUN_0064CC00 hides that window unless
+            // the slot is a hero, and gives it the record's +0xA4 text - the Long Help Text
+            // (FUN_006555C0 keeps column 26, Short Help, at +0x94 and column 27 at +0xA4) - as help.
+            // Move is "%i / %i", the army's movement left and its day's movement, in hundreds.
+            // The Damage box adds FUN_00725860 to both ends: for a hero, its artifacts' damage
+            // bonus (a t_artifact visitor over the equipped slots); a creature gets 0. ❓ Not yet:
+            // artifacts are carried but not equipped, so it is 0 here too.
             std::string name, classLine, health, damage, mana;
+            const std::vector<std::pair<int32_t, std::string>> holderIcons = armyHolderIcons( slot );
             if ( slot.hero ) {
                 const int32_t level = hero != nullptr ? levelOfExperience( hero->experience ) : 1;
                 name = heroDisplayName( startingHero, map.gameSeed );
@@ -2504,7 +2819,11 @@ namespace Game
                             + ( startingHero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[startingHero.mainClass] : std::string() );
                 health = std::to_string( ( 100 * ( ( 100 * level - 100 ) / 10 + 100 ) ) / 100 );
                 damage = std::to_string( 16 + ( 16 * level - 16 ) / 10 ) + "-" + std::to_string( 24 + ( 24 * level - 24 ) / 10 );
-                const int32_t spellPoints = 10 + ( hero != nullptr ? hero->spellPoints : 0 );
+                const std::vector<std::pair<int32_t, int32_t>> skills = startingSkills( startingHero );
+                int32_t spellPoints = 10 + ( hero != nullptr ? hero->spellPoints : 0 );
+                for ( const auto & [skill, mastery] : skills )
+                    if ( skill == 21 || skill == 24 || skill == 27 || skill == 30 || skill == 33 )
+                        spellPoints += ( mastery * 5 + 5 ) * 2;
                 mana = std::to_string( spellPoints ) + " / " + std::to_string( spellPoints );
             }
             else {
@@ -2513,6 +2832,25 @@ namespace Game
                     health = ( *row )[7];
                     damage = ( *row )[8] + "-" + ( *row )[9];
                     mana = ( *row )[15] + " / " + ( *row )[15];
+                }
+            }
+            // The holders: the icon, then a skill's mastery mark over it.
+            for ( size_t i = 0; i < holderIcons.size(); ++i ) {
+                const std::string marker = "creature_skill_" + std::to_string( i + 1 );
+                const engine4heroes::Sprite * holder = namedPiece( marker.c_str() );
+                if ( holder == nullptr )
+                    continue;
+                const auto & [id, keyword] = holderIcons[i];
+                const std::map<std::string, engine4heroes::Sprite> & icons = id < 0 ? abilityIcons : skillIcons[static_cast<size_t>( primarySkillOf( id / 5 ) )];
+                const auto icon = icons.find( keyword );
+                if ( icon == icons.end() )
+                    continue;
+                // The 52 px art in the 53 px holder, at its corner.
+                engine4heroes::Blit( icon->second, display, holder->x() + icon->second.x(), holder->y() + icon->second.y() );
+                if ( id >= 0 && id % 5 > 0 ) {
+                    const auto mark = icons.find( masteryKeywords[static_cast<size_t>( id % 5 )] );
+                    if ( mark != icons.end() )
+                        engine4heroes::Blit( mark->second, display, holder->x() + mark->second.x(), holder->y() + mark->second.y() );
                 }
             }
             write( "creature_name", name, engine4heroes::FontSize::NORMAL );
@@ -2537,7 +2875,7 @@ namespace Game
                     const int32_t x = armyStripOrigin.first + place.x, y = armyStripOrigin.second + place.y;
                     // The piece's origin: its own point less its offset in the layer.
                     const int32_t originX = x - place.piece->x(), originY = y - place.piece->y();
-                    if ( i < slots.size() ) {
+                    if ( i < slots.size() && !slots[i].empty() && static_cast<int32_t>( i ) != liftedArmySlot ) {
                         const engine4heroes::Sprite * portrait = slots[i].hero ? &heroPortrait52Art : creatureIcon( slots[i].creature );
                         if ( portrait != nullptr && !portrait->empty() )
                             engine4heroes::Blit( *portrait, display, originX + creatureRingArt.portrait.x, originY + creatureRingArt.portrait.y );
@@ -2563,10 +2901,14 @@ namespace Game
                 const auto inset = creatureRingArt.pieces.find( "inset" );
                 const auto insetText = creatureRingArt.pieces.find( "inset_text" );
                 for ( size_t i = 0; i < creatureRingPlaces.size() && i < slots.size(); ++i ) {
-                    if ( slots[i].hero || inset == creatureRingArt.pieces.end() || insetText == creatureRingArt.pieces.end() )
+                    if ( slots[i].empty() || static_cast<int32_t>( i ) == liftedArmySlot || inset == creatureRingArt.pieces.end() || insetText == creatureRingArt.pieces.end() )
                         continue;
                     const CreatureRingPlace & place = creatureRingPlaces[i];
                     const int32_t originX = armyStripOrigin.first + place.x - place.piece->x(), originY = armyStripOrigin.second + place.y - place.piece->y();
+                    if ( slots[i].hero ) {
+                        drawHeroInset( display, originX, originY );
+                        continue;
+                    }
                     engine4heroes::Blit( inset->second, display, originX + inset->second.x(), originY + inset->second.y() );
                     // 🟡 The original's text colour is not traced ((200,200,200) is its second colour).
                     const engine4heroes::Text count{ std::to_string( slots[i].count ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
@@ -3151,8 +3493,8 @@ namespace Game
             heroFacing = AdvActor::S;
             const std::vector<int32_t> facings = ObjectRenderer::placementFacings( map );
             for ( size_t i = 0; i < map.armies.size(); ++i ) {
-                const H4Map::ArmyStack & army = map.armies[i];
-                if ( army.hasHero && army.level == heroLevel && army.row == startingHero.row && army.col == startingHero.col ) {
+                const H4Map::ArmyStack & stack = map.armies[i];
+                if ( stack.hasHero && stack.level == heroLevel && stack.row == startingHero.row && stack.col == startingHero.col ) {
                     heroFacing = facings[i];
                     break;
                 }
@@ -4625,7 +4967,27 @@ namespace Game
         constexpr int32_t cursorActivate = -4; // the rearing horse: the path ends by visiting an object
         int32_t shownCursor = -2;
         int32_t shownCursorTurns = 1;
+        // A stack being dragged in the army strip: the pressed slot (-1 for none), whether the
+        // cursor has moved off it yet, and whether it is a Shift split. The cursor carries the
+        // stack's portrait meanwhile (t_drag_creature, FUN_00706CC0: its "portrait").
+        int32_t armyDragFrom = -1;
+        bool armyDragActive = false;
+        bool armyDragSplit = false;
+        bool armyLeftWasDown = false;
+        engine4heroes::Point armyDragStart{ 0, 0 };
+        constexpr int32_t cursorDrag = -5;
         const auto updateCursor = [&]( const engine4heroes::Point & step ) {
+            if ( armyDragActive && armyDragFrom >= 0 ) {
+                if ( shownCursor == cursorDrag )
+                    return;
+                const ArmySlotInfo & stack = army[static_cast<size_t>( armyDragFrom )];
+                const engine4heroes::Sprite * portrait = stack.hero ? &heroPortrait52Art : creatureIcon( stack.creature );
+                if ( portrait != nullptr && !portrait->empty() ) {
+                    shownCursor = cursorDrag;
+                    Cursor::Get().setCustomImage( *portrait, { portrait->width() / 2, portrait->height() / 2 } );
+                    return;
+                }
+            }
             const bool overBorder = SDL_GetMouseFocus() != nullptr && inScrollBand( events.getMouseCursorPos() );
             int32_t wanted = cursorPointer;
             if ( overBorder && scrollCursors.valid() && ( step.x != 0 || step.y != 0 ) )
@@ -4681,6 +5043,748 @@ namespace Game
         int pressedMenuButton = -1;
         drawMenuButtons( hoveredMenuButton, pressedMenuButton );
         redraw();
+        // Help texts (UI.md 5, "Help texts"). Each panel element has a balloon text - shown after
+        // the cursor has rested on it for a second (FUN_0071DBF0 -> FUN_007209E0 -> t_help_balloon)
+        // - and a right-click text, shown in a message box while the right button is held
+        // (FUN_007200A0 -> FUN_00845290). The texts are table.interface.h4d's, keyed as heroes4.exe
+        // keys them; the skill holders' are table.skills' and table.creature_abilities'.
+        // ❓ Not yet: the army strip's slots, the name and class line, the army list's column and
+        // the town list.
+        struct PanelHelp
+        {
+            engine4heroes::Rect area{ 0, 0, 0, 0 };
+            std::string balloon;
+            std::string rightClick;
+        };
+        const auto panelHelpAt = [&]( const engine4heroes::Point & point ) -> PanelHelp {
+            const auto contains = []( const engine4heroes::Rect & r, const engine4heroes::Point & p ) {
+                return r.width > 0 && p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height;
+            };
+            const auto fromTable = [&]( const engine4heroes::Rect & area, const char * window, const char * item,
+                                        const std::vector<std::pair<std::string, std::string>> & values = {} ) {
+                const auto [balloon, rightClick] = interfaceHelp( window, item );
+                return PanelHelp{ area, fillText( balloon, values ), fillText( rightClick, values ) };
+            };
+            // The menu strip's buttons, in their spec order (the adventure_map rows).
+            static constexpr std::array<const char *, 7> menuItems{ "system_menu", "game_menu", "underground", "cast_spell", "move_army", "marketplace", "kingdom_overview" };
+            for ( size_t i = 0; i < menuButtons.size() && i < menuItems.size(); ++i )
+                if ( contains( menuButtons[i].hit, point ) )
+                    return fromTable( menuButtons[i].hit, "adventure_map", i == 2 && viewLevel != 0 ? "surface" : menuItems[i] );
+            if ( endTurnButtonLoaded && contains( endTurnButton.hit, point ) )
+                return fromTable( endTurnButton.hit, "adventure_map", "end_turn" );
+            if ( contains( { adventureFrame.dayScroll.x, adventureFrame.dayScroll.y, 193, 48 }, point ) )
+                return fromTable( { adventureFrame.dayScroll.x, adventureFrame.dayScroll.y, 193, 48 }, "adventure_map", "calendar" );
+            if ( contains( minimapBox, point ) )
+                return fromTable( minimapBox, "adventure_map", "mini_map" );
+            static constexpr std::array<const char *, 7> materialItems{ "gold", "wood", "ore", "crystal", "sulfur", "mercury", "gems" };
+            for ( size_t i = 0; i < adventureFrame.materialValues.size(); ++i )
+                if ( contains( adventureFrame.materialValues[i], point ) )
+                    return fromTable( adventureFrame.materialValues[i], "shared", materialItems[i] );
+
+            // The army list: the played hero's ring (FUN_00541830's help texts).
+            const std::vector<engine4heroes::Rect> rings = ringRects();
+            if ( !rings.empty() ) {
+                const engine4heroes::Rect & ring = rings.front();
+                const engine4heroes::Rect moveBar{ ring.x + ringArt.moveBar.x(), ring.y + ringArt.moveBar.y(), ringArt.moveBar.width(), ringArt.moveBar.height() };
+                const engine4heroes::Rect strengthBar{ ring.x + ringArt.strengthBar.x(), ring.y + ringArt.strengthBar.y(), ringArt.strengthBar.width(),
+                                                       ringArt.strengthBar.height() };
+                if ( contains( moveBar, point ) )
+                    return fromTable( moveBar, "shared", "army_ring_distance", { { "distance", std::to_string( ringMovement() / 100 ) } } );
+                if ( contains( strengthBar, point ) )
+                    return fromTable( strengthBar, "shared", "army_ring_strength" );
+                const engine4heroes::Rect portrait{ ring.x + ringArt.portrait.x, ring.y + ringArt.portrait.y, ringArt.portrait.width, ringArt.portrait.height };
+                if ( contains( portrait, point ) ) {
+                    // "<name>, level <level> <class>". 🟡 The exact format string is not traced.
+                    const int32_t level = heroPlayer < kingdom.heroes.size() ? levelOfExperience( kingdom.heroes[heroPlayer].experience ) : 1;
+                    return { portrait,
+                             heroDisplayName( startingHero, map.gameSeed ) + ", level " + std::to_string( level )
+                                 + ( startingHero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[startingHero.mainClass] : std::string() ),
+                             {} };
+                }
+            }
+
+            // The army info area: the stat icons, morale, luck and the eight holders.
+            for ( const auto & [marker, item] : { std::pair<const char *, const char *>{ "health_icon", "hit_points" },
+                                                  { "damage_icon", "damage" },
+                                                  { "move_icon", "movement" },
+                                                  { "mana_icon", "spell_points" },
+                                                  { "morale", "morale" },
+                                                  { "luck", "luck" } } )
+                if ( const engine4heroes::Sprite * piece = namedPiece( marker ); piece != nullptr && contains( pieceRect( *piece ), point ) )
+                    return fromTable( pieceRect( *piece ), "shared", item );
+            const std::vector<ArmySlotInfo> slots = armySlots();
+            if ( selectedArmySlot >= 0 && selectedArmySlot < static_cast<int32_t>( slots.size() ) ) {
+                const std::vector<std::pair<int32_t, std::string>> icons = armyHolderIcons( slots[static_cast<size_t>( selectedArmySlot )] );
+                for ( size_t i = 0; i < icons.size(); ++i ) {
+                    const std::string marker = "creature_skill_" + std::to_string( i + 1 );
+                    const engine4heroes::Sprite * holder = namedPiece( marker.c_str() );
+                    if ( holder == nullptr || !contains( pieceRect( *holder ), point ) )
+                        continue;
+                    const auto & [id, keyword] = icons[i];
+                    // A skill: its table.skills row "<keyword>_<mastery>" (FUN_008544C0). An ability:
+                    // its table.creature_abilities row (FUN_0063EEC0). Both are Name, Help Text.
+                    const std::string key = id >= 0 ? keyword + "_" + masteryKeywords[static_cast<size_t>( id % 5 )] : keyword;
+                    const auto & table = keywordTable( id >= 0 ? "table.skills.h4d" : "table.creature_abilities.h4d" );
+                    const auto row = table.find( key );
+                    if ( row == table.end() || row->second.size() < 2 )
+                        return { pieceRect( *holder ), {}, {} };
+                    return { pieceRect( *holder ), row->second[0], row->second[1] };
+                }
+            }
+            return {};
+        };
+        // Drops the stack dragged from slot `from` on slot `to` (FUN_00646D40; see the strip's drag
+        // handling below). A split asks for the counts at `anchor`.
+        // The move itself, between any two slots (the strip's, or the army screen's two rows): an
+        // empty target takes the stack, the same creature merges, anything else swaps. A split asks
+        // for the counts and leaves the source's rest behind. False when nothing moved.
+        const auto moveStack = [&]( ArmySlotInfo & source, ArmySlotInfo & target, const bool split, const engine4heroes::Point & mouse ) {
+            const bool sameCreature = !source.hero && !target.hero && !target.empty() && source.creature == target.creature;
+            if ( split ) {
+                if ( !target.empty() && !sameCreature )
+                    return false;
+                const std::string title = fillText( "Split %creatures", { { "creatures", creatureName( source.creature, true ) } } );
+                std::string keyword = AdvActor::creatureKeyword( source.creature );
+                std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                const auto icon = creatureIcons82.find( keyword );
+                const int32_t dest = Game::showSplitDialog( title, icon == creatureIcons82.end() ? nullptr : &icon->second, source.count,
+                                                            target.empty() ? 0 : target.count, mouse.x, mouse.y );
+                if ( dest <= 0 )
+                    return false;
+                const int32_t total = source.count + ( target.empty() ? 0 : target.count );
+                target = { false, source.creature, dest };
+                source.count = total - dest;
+                if ( source.count <= 0 )
+                    source = {};
+                return true;
+            }
+            if ( sameCreature ) {
+                target.count += source.count;
+                source = {};
+            }
+            else
+                std::swap( source, target );
+            return true;
+        };
+        const auto dropArmyStack = [&]( const int32_t from, const int32_t to, const bool split, const engine4heroes::Point & mouse ) {
+            ArmySlotInfo & source = army[static_cast<size_t>( from )];
+            ArmySlotInfo & target = army[static_cast<size_t>( to )];
+            const bool splitShown = split && ( target.empty() || ( !target.hero && target.creature == source.creature ) );
+            if ( moveStack( source, target, split, mouse ) )
+                selectedArmySlot = to;
+            if ( splitShown ) {
+                // The dialog covered the map and the panel.
+                drawFrame();
+                drawArmyList( false );
+                drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                redraw();
+            }
+        };
+        // The army screen (t_army_dialog: constructor FUN_00527E70, opened by FUN_004B63E0 - from
+        // the army list's ring, FUN_0053EC10 - and run modally; the texts FUN_005319F0 builds).
+        // An 800x600 layout, layers.dialog.army.layout.h4d (the same as layers.dialog.army.h4d),
+        // centred on larger screens (UI.md 5, "The army screen"):
+        //   - the top: Portrait_Border with the portrait in creature_portrait, name_text,
+        //     class_text, and the statistics - an icon and a "_Text" box each;
+        //   - a hero: Hero_Background, its skills in Skill_Frame (skill_1..4, then the rows),
+        //     its equipment doll in hero_inventory (layers.dialog.army.<alignment>_<magic|might>_
+        //     <gender>.h4d: Background plus the 14 slot markers) and the backpack slots;
+        //   - a creature: Creature_Background, its abilities in Abilities_Frame, the creature in
+        //     creature_box and its description in creature_text;
+        //   - the army: the seven rings on Double_Ring_Background (creature_circles), where stacks
+        //     drag as in the adventure panel;
+        //   - the buttons: ok_button closes it, dismiss removes the selected stack.
+        // ❓ Not yet: the army list on the right, equipping artifacts, the spell book, the
+        // formation and move-army buttons, the Split button (Shift-drag splits), the biography.
+        const auto showArmyScreen = [&]( const std::string & previewPath ) {
+            const std::map<std::string, engine4heroes::Sprite> layout = layerByName( "layers.dialog.army.layout.h4d" );
+            if ( layout.empty() )
+                return;
+            const int32_t ox = std::max( 0, ( display.width() - 800 ) / 2 ), oy = std::max( 0, ( display.height() - 600 ) / 2 );
+            const auto part = [&layout]( const char * name ) -> const engine4heroes::Sprite * {
+                std::string key = name; // layerByName keeps the names lower-cased
+                std::transform( key.begin(), key.end(), key.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                const auto found = layout.find( key );
+                return found == layout.end() ? nullptr : &found->second;
+            };
+            const auto area = [&]( const char * name ) {
+                const engine4heroes::Sprite * piece = part( name );
+                return piece == nullptr ? engine4heroes::Rect{ 0, 0, 0, 0 } : engine4heroes::Rect{ ox + piece->x(), oy + piece->y(), piece->width(), piece->height() };
+            };
+            const auto blitPart = [&]( const char * name ) {
+                if ( const engine4heroes::Sprite * piece = part( name ) )
+                    engine4heroes::Blit( *piece, display, ox + piece->x(), oy + piece->y() );
+            };
+            // The doll: the class's alignment and kind, and the hero's gender.
+            static constexpr std::array<const char *, 11> dollNames{ "life_might",  "life_magic",   "order_might", "order_magic",  "death_might", "death_magic",
+                                                                     "chaos_might", "chaos_magic", "nature_might", "nature_magic", "might_might" };
+            const std::map<std::string, engine4heroes::Sprite> doll
+                = startingHero.mainClass < dollNames.size()
+                      ? layerByName( std::string( "layers.dialog.army." ) + dollNames[startingHero.mainClass] + ( startingHero.gender == 1 ? "_male" : "_female" ) + ".h4d" )
+                      : std::map<std::string, engine4heroes::Sprite>{};
+            const engine4heroes::Sprite heroPortrait82 = heroPortrait52( heroKeyword( startingHero, map.gameSeed ), 82 );
+            engine4heroes::Image snapshot;
+            engine4heroes::Copy( display, snapshot );
+
+            // The screen's fourteen slots: 0-6 the army, 7-13 the lower row, where the original
+            // gathers the troops that leave as a new army (FUN_00527E70 builds the screen over
+            // Double_Ring_Background when opened from the adventure map). The engine plays one
+            // army, so what is left in the lower row goes back up when the screen closes
+            // (returnLowerRow). ❓ Not yet: leaving the lower row on the map as a second army.
+            std::array<ArmySlotInfo, 7> lower{};
+            const auto slotAt = [&]( const int32_t i ) -> ArmySlotInfo & { return i < 7 ? army[static_cast<size_t>( i )] : lower[static_cast<size_t>( i - 7 )]; };
+            int32_t selected = selectedArmySlot;
+            int32_t lifted = -1;
+            // The rings in two rows on Double_Ring_Background, from the corner of creature_circles:
+            // the upper row top_left, five tops, top_right; the lower row bottom_left, five bottoms,
+            // bottom_right, starting where the upper row's pieces end (ring style table at
+            // 0x00984B50: each piece starts where the previous one ends). The rows interlock: the
+            // lower rings sit 64 px under the upper ones and 59 px apart, as on the original screen.
+            // 🟡 The style index the screen passes to FUN_006439C0 is not traced; the spacing
+            // matches screenshots of heroes4.exe.
+            const std::vector<CreatureRingPlace> screenRings = [&creatureRingArt]() {
+                std::vector<CreatureRingPlace> places;
+                for ( const char * row : { "top", "bottom" } ) {
+                    int32_t x = 0;
+                    for ( size_t i = 0; i < 7; ++i ) {
+                        const std::string name = i == 0 ? std::string( row ) + "_left" : i == 6 ? std::string( row ) + "_right" : std::string( row );
+                        const auto piece = creatureRingArt.pieces.find( name );
+                        const auto highlight = creatureRingArt.pieces.find( name + "_highlight" );
+                        const auto top = creatureRingArt.pieces.find( "top" );
+                        if ( piece == creatureRingArt.pieces.end() || top == creatureRingArt.pieces.end() )
+                            return std::vector<CreatureRingPlace>{};
+                        const int32_t y = std::string( row ) == "top" ? 0 : top->second.y() + top->second.height();
+                        places.push_back( { &piece->second, highlight == creatureRingArt.pieces.end() ? nullptr : &highlight->second, x, y } );
+                        x += piece->second.width();
+                    }
+                }
+                return places;
+            }();
+            const engine4heroes::Rect circles = area( "creature_circles" );
+            const auto ringPortraitRect = [&]( const size_t i ) {
+                const CreatureRingPlace & place = screenRings[i];
+                return engine4heroes::Rect{ circles.x + place.x - place.piece->x() + creatureRingArt.portrait.x, circles.y + place.y - place.piece->y() + creatureRingArt.portrait.y,
+                                            creatureRingArt.portrait.width, creatureRingArt.portrait.height };
+            };
+            engine4heroes::Button okButton{ ImageId::LAYERS_BUTTON_OK, 3, 2 };
+            okButton.setPosition( area( "ok_button" ).x, area( "ok_button" ).y );
+            std::vector<engine4heroes::Sprite> dismissArt = loadLayers( "layers.button.dismiss.h4d" ); // Disabled, Highlighted, Pressed, Released
+            const engine4heroes::Rect dismissArea{ area( "dismiss" ).x, area( "dismiss" ).y, dismissArt.size() >= 4 ? dismissArt[3].width() : 52,
+                                                   dismissArt.size() >= 4 ? dismissArt[3].height() : 36 };
+            // The other buttons: their own resources at the layout's markers (the markers
+            // Move_Army_Down / Move_Army_Up / split_button / Hide_Potions_Button are empty frames).
+            //   - move_down / move_up: every troop of one row to the other; disabled while the
+            //     source row is empty;
+            //   - split: toggles split mode - the next drag asks for the counts (as Shift-drag);
+            //   - hide_potion: Show_Potions (help "hide_potions", sort potions to the bottom of the
+            //     backpack) and, when sorting, Hide_Potions (help "undo_hide_potions");
+            //   - the formations loose / tight / square: the army's formation shows pressed.
+            const std::map<std::string, engine4heroes::Sprite> moveDownArt = layerByName( "layers.button.move_down.h4d" );
+            const std::map<std::string, engine4heroes::Sprite> moveUpArt = layerByName( "layers.button.move_up.h4d" );
+            const std::map<std::string, engine4heroes::Sprite> splitArt = layerByName( "layers.button.split.h4d" );
+            const std::map<std::string, engine4heroes::Sprite> potionArt = layerByName( "layers.button.hide_potion.h4d" );
+            const std::map<std::string, engine4heroes::Sprite> armyListArt = layerByName( "layers.adventure.army_rings.h4d" );
+            const auto artSize = []( const std::map<std::string, engine4heroes::Sprite> & art, const char * state, const engine4heroes::Rect & at ) {
+                const auto found = art.find( state );
+                return found == art.end() ? engine4heroes::Rect{ at.x, at.y, 0, 0 }
+                                          : engine4heroes::Rect{ at.x + found->second.x(), at.y + found->second.y(), found->second.width(), found->second.height() };
+            };
+            const engine4heroes::Rect moveDownArea = artSize( moveDownArt, "released", area( "Move_Army_Down" ) );
+            const engine4heroes::Rect moveUpArea = artSize( moveUpArt, "released", area( "Move_Army_Up" ) );
+            const engine4heroes::Rect splitArea = artSize( splitArt, "released", area( "split_button" ) );
+            const engine4heroes::Rect potionArea = artSize( potionArt, "show_potions_released", area( "Hide_Potions_Button" ) );
+            static constexpr std::array<const char *, 3> formationNames{ "loose", "tight", "square" };
+            const auto formationArea = [&]( const size_t i ) { return area( ( std::string( formationNames[i] ) + "_Released" ).c_str() ); };
+            Kingdom::HeroState * heroState = heroPlayer < kingdom.heroes.size() ? &kingdom.heroes[heroPlayer] : nullptr;
+            bool splitMode = false;
+            const auto rowEmpty = [&]( const int32_t first ) {
+                for ( int32_t i = first; i < first + 7; ++i )
+                    if ( !slotAt( i ).empty() )
+                        return false;
+                return true;
+            };
+            // Every stack of one row to the other: onto the same creature, else into its own
+            // column when free, else the first free slot. False when something did not fit.
+            const auto moveRow = [&]( const int32_t from, const int32_t to ) {
+                bool all = true;
+                for ( int32_t i = 0; i < 7; ++i ) {
+                    ArmySlotInfo & source = slotAt( from + i );
+                    if ( source.empty() )
+                        continue;
+                    int32_t place = -1;
+                    for ( int32_t j = 0; j < 7 && place < 0 && !source.hero; ++j )
+                        if ( !slotAt( to + j ).empty() && !slotAt( to + j ).hero && slotAt( to + j ).creature == source.creature )
+                            place = to + j;
+                    if ( place < 0 && slotAt( to + i ).empty() )
+                        place = to + i;
+                    for ( int32_t j = 0; j < 7 && place < 0; ++j )
+                        if ( slotAt( to + j ).empty() )
+                            place = to + j;
+                    if ( place < 0 ) {
+                        all = false;
+                        continue;
+                    }
+                    moveStack( source, slotAt( place ), false, { 0, 0 } );
+                    if ( selected == from + i )
+                        selected = place;
+                }
+                return all;
+            };
+
+            // A word-wrapped block in a box, from its top.
+            const auto writeBlock = [&]( const engine4heroes::Rect & box, const std::string & text, const engine4heroes::FontType font ) {
+                std::vector<std::string> lines;
+                std::string line;
+                std::istringstream words( text );
+                for ( std::string word; words >> word; ) {
+                    const std::string candidate = line.empty() ? word : line + " " + word;
+                    if ( !line.empty() && engine4heroes::Text{ candidate, font }.width() > box.width ) {
+                        lines.push_back( line );
+                        line = word;
+                    }
+                    else
+                        line = candidate;
+                }
+                if ( !line.empty() )
+                    lines.push_back( line );
+                int32_t y = box.y;
+                for ( const std::string & l : lines ) {
+                    const engine4heroes::Text t{ l, font };
+                    if ( y + t.height() > box.y + box.height )
+                        break;
+                    t.draw( box.x + ( box.width - t.width() ) / 2, y, display );
+                    y += t.height() + 1;
+                }
+            };
+            const auto writeCentred = [&]( const engine4heroes::Rect & box, const std::string & text, const engine4heroes::FontSize size ) {
+                if ( box.width <= 0 || text.empty() )
+                    return;
+                // "22\n(22)": the lines stacked, the block centred in the box.
+                std::vector<engine4heroes::Text> lines;
+                int32_t height = 0;
+                for ( size_t start = 0; start <= text.size(); ) {
+                    const size_t end = std::min( text.find( '\n', start ), text.size() );
+                    lines.emplace_back( text.substr( start, end - start ), engine4heroes::FontType{ size, engine4heroes::FontColor::GRAY } );
+                    height += lines.back().height();
+                    start = end + 1;
+                }
+                const int32_t lineHeight = lines.size() > 1 ? std::max( 1, ( box.height + 2 ) / static_cast<int32_t>( lines.size() ) ) : 0;
+                int32_t y = lines.size() > 1 ? box.y + ( box.height - lineHeight * static_cast<int32_t>( lines.size() ) ) / 2 : box.y + ( box.height - height ) / 2;
+                for ( const engine4heroes::Text & t : lines ) {
+                    t.draw( box.x + ( box.width - t.width() ) / 2, lines.size() > 1 ? y + ( lineHeight - t.height() ) / 2 : y, display );
+                    y += lines.size() > 1 ? lineHeight : t.height();
+                }
+            };
+
+            const auto paint = [&]() {
+                engine4heroes::Copy( snapshot, display );
+                blitPart( "Background" );
+                const ArmySlotInfo & slot = slotAt( selected );
+                const Kingdom::HeroState * state = heroState;
+                std::map<std::string, std::string> values;
+                std::string name, classLine;
+                if ( slot.hero ) {
+                    blitPart( "Hero_Background" );
+                    blitPart( "Skill_Frame" );
+                    const int32_t level = state != nullptr ? levelOfExperience( state->experience ) : 1;
+                    name = heroDisplayName( startingHero, map.gameSeed );
+                    classLine = "Level " + std::to_string( level )
+                                + ( startingHero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[startingHero.mainClass] : std::string() );
+                    if ( !heroPortrait82.empty() ) {
+                        const engine4heroes::Rect box = area( "creature_portrait" );
+                        engine4heroes::Blit( heroPortrait82, display, box.x + ( box.width - heroPortrait82.width() ) / 2, box.y + ( box.height - heroPortrait82.height() ) / 2 );
+                    }
+                    // Skills: the panel's order, four to a row (skill_1..4, then skill_row_2..5).
+                    const std::vector<std::pair<int32_t, int32_t>> all = startingSkills( startingHero );
+                    const std::vector<std::pair<int32_t, int32_t>> ordered = panelSkillOrder( all );
+                    for ( size_t i = 0; i < ordered.size() && i < 20; ++i ) {
+                        const auto & [skill, mastery] = ordered[i];
+                        const std::map<std::string, engine4heroes::Sprite> & icons = skillIcons[static_cast<size_t>( primarySkillOf( skill ) )];
+                        const auto icon = icons.find( skillKeywords[static_cast<size_t>( skill )] );
+                        if ( icon == icons.end() )
+                            continue;
+                        const engine4heroes::Rect cell = i < 4 ? area( ( "skill_" + std::to_string( i + 1 ) ).c_str() )
+                                                               : engine4heroes::Rect{ area( ( "skill_" + std::to_string( i % 4 + 1 ) ).c_str() ).x,
+                                                                                      area( ( "skill_row_" + std::to_string( i / 4 + 1 ) ).c_str() ).y, 52, 52 };
+                        engine4heroes::Blit( icon->second, display, cell.x + icon->second.x(), cell.y + icon->second.y() );
+                        if ( mastery > 0 ) {
+                            const auto mark = icons.find( masteryKeywords[static_cast<size_t>( mastery )] );
+                            if ( mark != icons.end() )
+                                engine4heroes::Blit( mark->second, display, cell.x + mark->second.x(), cell.y + mark->second.y() );
+                        }
+                    }
+                    // The doll and the backpack. ❓ Not yet: equipped artifacts - the hero carries
+                    // what it found in the backpack.
+                    const auto dollBackground = doll.find( "background" );
+                    const engine4heroes::Rect inventory = area( "hero_inventory" );
+                    if ( dollBackground != doll.end() )
+                        engine4heroes::Blit( dollBackground->second, display, inventory.x + dollBackground->second.x(), inventory.y + dollBackground->second.y() );
+                    if ( state != nullptr ) {
+                        // Sorting keeps the order but moves the potions ("artifacts.potions.*") last.
+                        std::vector<std::string> carried = state->artifacts;
+                        if ( state->sortPotions )
+                            std::stable_partition( carried.begin(), carried.end(), []( const std::string & artifact ) {
+                                std::string lowered = artifact;
+                                std::transform( lowered.begin(), lowered.end(), lowered.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                                return lowered.find( ".potions." ) == std::string::npos;
+                            } );
+                        for ( size_t i = 0; i < carried.size() && i < 10; ++i ) {
+                            const engine4heroes::Rect cell = area( ( "backpack " + std::to_string( i + 1 ) + " slot" ).c_str() );
+                            const engine4heroes::Sprite icon = Game::artifactIcon( carried[i] );
+                            if ( !icon.empty() && cell.width > 0 )
+                                engine4heroes::Blit( icon, display, cell.x + ( cell.width - icon.width() ) / 2, cell.y + ( cell.height - icon.height() ) / 2 );
+                        }
+                    }
+                    // The statistics. Hit points and damage as the info area; attack and defense
+                    // are 10 x the skill tables' multipliers (0x009891B8 Melee, 0x009891D0 Archery,
+                    // 0x00989188 Combat - their help texts give the same numbers) plus the
+                    // hero's bonuses; speed is 6 + its bonus (FUN_0072A270); shots 12 with Archery,
+                    // 24 from Master (FUN_0072A2F0). 🟡 That the screen shows 10 x the multiplier,
+                    // and what raises them with level, is not traced.
+                    int32_t melee = -1, archery = -1, combat = -1;
+                    for ( const auto & [skill, mastery] : all ) {
+                        if ( skill == 12 )
+                            melee = mastery;
+                        if ( skill == 13 )
+                            archery = mastery;
+                        if ( skill == 1 )
+                            combat = mastery;
+                    }
+                    static constexpr std::array<int32_t, 6> meleeAttack{ 10, 15, 20, 30, 40, 40 };
+                    static constexpr std::array<int32_t, 6> rangedAttack{ 7, 10, 15, 20, 30, 30 };
+                    static constexpr std::array<int32_t, 6> defense{ 10, 15, 20, 30, 40, 60 };
+                    const int32_t attackBonus = state != nullptr ? state->damage : 0;
+                    const int32_t defenseBonus = state != nullptr ? state->defense : 0;
+                    values["Melee_Attack_Text"] = std::to_string( meleeAttack[static_cast<size_t>( melee + 1 )] + attackBonus );
+                    // Without Archery a hero cannot shoot: Ranged Attack and Shots read "N/A", as in heroes4.exe.
+                    values["Ranged_Attack_Text"] = archery < 0 ? "N/A" : std::to_string( rangedAttack[static_cast<size_t>( archery + 1 )] + attackBonus );
+                    values["Melee_Defense_Text"] = std::to_string( defense[static_cast<size_t>( combat + 1 )] + defenseBonus );
+                    values["Ranged_Defense_Text"] = values["Melee_Defense_Text"];
+                    values["Hit_Points_Text"] = std::to_string( ( 100 * ( ( 100 * level - 100 ) / 10 + 100 ) ) / 100 );
+                    values["Damage_Text"] = std::to_string( 16 + ( 16 * level - 16 ) / 10 ) + "-" + std::to_string( 24 + ( 24 * level - 24 ) / 10 );
+                    values["Speed_Text"] = std::to_string( std::max( 1, 6 + ( state != nullptr ? state->speed : 0 ) ) );
+                    values["Shots_Text"] = archery < 0 ? "N/A" : std::to_string( archery > 3 ? 24 : 12 );
+                    values["Experience_Text"] = formatMaterial( state != nullptr ? state->experience : 0 );
+                    int32_t spellPoints = 10 + ( state != nullptr ? state->spellPoints : 0 );
+                    for ( const auto & [skill, mastery] : all )
+                        if ( skill == 21 || skill == 24 || skill == 27 || skill == 30 || skill == 33 )
+                            spellPoints += ( mastery * 5 + 5 ) * 2;
+                    // Spell points and movement: what is left over the maximum in brackets, two lines.
+                    values["Spell_Points_Text"] = std::to_string( spellPoints ) + "\n(" + std::to_string( spellPoints ) + ")";
+                    values["Move_Text"] = std::to_string( ( state != nullptr ? state->movement : 0 ) / 100 ) + "\n(" + std::to_string( dailyLandMovement / 100 ) + ")";
+                }
+                else {
+                    blitPart( "Creature_Background" );
+                    blitPart( "Abilities_Frame" );
+                    name = std::to_string( slot.count ) + " " + creatureName( slot.creature, slot.count != 1 );
+                    std::string keyword = AdvActor::creatureKeyword( slot.creature );
+                    std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    const auto icon82 = creatureIcons82.find( keyword );
+                    if ( icon82 != creatureIcons82.end() ) {
+                        // 🟡 The original shows the creature's animated combat figure in creature_box.
+                        for ( const char * box : { "creature_portrait", "creature_box" } ) {
+                            const engine4heroes::Rect r = area( box );
+                            engine4heroes::Blit( icon82->second, display, r.x + ( r.width - icon82->second.width() ) / 2, r.y + ( r.height - icon82->second.height() ) / 2 );
+                        }
+                    }
+                    const std::vector<const char *> & abilities = creatureAbilities( slot.creature );
+                    for ( size_t i = 0; i < abilities.size() && i < 4; ++i ) {
+                        const auto icon = abilityIcons.find( abilities[i] );
+                        const engine4heroes::Rect cell = area( ( "skill_" + std::to_string( i + 1 ) ).c_str() );
+                        if ( icon != abilityIcons.end() )
+                            engine4heroes::Blit( icon->second, display, cell.x + icon->second.x(), cell.y + icon->second.y() );
+                    }
+                    if ( const std::vector<std::string> * row = creatureRow( slot.creature ) ) {
+                        values["Hit_Points_Text"] = ( *row )[7];
+                        values["Damage_Text"] = ( *row )[8] + "-" + ( *row )[9];
+                        values["Melee_Attack_Text"] = values["Ranged_Attack_Text"] = ( *row )[10];
+                        values["Melee_Defense_Text"] = values["Ranged_Defense_Text"] = ( *row )[11];
+                        values["Move_Text"] = ( *row )[12];
+                        values["Speed_Text"] = ( *row )[13];
+                        values["Shots_Text"] = ( *row )[14];
+                        values["Spell_Points_Text"] = ( *row )[15] + "/" + ( *row )[15];
+                        if ( row->size() > 27 )
+                            writeBlock( area( "creature_text" ), ( *row )[27], { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } );
+                    }
+                }
+                blitPart( "Portrait_Border" );
+                writeCentred( area( "name_text" ), name, engine4heroes::FontSize::NORMAL );
+                writeCentred( area( "class_text" ), classLine, engine4heroes::FontSize::NORMAL );
+                for ( const char * icon : { "Damage", "Hit Points", "Melee_Attack", "Melee_Defense", "Ranged_Attack", "Ranged_Defense", "Speed", "Move", "Spell_Points", "Shots" } )
+                    blitPart( icon );
+                if ( slot.hero )
+                    blitPart( "Experience" );
+                values["Morale_Text"] = "0";
+                values["Luck_Text"] = "0";
+                for ( const auto & [box, text] : values )
+                    writeCentred( area( box.c_str() ), text, engine4heroes::FontSize::SMALL );
+                for ( const auto & [marker, icon] : { std::pair<const char *, const char *>{ "Morale", "0 morale" }, { "Luck", "0 luck" } } ) {
+                    const engine4heroes::Rect r = area( marker );
+                    const auto found = moraleIcons.find( icon );
+                    if ( found != moraleIcons.end() )
+                        engine4heroes::Blit( found->second, display, r.x + ( r.width - found->second.width() ) / 2, r.y + ( r.height - found->second.height() ) / 2 );
+                }
+
+                // The army rings, both rows.
+                blitPart( "Double_Ring_Background" );
+                for ( size_t i = 0; i < screenRings.size(); ++i ) {
+                    const CreatureRingPlace & place = screenRings[i];
+                    const int32_t originX = circles.x + place.x - place.piece->x(), originY = circles.y + place.y - place.piece->y();
+                    const ArmySlotInfo & s = slotAt( static_cast<int32_t>( i ) );
+                    if ( !s.empty() && static_cast<int32_t>( i ) != lifted ) {
+                        const engine4heroes::Sprite * portrait = s.hero ? &heroPortrait52Art : creatureIcon( s.creature );
+                        if ( portrait != nullptr && !portrait->empty() )
+                            engine4heroes::Blit( *portrait, display, originX + creatureRingArt.portrait.x, originY + creatureRingArt.portrait.y );
+                    }
+                    const engine4heroes::Sprite & ring = static_cast<int32_t>( i ) == selected && place.highlight != nullptr ? *place.highlight : *place.piece;
+                    engine4heroes::Blit( ring, display, originX + ring.x(), originY + ring.y() );
+                }
+                const auto inset = creatureRingArt.pieces.find( "inset" );
+                const auto insetText = creatureRingArt.pieces.find( "inset_text" );
+                for ( size_t i = 0; i < screenRings.size(); ++i ) {
+                    const ArmySlotInfo & s = slotAt( static_cast<int32_t>( i ) );
+                    if ( s.empty() || static_cast<int32_t>( i ) == lifted || inset == creatureRingArt.pieces.end() || insetText == creatureRingArt.pieces.end() )
+                        continue;
+                    const CreatureRingPlace & place = screenRings[i];
+                    const int32_t originX = circles.x + place.x - place.piece->x(), originY = circles.y + place.y - place.piece->y();
+                    if ( s.hero ) {
+                        drawHeroInset( display, originX, originY );
+                        continue;
+                    }
+                    engine4heroes::Blit( inset->second, display, originX + inset->second.x(), originY + inset->second.y() );
+                    const engine4heroes::Text count{ std::to_string( s.count ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
+                    count.draw( originX + insetText->second.x() + ( insetText->second.width() - count.width() ) / 2,
+                                originY + insetText->second.y() + ( insetText->second.height() - count.height() ) / 2 - 1, display );
+                }
+
+                // The buttons. The formation in use shows pressed.
+                const int32_t formation = heroState != nullptr ? heroState->formation : 0;
+                for ( size_t i = 0; i < formationNames.size(); ++i )
+                    blitPart( ( std::string( formationNames[i] ) + ( static_cast<int32_t>( i ) == formation ? "_Pressed" : "_Released" ) ).c_str() );
+                blitPart( "SpellBook_Released" );
+                const auto blitButton = [&]( const std::map<std::string, engine4heroes::Sprite> & art, const char * state, const engine4heroes::Rect & marker ) {
+                    const auto found = art.find( state );
+                    if ( found != art.end() )
+                        engine4heroes::Blit( found->second, display, marker.x + found->second.x(), marker.y + found->second.y() );
+                };
+                blitButton( moveDownArt, rowEmpty( 0 ) ? "disabled" : "released", area( "Move_Army_Down" ) );
+                blitButton( moveUpArt, rowEmpty( 7 ) ? "disabled" : "released", area( "Move_Army_Up" ) );
+                blitButton( splitArt, splitMode ? "pressed" : "released", area( "split_button" ) );
+                blitButton( potionArt, heroState != nullptr && heroState->sortPotions ? "hide_potions_released" : "show_potions_released", area( "Hide_Potions_Button" ) );
+                okButton.draw( display );
+
+                // The army list down the right edge (Army_list): a ring per army of the player,
+                // the art of the adventure panel's list at full size - the leader's portrait, the
+                // movement and strength bars, army_frame_highlight on the army shown. Rings are
+                // 77 px apart, as on the panel; the scroll arrows (Army_Up / Army_Down) only show
+                // when there are more armies than rings. The engine plays one army.
+                const engine4heroes::Rect list = area( "Army_list" );
+                const auto frame = armyListArt.find( "army_frame_highlight" );
+                if ( list.width > 0 && frame != armyListArt.end() ) {
+                    const engine4heroes::Rect ring{ list.x + ( list.width - frame->second.width() ) / 2, list.y, frame->second.width(), frame->second.height() };
+                    const auto portraitMarker = armyListArt.find( "portrait" );
+                    if ( !heroPortrait52Art.empty() && portraitMarker != armyListArt.end() )
+                        engine4heroes::Blit( heroPortrait52Art, display, ring.x + portraitMarker->second.x(), ring.y + portraitMarker->second.y() );
+                    for ( const char * barName : { "move_bar", "mana_bar" } ) {
+                        const auto bar = armyListArt.find( barName );
+                        if ( bar == armyListArt.end() )
+                            continue;
+                        const int32_t height = bar->second.height();
+                        const int32_t shown = std::string( barName ) == "move_bar" ? moveFill( ringMovement(), height ) : strengthFill( armyStrength(), height );
+                        if ( shown > 0 )
+                            engine4heroes::Blit( bar->second, 0, height - shown, display, ring.x + bar->second.x(), ring.y + bar->second.y() + height - shown, bar->second.width(),
+                                                 shown );
+                    }
+                    engine4heroes::Blit( frame->second, display, ring.x + frame->second.x(), ring.y + frame->second.y() );
+                }
+                if ( dismissArt.size() >= 4 && !slot.hero )
+                    engine4heroes::Blit( dismissArt[3], display, dismissArea.x, dismissArea.y );
+                display.render();
+            };
+            paint();
+            if ( !previewPath.empty() ) {
+                engine4heroes::save( display, previewPath );
+                engine4heroes::Copy( snapshot, display );
+                return;
+            }
+
+            // The screen's own help texts (table.interface "army_screen", then "shared").
+            const auto helpAt = [&]( const engine4heroes::Point & point ) -> std::pair<engine4heroes::Rect, std::string> {
+                const auto inside = []( const engine4heroes::Rect & r, const engine4heroes::Point & p ) {
+                    return r.width > 0 && p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height;
+                };
+                for ( const auto & [marker, item] : { std::pair<const char *, const char *>{ "Damage", "damage" },
+                                                      { "Hit Points", "hit_points" },
+                                                      { "Melee_Attack", "melee_attack" },
+                                                      { "Melee_Defense", "melee_defense" },
+                                                      { "Ranged_Attack", "ranged_attack" },
+                                                      { "Ranged_Defense", "ranged_defense" },
+                                                      { "Speed", "speed" },
+                                                      { "Move", "movement" },
+                                                      { "Experience", "experience" },
+                                                      { "Spell_Points", "spell_points" },
+                                                      { "Shots", "shots" },
+                                                      { "Morale", "morale" },
+                                                      { "Luck", "luck" },
+                                                      { "dismiss", "dismiss" },
+                                                      { "ok_button", "ok" } } ) {
+                    const engine4heroes::Rect r = area( marker );
+                    if ( !inside( r, point ) )
+                        continue;
+                    std::string text = interfaceHelp( "army_screen", item ).second;
+                    if ( text.empty() )
+                        text = interfaceHelp( "shared", item ).second;
+                    return { r, text };
+                }
+                const bool sorting = heroState != nullptr && heroState->sortPotions;
+                for ( const auto & [r, item] : { std::pair<engine4heroes::Rect, const char *>{ formationArea( 0 ), "spread" },
+                                                 { formationArea( 1 ), "tight" },
+                                                 { formationArea( 2 ), "square" },
+                                                 { area( "SpellBook_Released" ), "spellbook" },
+                                                 { moveDownArea, "move_army_down" },
+                                                 { moveUpArea, "move_army_up" },
+                                                 { splitArea, "split" },
+                                                 { potionArea, sorting ? "undo_hide_potions" : "hide_potions" } } )
+                    if ( inside( r, point ) )
+                        return { r, interfaceHelp( "army_screen", item ).second };
+                return { {}, {} };
+            };
+            // Closing: the lower row goes back up (see `lower`). When the army cannot take it
+            // all, the screen stays open.
+            const auto returnLowerRow = [&]() {
+                if ( rowEmpty( 7 ) )
+                    return true;
+                if ( moveRow( 7, 0 ) )
+                    return true;
+                Game::showAdventureMessage( "", "There is no room in the army for all the troops in the lower row.", {} );
+                return false;
+            };
+
+            int32_t dragFrom = -1;
+            bool dragMoved = false;
+            bool dragSplit = false;
+            bool wasDown = false;
+            engine4heroes::Point pressedAt{ 0, 0 };
+            bool rightWasDown = false;
+            while ( events.HandleEvents( true, true ) ) {
+                const engine4heroes::Point mouse = events.getMouseCursorPos();
+                const uint32_t buttons = SDL_GetMouseState( nullptr, nullptr );
+                const bool down = ( buttons & SDL_BUTTON( SDL_BUTTON_LEFT ) ) != 0;
+                const bool rightDown = ( buttons & SDL_BUTTON( SDL_BUTTON_RIGHT ) ) != 0;
+                if ( rightDown && !rightWasDown ) {
+                    const auto [r, text] = helpAt( mouse );
+                    if ( !text.empty() )
+                        Game::showRightClickHelp( text, r.x + r.width / 2, r.y + r.height );
+                }
+                rightWasDown = rightDown;
+                okButton.drawOnState( events.isMouseLeftButtonPressedAndHeldInArea( okButton.area() ) );
+                // The slot shown falls back to the hero's when its stack is gone.
+                const auto keepSelection = [&]() {
+                    if ( !slotAt( selected ).empty() )
+                        return;
+                    for ( int32_t i = 0; i < 14; ++i )
+                        if ( slotAt( i ).hero )
+                            selected = i;
+                };
+                if ( events.MouseClickLeft( okButton.area() ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER )
+                     || events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) ) {
+                    if ( returnLowerRow() )
+                        break;
+                    keepSelection();
+                    paint();
+                    continue;
+                }
+                // Dismiss: "Are you sure you want to dismiss these creatures?" (strings.text
+                // dismiss_creature.misc), then the stack is gone.
+                if ( !slotAt( selected ).hero && events.MouseClickLeft( dismissArea ) ) {
+                    if ( Game::askAdventureQuestion( "", "Are you sure you want to dismiss these creatures?" ) ) {
+                        slotAt( selected ) = {};
+                        keepSelection();
+                    }
+                    paint();
+                    continue;
+                }
+                // The formations, the row moves, split mode and potion sorting.
+                bool changed = false;
+                for ( size_t i = 0; i < formationNames.size(); ++i )
+                    if ( heroState != nullptr && events.MouseClickLeft( formationArea( i ) ) ) {
+                        heroState->formation = static_cast<int32_t>( i );
+                        changed = true;
+                    }
+                if ( !rowEmpty( 0 ) && events.MouseClickLeft( moveDownArea ) ) {
+                    moveRow( 0, 7 );
+                    changed = true;
+                }
+                if ( !rowEmpty( 7 ) && events.MouseClickLeft( moveUpArea ) ) {
+                    moveRow( 7, 0 );
+                    changed = true;
+                }
+                if ( events.MouseClickLeft( splitArea ) ) {
+                    splitMode = !splitMode;
+                    changed = true;
+                }
+                if ( heroState != nullptr && events.MouseClickLeft( potionArea ) ) {
+                    heroState->sortPotions = !heroState->sortPotions;
+                    changed = true;
+                }
+                if ( changed ) {
+                    keepSelection();
+                    paint();
+                    continue;
+                }
+                // The rings: click to select, drag to move, merge, swap or (with Shift) split.
+                int32_t under = -1;
+                for ( size_t i = 0; i < screenRings.size(); ++i )
+                    if ( ringPortraitRect( i ) & mouse )
+                        under = static_cast<int32_t>( i );
+                if ( down && !wasDown && under >= 0 && !slotAt( under ).empty() ) {
+                    dragFrom = under;
+                    pressedAt = mouse;
+                    dragMoved = false;
+                    const ArmySlotInfo & s = slotAt( under );
+                    dragSplit = ( splitMode || ( SDL_GetModState() & KMOD_SHIFT ) != 0 ) && !s.hero && s.count >= 2;
+                }
+                wasDown = down;
+                if ( dragFrom >= 0 ) {
+                    if ( !dragMoved && down && ( std::abs( mouse.x - pressedAt.x ) > 3 || std::abs( mouse.y - pressedAt.y ) > 3 ) ) {
+                        dragMoved = true;
+                        const ArmySlotInfo & s = slotAt( dragFrom );
+                        const engine4heroes::Sprite * portrait = s.hero ? &heroPortrait52Art : creatureIcon( s.creature );
+                        if ( portrait != nullptr && !portrait->empty() )
+                            Cursor::Get().setCustomImage( *portrait, { portrait->width() / 2, portrait->height() / 2 } );
+                        if ( !dragSplit ) {
+                            lifted = dragFrom;
+                            paint();
+                        }
+                    }
+                    if ( !down ) {
+                        const int32_t from = dragFrom;
+                        dragFrom = -1;
+                        lifted = -1;
+                        Cursor::Get().SetThemes( Cursor::POINTER, true );
+                        events.MouseClickLeft();
+                        if ( !dragMoved )
+                            selected = from;
+                        else if ( under >= 0 && under != from ) {
+                            if ( moveStack( slotAt( from ), slotAt( under ), dragSplit, mouse ) )
+                                selected = under;
+                            // Split mode lasts one split.
+                            if ( dragSplit )
+                                splitMode = false;
+                        }
+                        keepSelection();
+                        paint();
+                    }
+                }
+            }
+            selectedArmySlot = selected < 7 ? selected : 0;
+            for ( size_t i = 0; i < army.size() && army[static_cast<size_t>( selectedArmySlot )].empty(); ++i )
+                if ( army[i].hero )
+                    selectedArmySlot = static_cast<int32_t>( i );
+            engine4heroes::Copy( snapshot, display );
+            display.render();
+        };
+
         // Diagnostic capture (Game::setAdventureCapture, engine4heroes.cpp --shot-map): scroll
         // straight into one corner of the map, run the animation ticks the idle handler would,
         // save the screen and leave - so the map edge, the map frame and the objects standing on
@@ -4776,13 +5880,63 @@ namespace Game
             // did - reopening a map in the same process caught a different frame).
             renderTerrain();
             lastAnimationTime = 0;
+            // Each "@drop:<from>,<to>" drags a whole stack in the army strip, in order, and prints the
+            // army after it: the drag and drop without a mouse.
+            for ( size_t at = captureCorner.find( "@drop:" ); at != std::string::npos; at = captureCorner.find( "@drop:", at + 1 ) ) {
+                const char * spec = captureCorner.c_str() + at + 6;
+                const char * comma = std::strchr( spec, ',' );
+                const int32_t from = std::atoi( spec ), to = comma != nullptr ? std::atoi( comma + 1 ) : -1;
+                if ( from >= 0 && from < 7 && to >= 0 && to < 7 && from != to && !army[static_cast<size_t>( from )].empty() )
+                    dropArmyStack( from, to, false, { 0, 0 } );
+                std::cout << "army after drop " << from << "->" << to << ":";
+                for ( const ArmySlotInfo & slot : army )
+                    std::cout << " [" << ( slot.hero ? std::string( "hero" ) : slot.empty() ? std::string( "-" ) : std::to_string( slot.count ) + "x" + std::to_string( slot.creature ) ) << "]";
+                std::cout << std::endl;
+            }
+            // A trailing "@slot<n>" shows army slot n (0 = the hero) in the info area.
+            if ( const size_t slotAt = captureCorner.find( "@slot" ); slotAt != std::string::npos )
+                selectedArmySlot = std::atoi( captureCorner.c_str() + slotAt + 5 );
             drawArmyList( false ); // after a "walk:", with the movement it left
             drawArmyInfo( false );
             compose( 0 );
             const uint32_t captureTime = static_cast<uint32_t>( captureTicks ) * 20;
             for ( int32_t i = 0; i < captureTicks; ++i )
                 composeChanged( static_cast<uint32_t>( i ) * 20, static_cast<uint32_t>( i + 1 ) * 20, true );
-            engine4heroes::save( display, capturePath );
+            // A trailing "@balloon:<x>,<y>" draws the help balloon for the cursor at that screen
+            // point, "@help:<x>,<y>" the right-click help, and prints both texts.
+            for ( const char * mode : { "@balloon:", "@help:" } ) {
+                const size_t at = captureCorner.find( mode );
+                if ( at == std::string::npos )
+                    continue;
+                const char * spec = captureCorner.c_str() + at + std::strlen( mode );
+                const char * comma = std::strchr( spec, ',' );
+                const engine4heroes::Point point{ std::atoi( spec ), comma != nullptr ? std::atoi( comma + 1 ) : 0 };
+                const PanelHelp help = panelHelpAt( point );
+                std::cout << "help at " << point.x << "," << point.y << ": area " << help.area.x << "," << help.area.y << " " << help.area.width << "x"
+                          << help.area.height << ", balloon \"" << help.balloon << "\", right click \"" << help.rightClick << "\"" << std::endl;
+                if ( std::string( mode ) == "@balloon:" )
+                    Game::drawHelpBalloon( help.balloon, point.x, point.y );
+                else
+                    Game::showRightClickHelp( help.rightClick, help.area.x + help.area.width / 2, help.area.y + help.area.height, capturePath );
+            }
+            // "@split:<slot>" opens the split dialog for that slot's stack into an empty slot.
+            if ( const size_t at = captureCorner.find( "@split:" ); at != std::string::npos ) {
+                const size_t slot = static_cast<size_t>( std::atoi( captureCorner.c_str() + at + 7 ) );
+                if ( slot < army.size() && !army[slot].hero && army[slot].count > 0 ) {
+                    std::string keyword = AdvActor::creatureKeyword( army[slot].creature );
+                    std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    const auto icon = creatureIcons82.find( keyword );
+                    Game::showSplitDialog( fillText( "Split %creatures", { { "creatures", creatureName( army[slot].creature, true ) } } ),
+                                           icon == creatureIcons82.end() ? nullptr : &icon->second, army[slot].count, 0, display.width() / 2,
+                                           display.height() * 3 / 4, capturePath );
+                }
+            }
+            // "@army" captures the army screen, on the slot "@slot<n>" chose.
+            if ( captureCorner.find( "@army" ) != std::string::npos )
+                showArmyScreen( capturePath );
+            if ( captureCorner.find( "@help:" ) == std::string::npos && captureCorner.find( "@split:" ) == std::string::npos
+                 && captureCorner.find( "@army" ) == std::string::npos )
+                engine4heroes::save( display, capturePath );
 
             // "Does the per-rectangle animation repaint leave damage?" After the ticks, the view
             // must be exactly what a full redraw at the same moment gives. Pixels that differ were
@@ -4854,6 +6008,26 @@ namespace Game
             return -1;
         }
 
+        // The balloon on screen, and what it covers.
+        engine4heroes::Rect balloonArea{ 0, 0, 0, 0 };
+        engine4heroes::Image balloonUnder;
+        engine4heroes::Point lastPointer{ -1, -1 };
+        auto pointerStill = std::chrono::steady_clock::now();
+        bool balloonDone = false; // shown, or nothing to show, since the cursor last moved
+        bool rightWasHeld = false;
+        const auto hideBalloon = [&]() {
+            if ( balloonArea.width <= 0 )
+                return;
+            engine4heroes::Copy( balloonUnder, 0, 0, display, balloonArea.x, balloonArea.y, balloonArea.width, balloonArea.height );
+            display.render( balloonArea );
+            // A balloon reaching over the map view: the map may have moved under it since.
+            const engine4heroes::Rect covered = viewport ^ balloonArea;
+            const bool overMap = covered.width > 0 && covered.height > 0;
+            balloonArea = { 0, 0, 0, 0 };
+            if ( overMap )
+                redraw();
+        };
+
         auto lastFrame = std::chrono::steady_clock::now();
         auto nextFrame = lastFrame + frameInterval;
         auto lastRateCheck = lastFrame;
@@ -4872,6 +6046,43 @@ namespace Game
                 fpsLabelChanged = fpsVisible;
                 if ( !fpsVisible )
                     redraw();
+            }
+
+            // Help: a right press on a panel element shows its right-click text while held; a cursor
+            // resting on one for a second shows its balloon, which goes when the cursor moves.
+            {
+                const engine4heroes::Point pointer = events.getMouseCursorPos();
+                const bool focused = SDL_GetMouseFocus() != nullptr;
+                const bool rightHeld = focused && ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_RIGHT ) ) != 0;
+                const bool rightPressed = rightHeld && !rightWasHeld;
+                rightWasHeld = rightHeld;
+                if ( pointer.x != lastPointer.x || pointer.y != lastPointer.y || rightPressed
+                     || ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_LEFT ) ) != 0 ) {
+                    hideBalloon();
+                    lastPointer = pointer;
+                    pointerStill = std::chrono::steady_clock::now();
+                    balloonDone = false;
+                }
+                if ( rightPressed && !( viewport & pointer ) ) {
+                    const PanelHelp help = panelHelpAt( pointer );
+                    if ( !help.rightClick.empty() ) {
+                        Game::showRightClickHelp( help.rightClick, help.area.x + help.area.width / 2, help.area.y + help.area.height );
+                        rightWasHeld = false;
+                        continue;
+                    }
+                }
+                if ( focused && !balloonDone && pendingPath.empty() && heroPhase == HeroPhase::Stand && std::chrono::steady_clock::now() - pointerStill >= std::chrono::milliseconds( 1000 ) ) {
+                    balloonDone = true;
+                    const PanelHelp help = viewport & pointer ? PanelHelp{} : panelHelpAt( pointer );
+                    if ( !help.balloon.empty() ) {
+                        engine4heroes::Image screen;
+                        engine4heroes::Copy( display, screen );
+                        balloonArea = Game::drawHelpBalloon( help.balloon, pointer.x, pointer.y );
+                        balloonUnder.resize( balloonArea.width, balloonArea.height );
+                        engine4heroes::Copy( screen, balloonArea.x, balloonArea.y, balloonUnder, 0, 0, balloonArea.width, balloonArea.height );
+                        display.render( balloonArea );
+                    }
+                }
             }
 
             // The archive's second and third frames are hover and pressed art.
@@ -5301,8 +6512,8 @@ namespace Game
             }
 
             // A click on the hero's ring in the army list selects it - the only army, so it just
-            // brings the view to it. The empty rings do nothing. ❓ Not yet: the second click that
-            // opens the army screen.
+            // brings the view to it. The empty rings do nothing. A click when the view is
+            // already on it opens the army screen (showArmyScreen).
             {
                 const std::vector<engine4heroes::Rect> rings = ringRects();
                 bool ringClick = false;
@@ -5311,8 +6522,19 @@ namespace Game
                         continue;
                     ringClick = true;
                     if ( i == 0 && viewLevel == heroLevel ) {
+                        // The first click brings the view to the army; one on the army the view is
+                        // already on opens the army screen (FUN_0053EC10 -> FUN_004B63E0). 🟡 The
+                        // original's "already selected" test is the engine's "already centred".
+                        const engine4heroes::Point before = viewCenter;
                         viewCenter = tileTopPixel( heroRow, heroCol );
                         clampView();
+                        if ( viewCenter.x == before.x && viewCenter.y == before.y ) {
+                            showArmyScreen( {} );
+                            drawFrame();
+                            drawArmyList( false );
+                            drawArmyInfo( false );
+                            drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                        }
                         redraw();
                     }
                     else if ( i == 0 ) {
@@ -5322,17 +6544,67 @@ namespace Game
                 }
                 if ( ringClick )
                     continue;
-                // A click on an occupied slot of the army strip shows that slot in the info area.
+                // The army strip (t_creature_array_window). A click on an occupied slot shows it in the
+                // info area; pressing one and moving the cursor drags its stack (FUN_006434D0), and
+                // the release over another slot drops it there (FUN_00642F80 -> FUN_00646D40):
+                //   - on an empty slot the stack moves;
+                //   - on a stack of the same creature it joins it;
+                //   - on anything else the two change places.
+                // With Shift held (the drag's +0xCC flag; the army screen's Split button does the
+                // same) and at least two creatures, one creature is dragged instead, and a drop on an
+                // empty slot or the same creature opens the split dialog (FUN_006467F0 ->
+                // FUN_00872EF0); on anything else it does nothing. The dropped slot is selected.
+                // 🟡 FUN_00646380's validity check is not traced: every drop within the army is allowed.
                 const std::vector<engine4heroes::Rect> slotRects = armySlotRects();
-                const size_t filledSlots = armySlots().size();
-                for ( size_t i = 0; i < slotRects.size(); ++i ) {
-                    if ( !events.MouseClickLeft( slotRects[i] ) )
-                        continue;
-                    ringClick = true;
-                    if ( i < filledSlots &&static_cast<int32_t>( i ) != selectedArmySlot ) {
-                        selectedArmySlot = static_cast<int32_t>( i );
-                        drawArmyInfo( true );
+                const engine4heroes::Point mouse = events.getMouseCursorPos();
+                const bool leftDown = SDL_GetMouseFocus() != nullptr && ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_LEFT ) ) != 0;
+                const auto slotAt = [&slotRects]( const engine4heroes::Point & point ) {
+                    for ( size_t i = 0; i < slotRects.size() && i < 7; ++i )
+                        if ( slotRects[i] & point )
+                            return static_cast<int32_t>( i );
+                    return -1;
+                };
+                if ( armyDragFrom < 0 && leftDown && !armyLeftWasDown ) {
+                    const int32_t slot = slotAt( mouse );
+                    if ( slot >= 0 && !army[static_cast<size_t>( slot )].empty() ) {
+                        armyDragFrom = slot;
+                        armyDragStart = mouse;
+                        armyDragActive = false;
+                        const ArmySlotInfo & stack = army[static_cast<size_t>( slot )];
+                        armyDragSplit = ( SDL_GetModState() & KMOD_SHIFT ) != 0 && !stack.hero && stack.count >= 2;
                     }
+                }
+                armyLeftWasDown = leftDown;
+                if ( armyDragFrom >= 0 ) {
+                    if ( !armyDragActive && leftDown && ( std::abs( mouse.x - armyDragStart.x ) > 3 || std::abs( mouse.y - armyDragStart.y ) > 3 ) ) {
+                        armyDragActive = true;
+                        if ( !armyDragSplit ) {
+                            liftedArmySlot = armyDragFrom;
+                            drawArmyInfo( true );
+                        }
+                        shownCursor = -2;
+                        updateCursor( { 0, 0 } );
+                    }
+                    if ( !leftDown ) {
+                        const int32_t from = armyDragFrom;
+                        const bool wasDragged = armyDragActive;
+                        armyDragFrom = -1;
+                        armyDragActive = false;
+                        liftedArmySlot = -1;
+                        shownCursor = -2;
+                        events.MouseClickLeft(); // the release is the drop, not a map click
+                        const int32_t to = slotAt( mouse );
+                        if ( !wasDragged ) {
+                            if ( to == from )
+                                selectedArmySlot = from;
+                        }
+                        else if ( to >= 0 && to != from ) {
+                            dropArmyStack( from, to, armyDragSplit, mouse );
+                        }
+                        drawArmyInfo( true );
+                        drawArmyList( true );
+                    }
+                    continue;
                 }
                 if ( ringClick )
                     continue;
@@ -5347,6 +6619,17 @@ namespace Game
                 if ( viewLevel != heroLevel )
                     continue; // The selected hero is on the other level.
                 const TileCoord target = screenToTile( events.getMouseCursorPos() );
+                // A click on the hero itself opens its army screen. 🟡 Not traced in heroes4.exe's
+                // adventure map click handling; it is how the game behaves.
+                if ( target.row == heroRow && target.col == heroCol ) {
+                    showArmyScreen( {} );
+                    drawFrame();
+                    drawArmyList( false );
+                    drawArmyInfo( false );
+                    drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                    redraw();
+                    continue;
+                }
 
                 // Two clicks to move, as the original does it: the first picks a destination and
                 // lays the arrows along the way to it, the second (the double click, or any later

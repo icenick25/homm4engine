@@ -26,9 +26,16 @@
 #include <utility>
 #include <vector>
 
+#include "math_base.h"
+
 namespace GameSave
 {
     struct State;
+}
+
+namespace engine4heroes
+{
+    class Sprite;
 }
 
 namespace Game
@@ -58,11 +65,27 @@ namespace Game
     // The same dialog asking a question (a vein's "build a mine here?"): Okay and Cancel, true for Okay.
     bool askAdventureQuestion( const std::string & title, const std::string & message, const std::vector<std::pair<int32_t, int32_t>> & materials = {},
                                const std::function<void()> & updateBackground = {} );
+    // Right-click help (heroes4.exe t_window vtable +0x50, FUN_007200A0 -> FUN_00845290 ->
+    // FUN_00844FD0): the t_basic_dialog with the text alone - no title, no button - its top centre
+    // at the anchor (the clicked element's bottom centre), kept on the screen. It stays while the
+    // right button is held. A `previewPath` saves the screen with it instead and returns.
+    void showRightClickHelp( const std::string & text, int32_t anchorX, int32_t anchorY, const std::string & previewPath = {} );
+    // The split dialog (heroes4.exe FUN_00872EF0, layers.dialog.split_creatures): a slider shares
+    // sourceCount + destCount creatures between the two stacks, each keeping at least one. Its
+    // bottom centre goes at the anchor (the cursor). Returns the right (destination) stack's count,
+    // or -1 for Cancel. `previewPath` saves the screen with it and returns at once.
+    int32_t showSplitDialog( const std::string & title, const engine4heroes::Sprite * creature, int32_t sourceCount, int32_t destCount, int32_t anchorX,
+                             int32_t anchorY, const std::string & previewPath = {} );
+    // Draws the hover help balloon (t_help_balloon) for the cursor at (mouseX, mouseY) and returns
+    // the screen rectangle it covers, which the caller restores to take it away.
+    engine4heroes::Rect drawHelpBalloon( const std::string & text, int32_t mouseX, int32_t mouseY );
     void previewQuestionDialog();
     void previewStatDialog();
     // An artifact's name as table.artifacts.h4d spells it ("artifacts.rings.Warlords Ring" ->
     // "Warlord's Ring"), or with its article from the "Name With Article" column ("a Warlord's Ring").
     std::string artifactDisplayName( const std::string & artifact, bool withArticle = false );
+    // Its 44 px icon (empty when there is none).
+    engine4heroes::Sprite artifactIcon( const std::string & artifact );
     // Its "Pick Up Text" column: what the message says when a hero picks it up (empty if none).
     std::string artifactPickUpText( const std::string & artifact );
     // What an adventure message could not find for an artifact - its table.artifacts.h4d row, its

@@ -93,7 +93,8 @@ namespace
     }
 
     void skipItemArtifact( ROStreamBuf & in );
-    bool parseCombatSlots( ROStreamBuf & in, H4Map::Hero * outHero, std::vector<std::pair<uint16_t, uint16_t>> * outCreatures );
+    bool parseCombatSlots( ROStreamBuf & in, H4Map::Hero * outHero, std::vector<std::pair<uint16_t, uint16_t>> * outCreatures,
+                           std::vector<uint8_t> * outSlots = nullptr, int8_t * outHeroSlot = nullptr );
 
     bool isBinaryOperator( const std::string & command )
     {
@@ -396,15 +397,19 @@ namespace
         const uint16_t portrait = readU16( in ); // hero portrait selection
         const uint8_t mainClass = in.get();
         const uint8_t gender = in.get();
-        const uint8_t level = in.get();
+        const uint8_t level = static_cast<uint8_t>( in.get() );
         const uint8_t attackBonus = in.get();
         const uint8_t defenseBonus = in.get();
         const uint8_t speedBonus = in.get();
         const uint8_t spellPointsBonus = in.get();
         skipString16( in ); // bio
         const std::string name = readString16( in );
-        if ( in.get() == 1 ) // has custom skills
-            in.skip( 36 );
+        std::vector<uint8_t> customSkills;
+        if ( in.get() == 1 ) { // has custom skills
+            customSkills.resize( 36 );
+            for ( uint8_t & mastery : customSkills )
+                mastery = static_cast<uint8_t>( in.get() );
+        }
         in.get(); // start spells
         in.skip( 24 ); // spells bitmask, always present
         skipArtifactSet( in );
@@ -421,6 +426,7 @@ namespace
             outHero->defenseBonus = defenseBonus;
             outHero->speedBonus = speedBonus;
             outHero->spellPointsBonus = spellPointsBonus;
+            outHero->customSkills = customSkills;
         }
     }
 
@@ -440,7 +446,10 @@ namespace
     // H4Util.H4CombatSlotParser: 7 slots, each empty(-1)/creature(0)/hero(1).
     // Returns true and fills outHero if a hero slot was found (an army object may have at most
     // one hero in practice, but the format allows several - only the first is captured).
-    bool parseCombatSlots( ROStreamBuf & in, H4Map::Hero * outHero, std::vector<std::pair<uint16_t, uint16_t>> * outCreatures = nullptr )
+    // `outSlots` receives each stack's slot (0-6), in the order of `outCreatures`, and `outHeroSlot`
+    // the (first) hero's.
+    bool parseCombatSlots( ROStreamBuf & in, H4Map::Hero * outHero, std::vector<std::pair<uint16_t, uint16_t>> * outCreatures = nullptr,
+                           std::vector<uint8_t> * outSlots, int8_t * outHeroSlot )
     {
         readU16( in ); // lead short
         bool foundHero = false;
@@ -448,9 +457,13 @@ namespace
             const int8_t slotType = static_cast<int8_t>( in.get() );
             if ( slotType == 0 ) {
                 skipCreature( in, outCreatures );
+                if ( outSlots != nullptr )
+                    outSlots->push_back( static_cast<uint8_t>( slot ) );
             }
             else if ( slotType == 1 ) {
                 skipHeroParser( in, outHero );
+                if ( !foundHero && outHeroSlot != nullptr )
+                    *outHeroSlot = static_cast<int8_t>( slot );
                 foundHero = true;
             }
         }
@@ -662,7 +675,7 @@ namespace
         const uint8_t player = in.get();
         H4Map::Hero hero;
         H4Map::ArmyStack army;
-        const bool hasHero = parseCombatSlots( in, &hero, &army.creatures );
+        const bool hasHero = parseCombatSlots( in, &hero, &army.creatures, &army.slots, &army.heroSlot );
         if ( in.get() == 1 ) { // has patrol settings
             in.get(); // patrol type
             in.get(); // patrol radius
@@ -670,7 +683,7 @@ namespace
         skipObjectEvents( in );
         in.get(); // ship alignment
         in.get(); // AI importance
-        in.get(); // give starting troops
+        army.giveStartingTroops = in.get() != 0;
         // File coordinates are zero-based game coordinates; TileGrid is one-based.
         if ( hasHero ) {
             hero.row = props.row + 1;
@@ -2522,6 +2535,62 @@ namespace H4Map
                 hero.mainClass = alignmentClasses[alignmentOfPlayer( hero.player )][( roll >> 8 ) & 1u];
             if ( hero.randomGender )
                 hero.gender = static_cast<uint8_t>( roll & 1u ); // 0 female, 1 male
+        }
+
+        // Starting troops (heroes4.exe t_army vtable +0x74, FUN_005242B0; SKILLS.md 6h). An army
+        // with the flag gets, for its player's alignment, the creature of the town's building 12
+        // and then of building 13 - the two level-1 dwellings - each as many as that creature's
+        // Weekly Growth (creature record +0x70). FUN_00642A60 places each: a ranged creature
+        // (ability 0x33) tries slots 3, 1, 5 and then 2, 4, 0, 6; any other the reverse. A slot
+        // takes it when empty or holding the same creature. Order: Dwarven Mines' 18 dwarves in
+        // slot 2 and Halfling Burrow's 23 halflings in slot 3, as heroes4.exe gives Eckens on
+        // Bandits of the Rifen Maze.
+        struct StartingTroop
+        {
+            uint16_t creature;
+            uint16_t count;
+            bool ranged;
+        };
+        // In H4Map::Alignment order; creature ids as AdvActor::creatureKeyword, the growth as
+        // table.creatures.h4d's Weekly Growth (hard-coded: the map parser never opens the archive).
+        static constexpr std::array<std::array<StartingTroop, 2>, ALIGNMENT_COUNT> startingTroops{ {
+            { { { 54, 21, false }, { 11, 16, true } } }, // life: squire, crossbowman
+            { { { 17, 18, false }, { 29, 23, true } } }, // order: dwarf, halfling
+            { { { 26, 19, false }, { 8, 9, true } } }, // might: berserker, centaur
+            { { { 64, 15, false }, { 55, 23, false } } }, // nature: wolf, sprite
+            { { { 3, 26, false }, { 46, 16, true } } }, // chaos: bandit, orc
+            { { { 53, 25, false }, { 33, 28, false } } }, // death: skeleton, imp
+        } };
+        for ( ArmyStack & army : map.armies ) {
+            // ❓ An army with no player takes the alignment of its leader in the original; the
+            // bundled maps never set the flag on one.
+            if ( !army.giveStartingTroops || army.player >= 6 )
+                continue;
+            const int32_t alignment = alignmentOfPlayer( army.player );
+            if ( alignment < 0 || alignment >= ALIGNMENT_COUNT )
+                continue;
+            for ( const StartingTroop & troop : startingTroops[static_cast<size_t>( alignment )] ) {
+                static constexpr std::array<uint8_t, 7> rangedOrder{ 3, 1, 5, 2, 4, 0, 6 };
+                static constexpr std::array<uint8_t, 7> meleeOrder{ 2, 4, 0, 6, 3, 1, 5 };
+                for ( const uint8_t slot : troop.ranged ? rangedOrder : meleeOrder ) {
+                    if ( army.heroSlot == static_cast<int8_t>( slot ) )
+                        continue;
+                    size_t stack = army.creatures.size();
+                    for ( size_t i = 0; i < army.creatures.size() && i < army.slots.size(); ++i )
+                        if ( army.slots[i] == slot )
+                            stack = i;
+                    if ( stack == army.creatures.size() ) {
+                        army.creatures.emplace_back( troop.creature, troop.count );
+                        army.slots.resize( army.creatures.size() - 1, 7 );
+                        army.slots.push_back( slot );
+                        break;
+                    }
+                    if ( army.creatures[stack].first == troop.creature ) {
+                        army.creatures[stack].second = static_cast<uint16_t>( army.creatures[stack].second + troop.count );
+                        break;
+                    }
+                }
+            }
         }
     }
 
