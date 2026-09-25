@@ -1,0 +1,12 @@
+# Copy this file to local/config.toml. The local directory is ignored by Git.
+# Use forward slashes or escaped backslashes on Windows.
+# With the recommended layout (`open-engine` beside `original game files`), this
+# relative path works without embedding a developer-specific absolute path.
+game_data_path = "../original game files"
+locale = "en-US"
+
+[video]
+width = 1920
+height = 1080
+fullscreen = false
+ui_scale = 1.0
