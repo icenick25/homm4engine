@@ -1,0 +1,3981 @@
+/***************************************************************************
+ *   engine4heroes: https://github.com/ihhub/engine4heroes                 *
+ *   Copyright (C) 2026                                                    *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU General Public License as published by  *
+ *   the Free Software Foundation; either version 2 of the License, or     *
+ *   (at your option) any later version.                                   *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU General Public License     *
+ *   along with this program; if not, write to the                         *
+ *   Free Software Foundation, Inc.,                                       *
+ *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
+ ***************************************************************************/
+
+#include "game_adventuremap.h"
+
+#include "adv_actor_model.h"
+#include "adv_object_model.h"
+#include "audio.h"
+#include "audio_manager.h"
+#include "configuration.h"
+#include "cursor.h"
+#include "game_assets.h"
+#include "game_mainmenu.h"
+#include "game_scrollmenu.h"
+#include "game_townscreen.h"
+#include "h4c_map_data.h"
+#include "h4d_file.h"
+#include "image.h"
+#include "localevent.h"
+#include "logging.h"
+#include "math_base.h"
+#include "resource_id.h"
+#include "save_manager.h"
+#include "image_tool.h"
+#include "screen.h"
+#include "terrain_raster.h"
+#include "object_renderer.h"
+#include "terrain_renderer.h"
+#include "serialize.h"
+#include "terrain_assets.h"
+#include "terrain_patches.h"
+#include "ui_text.h"
+
+#include <SDL_keyboard.h>
+#include <SDL_mouse.h>
+#include <SDL_events.h>
+#include <SDL_filesystem.h>
+#ifdef WITH_IMAGE
+#include <SDL_image.h>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <deque>
+#include <functional>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <map>
+#include <iomanip>
+#include <iostream>
+#include <ostream>
+#include <optional>
+#include <queue>
+#include <random>
+#include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+// Seeded patch selection is generated once per map, including all levels.
+namespace
+{
+    TerrainPatches::Grid terrainPatches;
+
+    // Leaving the adventure map releases everything loaded for it: the actor, object, terrain and
+    // road art caches and the patch grid. They are keyed by resource, not by map, so without this
+    // every map played added its art for good. Declared first in showAdventureMap(), so it runs
+    // after the map and every scene holding pointers into those caches is gone, on every way out
+    // (exceptions included). Restarting keeps them - the same map needs the same art.
+    struct MapResourceReleaser
+    {
+        MapResourceReleaser() = default;
+        MapResourceReleaser( const MapResourceReleaser & ) = delete;
+        MapResourceReleaser & operator=( const MapResourceReleaser & ) = delete;
+        ~MapResourceReleaser()
+        {
+            AdvActor::clearCache();
+            AdvObject::clearCache();
+            TerrainAssets::clearCache();
+            terrainPatches = TerrainPatches::Grid();
+        }
+    };
+
+    // The adventure map's music follows the terrain under the selected hero (heroes4.exe
+    // FUN_007A46A0): selecting the hero (FUN_004B5EB0) and every step it lands (FUN_004D7800)
+    // ask for the track of its tile's terrain type (tile word & 0x1F). FUN_00884830 folds the
+    // nineteen types onto the nine base terrains - water, grass, rough, swamp, volcanic, snow,
+    // sand, dirt, subterranean (0-8, each its own track) - and FUN_007A4390 leaves a track that is
+    // already playing alone, so walking across one terrain never restarts it. ADVENTURE_MAP.md 43x.
+    int32_t terrainMusic( const int32_t terrainType )
+    {
+        // Types 9-18 (FUN_008840D0's table at 0x00ACF050): 9 -> water, 10 -> volcanic,
+        // 11 -> snow, 12-14 -> grass, 15-16 -> volcanic, 17-18 -> grass.
+        static constexpr std::array<int32_t, 19> base{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 4, 5, 1, 1, 1, 4, 4, 1, 1 };
+        const int32_t type = terrainType >= 0 && terrainType < static_cast<int32_t>( base.size() ) ? base[static_cast<size_t>( terrainType )] : 1;
+        return AudioId::TERRAIN_WATER + type;
+    }
+
+    void playTerrainMusic( const int32_t terrainType )
+    {
+        const int32_t track = terrainMusic( terrainType );
+        static int32_t lastTrack = AudioId::NONE;
+        if ( track != lastTrack )
+            std::cout << "Terrain music: " << Assets::getAudioString( track ) << " (terrain type " << terrainType << ")" << std::endl;
+        lastTrack = track;
+        // A track left earlier resumes where it was (the original keeps its streams, FUN_007A4390).
+        // Deliberately gentler than the original (user decision, 2026-09-25): a change of terrain
+        // crossfades the two tracks over 12.5 seconds at an even loudness, instead of a hard cut. The
+        // first track (a scenario starting) plays at the set volume straight away.
+        constexpr int terrainMusicFadeInMs = 0;
+        constexpr int terrainMusicCrossfadeMs = 12500;
+        AudioManager::PlayMusicAsync( track, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE, terrainMusicFadeInMs, terrainMusicCrossfadeMs );
+    }
+
+    // Leaving the adventure map for the menus brings their music back: they do not restart it
+    // themselves when the map returns to them.
+    struct MenuMusicRestorer
+    {
+        MenuMusicRestorer() = default;
+        MenuMusicRestorer( const MenuMusicRestorer & ) = delete;
+        MenuMusicRestorer & operator=( const MenuMusicRestorer & ) = delete;
+        ~MenuMusicRestorer()
+        {
+            AudioManager::setAmbientSounds( {} ); // the objects' ambient loops stay on the map
+            AudioManager::PlayMusicAsync( AudioId::MAIN_MENU, Music::PlaybackMode::REWIND_AND_PLAY_INFINITE );
+        }
+    };
+
+    // Diagnostic capture (Game::setAdventureCapture): corner to scroll into and where to save.
+    std::string captureCorner;
+    int32_t captureTicks = 0;
+    std::string capturePath;
+    constexpr int32_t tileWidth = 64;
+    constexpr int32_t tileHeight = 32;
+    constexpr int32_t tileHalfWidth = tileWidth / 2;
+    constexpr int32_t tileHalfHeight = tileHeight / 2;
+
+    void initializePatches( const H4Map::MapData & map )
+    {
+        // The original geometry is zero-based. The parser stores cells at row+1,col+1.
+        std::vector<std::pair<int, int>> spans( ( map.dimension + 3 ) / 4, { map.dimension, 0 } );
+        for ( const auto & cell : H4Map::diamondOrder( map.dimension ) ) {
+            const int x = cell.first - 1, y = cell.second - 1;
+            if ( x < 0 || y < 0 || x >= map.dimension ) continue;
+            auto & span = spans[x / 4];
+            span.first = std::min( span.first, y / 4 );
+            span.second = std::max( span.second, y / 4 + 1 );
+        }
+        for ( auto & span : spans ) if ( span.second == 0 ) span = { 0, 0 };
+        terrainPatches.build( map.mapSeed, spans, std::max( 1, static_cast<int>( map.numLevels ) ) );
+    }
+
+    // Whether a land army can stand on a tile's terrain - heroes4.exe FUN_00405350 (ADVENTURE_MAP.md
+    // 43w). Every terrain type is land except water (0) and the water river (9); lava, the lava
+    // and ice rivers and the magic terrains included. A water tile still counts as land when the
+    // land transitions drawn over it cover enough of it: each land layer's transition entry
+    // carries a corner code (four decimal digits 0..3, one per corner; FUN_008C4C50 packs them
+    // two bits each, a digit 4 marks a special entry that is left out), the masks of all land
+    // layers are OR-ed, and the result must be one of the game's walkable patterns
+    // (0x0099762C..0x009976EC, FUN_008C4CA0). That is what lets armies walk along the shore.
+    uint32_t cornerMask( const uint32_t code )
+    {
+        uint32_t mask = 0;
+        uint32_t scale = 1;
+        for ( int32_t i = 0; i < 4; ++i, scale *= 10 ) {
+            const uint32_t digit = ( code / scale ) % 10;
+            if ( digit == 4 )
+                return 0x103 - static_cast<uint32_t>( i );
+            mask = ( mask << 2 ) | digit;
+        }
+        return mask;
+    }
+
+    bool isLandTerrain( const H4Map::Tile & tile )
+    {
+        const auto isWater = []( const int32_t type ) { return type == 0 || type == 9; };
+        if ( !isWater( tile.terrainCode & 0x1F ) )
+            return true;
+        static const std::array<bool, 0x104> walkable = []() {
+            std::array<bool, 0x104> table{};
+            constexpr std::array<uint32_t, 49> codes{ 201,  3333, 1233, 1010, 212,  103,  1203, 1030, 312,  121,  3123, 2020, 2101, 2121, 2021, 302,  2301,
+                                                      3330, 1210, 3020, 1012, 3303, 1202, 1230, 2031, 1212, 3120, 3012, 3033, 102,  333,  3030, 3302, 2030,
+                                                      202,  123,  301,  203,  2120, 101,  2331, 331,  303,  3010, 3312, 4,    40,   400,  4000 };
+            for ( const uint32_t code : codes )
+                table[cornerMask( code )] = true;
+            return table;
+        }();
+        uint32_t covered = 0;
+        for ( const H4Map::Boundary & layer : tile.boundaries ) {
+            if ( isWater( layer.code & 0x1F ) )
+                continue;
+            const TerrainAssets::TransitionSet * set = TerrainAssets::transitionCategory( layer.variation );
+            if ( set == nullptr || layer.direction >= set->entries.size() )
+                continue;
+            const uint32_t mask = cornerMask( set->entries[layer.direction].code );
+            if ( mask < 0x100 )
+                covered |= mask;
+        }
+        return walkable[covered];
+    }
+
+    struct TileCoord
+    {
+        int32_t row{};
+        int32_t col{};
+
+        bool operator==( const TileCoord & other ) const
+        {
+            return row == other.row && col == other.col;
+        }
+    };
+
+    struct TileCoordHash
+    {
+        size_t operator()( const TileCoord & c ) const
+        {
+            return ( static_cast<size_t>( static_cast<uint32_t>( c.row ) ) << 32 ) ^ static_cast<uint32_t>( c.col );
+        }
+    };
+
+    bool isPassable( const H4Map::MapData & map, const int32_t level, const int32_t row, const int32_t col,
+                      const std::unordered_set<TileCoord, TileCoordHash> & occupied )
+    {
+        const auto & tile = map.levels[static_cast<size_t>( level )].at( row, col );
+        if ( !tile.exists || H4Map::isStoneTile( tile ) || !isLandTerrain( tile ) )
+            return false;
+        return occupied.find( TileCoord{ row, col } ) == occupied.end();
+    }
+
+    // Cheapest path over 8-directional adjacency (Dijkstra). Returns the path from (excluding) the
+    // start tile to (including) the target tile, or an empty vector if unreachable.
+    //
+    // A plain BFS counted every step alike, so of the many equally short routes it returned
+    // whichever its neighbour order met first - paths that jogged sideways for no reason
+    // (ADVENTURE_MAP.md 43i). Now:
+    // - a step that changes both row and col (N/E/S/W on screen) costs 150 against 100: heroes4.exe
+    //   adds half the step's cost for its odd (diagonal) directions (FUN_004ff180, ADVENTURE_MAP.md
+    //   43t). Its terrain and road costs are not applied yet.
+    // - such a diagonal step may not cut the corner of an object-blocked tile: both tiles beside
+    //   it must be free of blocking object cells (`objectBlocked`; armies do not count). In
+    //   heroes4.exe every blocked cell blocks the four edges around it, and a diagonal needs all
+    //   four edges around its corner open (FUN_004d6530, FUN_004d79d0; 43t). Without it paths
+    //   zig-zagged through the gaps of tree bands.
+    // - among equally cheap paths the one with the fewest changes of direction wins, which keeps
+    //   runs straight. That needs the direction a tile was entered in as part of the search state.
+    constexpr int64_t straightStepCost = 100;
+    constexpr int64_t diagonalStepCost = 150;
+    constexpr int64_t turnScale = 1024; // step costs dominate; one unit per turn only breaks ties
+
+    std::vector<TileCoord> findPath( const H4Map::MapData & map, const int32_t level, const TileCoord & start, const TileCoord & target,
+                                      const std::unordered_set<TileCoord, TileCoordHash> & occupied,
+                                      const std::unordered_set<TileCoord, TileCoordHash> & objectBlocked )
+    {
+        if ( start == target || !isPassable( map, level, target.row, target.col, occupied ) )
+            return {};
+
+        constexpr std::array<std::pair<int32_t, int32_t>, 8> directions{
+            { { -1, -1 }, { -1, 0 }, { -1, 1 }, { 0, -1 }, { 0, 1 }, { 1, -1 }, { 1, 0 }, { 1, 1 } } };
+        constexpr int32_t noDirection = 8; // the start state, entered from nowhere
+        constexpr int32_t stateDirections = 9;
+
+        const int32_t size = map.levels[static_cast<size_t>( level )].size();
+        const auto stateOf = [size]( const TileCoord & tile, const int32_t direction ) {
+            return ( static_cast<size_t>( tile.row ) * static_cast<size_t>( size ) + static_cast<size_t>( tile.col ) ) * stateDirections
+                   + static_cast<size_t>( direction );
+        };
+        const size_t stateCount = static_cast<size_t>( size ) * static_cast<size_t>( size ) * stateDirections;
+        std::vector<int64_t> cost( stateCount, std::numeric_limits<int64_t>::max() );
+        std::vector<size_t> cameFrom( stateCount, std::numeric_limits<size_t>::max() );
+
+        using Item = std::pair<int64_t, size_t>;
+        std::priority_queue<Item, std::vector<Item>, std::greater<Item>> open;
+        const size_t startState = stateOf( start, noDirection );
+        cost[startState] = 0;
+        open.emplace( 0, startState );
+
+        size_t reached = std::numeric_limits<size_t>::max();
+        while ( !open.empty() ) {
+            const auto [currentCost, state] = open.top();
+            open.pop();
+            if ( currentCost != cost[state] )
+                continue; // a stale entry, beaten since it was queued
+            const int32_t direction = static_cast<int32_t>( state % stateDirections );
+            const size_t tileIndex = state / stateDirections;
+            const TileCoord current{ static_cast<int32_t>( tileIndex / static_cast<size_t>( size ) ), static_cast<int32_t>( tileIndex % static_cast<size_t>( size ) ) };
+            if ( current == target ) {
+                reached = state;
+                break;
+            }
+            for ( int32_t next = 0; next < 8; ++next ) {
+                const auto [dRow, dCol] = directions[static_cast<size_t>( next )];
+                const TileCoord to{ current.row + dRow, current.col + dCol };
+                if ( to.row < 0 || to.col < 0 || to.row >= size || to.col >= size )
+                    continue;
+                if ( !isPassable( map, level, to.row, to.col, occupied ) )
+                    continue;
+                const bool diagonal = dRow != 0 && dCol != 0;
+                if ( diagonal
+                     && ( objectBlocked.count( TileCoord{ current.row + dRow, current.col } ) != 0
+                          || objectBlocked.count( TileCoord{ current.row, current.col + dCol } ) != 0 ) )
+                    continue;
+                const int64_t step = diagonal ? diagonalStepCost : straightStepCost;
+                const int64_t turn = ( direction != noDirection && direction != next ) ? 1 : 0;
+                const int64_t nextCost = currentCost + step * turnScale + turn;
+                const size_t nextState = stateOf( to, next );
+                if ( nextCost >= cost[nextState] )
+                    continue;
+                cost[nextState] = nextCost;
+                cameFrom[nextState] = state;
+                open.emplace( nextCost, nextState );
+            }
+        }
+
+        if ( reached == std::numeric_limits<size_t>::max() )
+            return {};
+
+        std::vector<TileCoord> path;
+        for ( size_t state = reached; state != startState; state = cameFrom[state] ) {
+            const size_t tileIndex = state / stateDirections;
+            path.push_back( { static_cast<int32_t>( tileIndex / static_cast<size_t>( size ) ), static_cast<int32_t>( tileIndex % static_cast<size_t>( size ) ) } );
+        }
+        std::reverse( path.begin(), path.end() );
+        return path;
+    }
+
+    // What findPath() would charge for walking `path` from `start`: its steps, then one unit per
+    // change of direction. Picks the cheapest of several ways into an object, one per entrance.
+    int64_t pathCost( const TileCoord & start, const std::vector<TileCoord> & path )
+    {
+        int64_t cost = 0;
+        TileCoord previous = start;
+        int32_t lastDirection = -1;
+        for ( const TileCoord & tile : path ) {
+            const int32_t dRow = tile.row - previous.row;
+            const int32_t dCol = tile.col - previous.col;
+            cost += ( dRow != 0 && dCol != 0 ? diagonalStepCost : straightStepCost ) * turnScale;
+            const int32_t direction = ( dRow + 1 ) * 3 + ( dCol + 1 );
+            if ( lastDirection >= 0 && direction != lastDirection )
+                ++cost;
+            lastDirection = direction;
+            previous = tile;
+        }
+        return cost;
+    }
+
+    // The adventure screen's decorative frame: "layers.adventure.<width>.h4d" holds the border
+    // bands and the side panel as separate images, each with its own screen position.
+    //
+    // The ornate bands are mostly TRANSPARENT: at 1024 their rectangles enclose 21,75 610x608 but
+    // their opaque pixels leave 17,18 675x733 free. The original draws the map under them and the
+    // art on top, which is why the frame has to be the opening (`viewport`) and the pieces have to
+    // be blitted back over the map after every present. Using the piece rectangles instead left a
+    // black band along the top, the right and the bottom of the window - what the user saw.
+    //
+    // `core` is the largest rectangle no piece rectangle touches at all: the map area proper,
+    // used for the scroll band so that hovering the ornate band still scrolls the view.
+    struct AdventureFrame
+    {
+        std::vector<engine4heroes::Sprite> pieces;
+        engine4heroes::Rect viewport; // opening: where terrain and objects are drawn
+        engine4heroes::Rect core; // inside the bands: everything outside it scrolls
+        // The panel's hot areas, from the layout's black outline images (isRegionMarker): the
+        // mini-map box, each resource counter, the hero and army slots, the buttons. Not drawn -
+        // kept because they are exactly where the panel's contents belong.
+        std::vector<engine4heroes::Rect> regions;
+        // Where each material's amount is written (its "<material>_number" marker), in
+        // H4Map::Material order; empty when the layout has none.
+        std::array<engine4heroes::Rect, H4Map::MATERIAL_COUNT> materialValues{};
+    };
+    std::vector<engine4heroes::Sprite> loadLayers( const std::string & resource, std::vector<std::string> * names = nullptr )
+    {
+        const std::vector<uint8_t> data = Assets::getRawResource( resource );
+        if ( data.empty() )
+            return {};
+        return File::getImages( resource, data, names );
+    }
+
+    // The adventure panel's two scroll submenus share the original scroll art (game_scrollmenu).
+    // Returns the selected row, or -1 when dismissed.
+    int32_t showAdventureSubmenu( const bool optionsMenu, const std::function<void()> & updateBackground )
+    {
+        const std::vector<Game::ScrollMenuEntry> entries = optionsMenu
+            ? std::vector<Game::ScrollMenuEntry>{ { "New Scenario", "", 110, 28 }, { "New Campaign", "", 140, 28 }, { "Load Game", "", 170, 28 },
+                                                  { "Save Game", "", 200, 28 }, { "Restart Game", "", 230, 28 }, { "Game Settings", "", 260, 28 },
+                                                  { "Main Menu", "", 290, 28 }, { "Quit", "", 320, 28 } }
+            : std::vector<Game::ScrollMenuEntry>{ { "Scenario", "Information", 106, 44 }, { "Kingdom", "Overview", 154, 44 },
+                                                  { "Quest Log", "", 204, 28 }, { "Marketplace", "", 235, 28 }, { "Thieves Guild", "", 266, 28 },
+                                                  { "Trade", "", 297, 28 }, { "View World", "", 328, 28 }, { "View Puzzle", "", 359, 28 },
+                                                  { "Dig for Treasure", "", 390, 28 }, { "View Caravans", "", 421, 28 }, { "Replay Turn", "", 452, 28 } };
+        // Keep the scroll immediately to the left of the vertical toolbar at every supported
+        // resolution (527 at 800 wide, 751 at 1024 and 1007 at 1280).
+        const int32_t x = engine4heroes::Display::instance().width() - 273;
+        return Game::showScrollMenu( entries, x, optionsMenu ? 18 : 34, optionsMenu ? 260 : 380, updateBackground );
+    }
+
+    void softenResourceTagEdge( engine4heroes::Sprite & tag )
+    {
+        const int32_t width = tag.width();
+        const int32_t height = tag.height();
+        const std::vector<uint32_t> original( tag.image(), tag.image() + static_cast<size_t>( width ) * height );
+        constexpr std::array<int32_t, 3> weights{ 1, 2, 1 };
+        for ( int32_t y = 0; y < height; ++y ) {
+            for ( int32_t x = 0; x < width; ++x ) {
+                bool nearEdge = false;
+                uint32_t weightedAlpha = 0;
+                uint32_t weightedRed = 0;
+                uint32_t weightedGreen = 0;
+                uint32_t weightedBlue = 0;
+                for ( int32_t dy = -1; dy <= 1; ++dy ) {
+                    for ( int32_t dx = -1; dx <= 1; ++dx ) {
+                        const int32_t sampleX = x + dx;
+                        const int32_t sampleY = y + dy;
+                        if ( sampleX < 0 || sampleX >= width || sampleY < 0 || sampleY >= height ) {
+                            nearEdge = true;
+                            continue;
+                        }
+                        const uint32_t pixel = original[static_cast<size_t>( sampleY ) * width + sampleX];
+                        const uint32_t alpha = pixel >> 24;
+                        if ( alpha < 255 )
+                            nearEdge = true;
+                        const uint32_t contribution = alpha * weights[static_cast<size_t>( dy + 1 )] * weights[static_cast<size_t>( dx + 1 )];
+                        weightedAlpha += contribution;
+                        weightedRed += ( pixel & 0xFF ) * contribution;
+                        weightedGreen += ( ( pixel >> 8 ) & 0xFF ) * contribution;
+                        weightedBlue += ( ( pixel >> 16 ) & 0xFF ) * contribution;
+                    }
+                }
+                if ( !nearEdge )
+                    continue; // Keep the parchment texture and future number area sharp.
+                const uint32_t alpha = ( weightedAlpha + 8 ) / 16;
+                tag.image()[static_cast<size_t>( y ) * width + x]
+                    = weightedAlpha == 0 ? 0
+                                         : ( weightedRed / weightedAlpha ) | ( ( weightedGreen / weightedAlpha ) << 8 )
+                                               | ( ( weightedBlue / weightedAlpha ) << 16 ) | ( alpha << 24 );
+            }
+        }
+    }
+
+    engine4heroes::Sprite loadCustomResourceTag( const char * fileName, const int32_t width, const int32_t height )
+    {
+#ifdef WITH_IMAGE
+        char * basePath = SDL_GetBasePath();
+        if ( basePath == nullptr )
+            return {};
+        const std::string path = std::string( basePath ) + "assets/ui/" + fileName;
+        SDL_free( basePath );
+
+        SDL_Surface * loaded = IMG_Load( path.c_str() );
+        if ( loaded == nullptr )
+            return {};
+        SDL_Surface * source = SDL_ConvertSurfaceFormat( loaded, SDL_PIXELFORMAT_RGBA32, 0 );
+        SDL_FreeSurface( loaded );
+        if ( source == nullptr )
+            return {};
+
+        int32_t left = source->w;
+        int32_t top = source->h;
+        int32_t right = -1;
+        int32_t bottom = -1;
+        if ( SDL_LockSurface( source ) != 0 ) {
+            SDL_FreeSurface( source );
+            return {};
+        }
+        for ( int32_t y = 0; y < source->h; ++y ) {
+            const auto * row = reinterpret_cast<const uint32_t *>( static_cast<const uint8_t *>( source->pixels ) + y * source->pitch );
+            for ( int32_t x = 0; x < source->w; ++x ) {
+                uint8_t red = 0;
+                uint8_t green = 0;
+                uint8_t blue = 0;
+                uint8_t alpha = 0;
+                SDL_GetRGBA( row[x], source->format, &red, &green, &blue, &alpha );
+                if ( alpha < 16 )
+                    continue;
+                left = std::min( left, x );
+                top = std::min( top, y );
+                right = std::max( right, x );
+                bottom = std::max( bottom, y );
+            }
+        }
+        SDL_UnlockSurface( source );
+        if ( right < left || bottom < top ) {
+            SDL_FreeSurface( source );
+            return {};
+        }
+
+        SDL_Surface * scaled = SDL_CreateRGBSurfaceWithFormat( 0, width, height, 32, SDL_PIXELFORMAT_RGBA32 );
+        if ( scaled == nullptr ) {
+            SDL_FreeSurface( source );
+            return {};
+        }
+        SDL_SetSurfaceBlendMode( source, SDL_BLENDMODE_NONE );
+        const SDL_Rect crop{ left, top, right - left + 1, bottom - top + 1 };
+        const int blitResult = SDL_BlitScaled( source, &crop, scaled, nullptr );
+        SDL_FreeSurface( source );
+        if ( blitResult != 0 || SDL_LockSurface( scaled ) != 0 ) {
+            SDL_FreeSurface( scaled );
+            return {};
+        }
+
+        engine4heroes::Sprite tag( width, height );
+        for ( int32_t y = 0; y < height; ++y ) {
+            const auto * row = reinterpret_cast<const uint32_t *>( static_cast<const uint8_t *>( scaled->pixels ) + y * scaled->pitch );
+            for ( int32_t x = 0; x < width; ++x ) {
+                uint8_t red = 0;
+                uint8_t green = 0;
+                uint8_t blue = 0;
+                uint8_t alpha = 0;
+                SDL_GetRGBA( row[x], scaled->format, &red, &green, &blue, &alpha );
+                // Image generation left a few nearly transparent red edge pixels.
+                if ( red > 200 && green < 60 && blue < 60 )
+                    alpha = 0;
+                tag.image()[static_cast<size_t>( y ) * width + x]
+                    = red | ( static_cast<uint32_t>( green ) << 8 ) | ( static_cast<uint32_t>( blue ) << 16 ) | ( static_cast<uint32_t>( alpha ) << 24 );
+            }
+        }
+        SDL_UnlockSurface( scaled );
+        SDL_FreeSurface( scaled );
+        softenResourceTagEdge( tag );
+        return tag;
+#else
+        (void)fileName;
+        (void)width;
+        (void)height;
+        return {};
+#endif
+    }
+
+    // Largest all-free rectangle of `covered` (row-major, width x height), by the standard
+    // largest-rectangle-in-histogram sweep.
+    engine4heroes::Rect largestFreeRect( const std::vector<uint8_t> & covered, const int32_t width, const int32_t height )
+    {
+        std::vector<int32_t> heights( static_cast<size_t>( width ) + 1, 0 );
+        engine4heroes::Rect best{ 0, 0, 0, 0 };
+        int64_t bestArea = 0;
+        for ( int32_t y = 0; y < height; ++y ) {
+            for ( int32_t x = 0; x < width; ++x )
+                heights[static_cast<size_t>( x )] = covered[static_cast<size_t>( y ) * width + x] ? 0 : heights[static_cast<size_t>( x )] + 1;
+            std::vector<int32_t> stack;
+            for ( int32_t x = 0; x <= width; ++x ) {
+                while ( !stack.empty() && heights[static_cast<size_t>( stack.back() )] >= heights[static_cast<size_t>( x )] ) {
+                    const int32_t barHeight = heights[static_cast<size_t>( stack.back() )];
+                    stack.pop_back();
+                    const int32_t left = stack.empty() ? 0 : stack.back() + 1;
+                    const int64_t area = static_cast<int64_t>( barHeight ) * ( x - left );
+                    if ( area > bestArea ) {
+                        bestArea = area;
+                        best = { left, y - barHeight + 1, x - left, barHeight };
+                    }
+                }
+                stack.push_back( x );
+            }
+        }
+        return best;
+    }
+
+    // Half of the adventure layout's images are not art but REGION MARKERS: thin, entirely black
+    // outlines of the panel's hot areas (the mini-map box, each resource counter, the hero and
+    // army slots, the buttons). 33 of the 1280 layout's 62 images are like this - e.g. image 0 is
+    // 232x132 with 363 opaque pixels, image 10 is 53x53 with 105, all of them pure black. The
+    // original does not draw them; blitting them left black boxes and lines over the side panel
+    // (user's screenshot, 2026-09-20). A piece counts as a marker when every opaque pixel of it
+    // is black.
+    bool isRegionMarker( const engine4heroes::Sprite & piece )
+    {
+        const uint32_t * pixels = piece.image();
+        const size_t count = static_cast<size_t>( piece.width() ) * static_cast<size_t>( piece.height() );
+        bool anyOpaque = false;
+        for ( size_t i = 0; i < count; ++i ) {
+            if ( ( pixels[i] >> 24 ) == 0 )
+                continue;
+            anyOpaque = true;
+            if ( ( pixels[i] & 0xFFu ) >= 16 || ( ( pixels[i] >> 8 ) & 0xFFu ) >= 16 || ( ( pixels[i] >> 16 ) & 0xFFu ) >= 16 )
+                return false;
+        }
+        return anyOpaque;
+    }
+
+    AdventureFrame loadAdventureFrame( const int32_t width, const int32_t height )
+    {
+        AdventureFrame frame;
+        std::vector<engine4heroes::Sprite> resourceValueTags;
+        std::vector<std::string> pieceNames;
+        int32_t selectedLayoutWidth = 0;
+        for ( const char * name : { "layers.adventure.1280.h4d", "layers.adventure.1024.h4d", "layers.adventure.0800.h4d" } ) {
+            const int32_t layoutWidth = std::atoi( std::string( name ).substr( 17, 4 ).c_str() );
+            if ( layoutWidth > width )
+                continue;
+            pieceNames.clear();
+            frame.pieces = loadLayers( name, &pieceNames );
+            if ( !frame.pieces.empty() ) {
+                selectedLayoutWidth = layoutWidth;
+                break;
+            }
+        }
+
+        if ( selectedLayoutWidth == 800 && frame.pieces.size() > 39 ) {
+            // Meet the map frame's transparent-aware opening (x=19..488)
+            // without running under its opaque border. Keep the slots inside
+            // the narrower visible core (x=21..480).
+            constexpr int32_t capWidth = 8;
+            constexpr int32_t tabLeft = 19;
+            constexpr int32_t tabRight = 488;
+            const int32_t tabWidth = tabRight - tabLeft;
+            const int32_t tabTop = frame.pieces[25].y();
+            engine4heroes::Sprite originalBar = std::move( frame.pieces[25] );
+            engine4heroes::Sprite expandedBar( tabWidth, originalBar.height(), tabLeft, tabTop );
+            for ( int32_t y = 0; y < expandedBar.height(); ++y ) {
+                for ( int32_t x = 0; x < expandedBar.width(); ++x ) {
+                    const int32_t sourceX = x < capWidth ? x
+                                            : x >= tabWidth - capWidth
+                                                ? originalBar.width() - ( tabWidth - x )
+                                                : capWidth + ( x - capWidth ) * ( originalBar.width() - 2 * capWidth ) / ( tabWidth - 2 * capWidth );
+                    expandedBar.image()[static_cast<size_t>( y ) * tabWidth + x]
+                        = originalBar.image()[static_cast<size_t>( y ) * originalBar.width() + sourceX];
+                }
+            }
+            frame.pieces[25] = std::move( expandedBar );
+            frame.pieces[14].setPosition( tabLeft + tabWidth - frame.pieces[14].width(), tabTop );
+
+            // Seven equally spaced resource slots: each icon is centred over its value
+            // plate. The black 48x18 pieces are hit regions, not artwork, but keep them
+            // aligned with the new positions for when resource counts are implemented.
+            constexpr std::array<size_t, 7> iconIndices{ 20, 29, 4, 11, 23, 38, 13 };
+            constexpr std::array<size_t, 7> valueRegions{ 21, 30, 5, 12, 24, 39, 15 };
+            // Use our blank parchment plates for the values. Gold gets a little more room.
+            // Keep the original town plates as a fallback if the custom files are absent.
+            const engine4heroes::Sprite standardTag = loadCustomResourceTag( "resource-tag-standard-v3.png", 47, 15 );
+            const engine4heroes::Sprite goldTag = loadCustomResourceTag( "resource-tag-gold-long-v3.png", 58, 15 );
+            const std::vector<engine4heroes::Sprite> townLayers
+                = standardTag.empty() || goldTag.empty() ? loadLayers( "layers.town.0800.h4d" ) : std::vector<engine4heroes::Sprite>{};
+            constexpr std::array<int32_t, 7> townPlateX{ 289, 350, 408, 466, 525, 584, 645 };
+            for ( size_t i = 0; i < iconIndices.size(); ++i ) {
+                // Leave room for the wider gold plate before the right end cap.
+                constexpr int32_t slotInset = 40;
+                constexpr int32_t slotAreaLeft = 21;
+                constexpr int32_t slotAreaWidth = 459;
+                const int32_t centreX = slotAreaLeft + slotInset + static_cast<int32_t>( i ) * ( slotAreaWidth - 2 * slotInset ) / 6;
+                engine4heroes::Sprite & icon = frame.pieces[iconIndices[i]];
+                icon.setPosition( centreX - icon.width() / 2, tabTop + 38 - icon.height() );
+                engine4heroes::Sprite & region = frame.pieces[valueRegions[i]];
+                region.setPosition( centreX - region.width() / 2, tabTop + 37 );
+                engine4heroes::Sprite tag = i == iconIndices.size() - 1 ? goldTag : standardTag;
+                if ( tag.empty() && townLayers.size() > 1 ) {
+                    tag = engine4heroes::Crop( townLayers[1], townPlateX[i], 174, 47, 15 );
+                    if ( !tag.empty() ) {
+                        // Only the four corner pixels are outside the original rounded plate.
+                        uint32_t * pixels = tag.image();
+                        pixels[0] = 0;
+                        pixels[tag.width() - 1] = 0;
+                        pixels[static_cast<size_t>( tag.height() - 1 ) * tag.width()] = 0;
+                        pixels[static_cast<size_t>( tag.height() ) * tag.width() - 1] = 0;
+                    }
+                }
+                if ( !tag.empty() ) {
+                    tag.setPosition( centreX - tag.width() / 2, tabTop + 39 );
+                    resourceValueTags.push_back( std::move( tag ) );
+                }
+            }
+        }
+
+        // The amount markers, found by name in every layout ("Gold_Number", "wood_number"...), after
+        // the 800 layout above has moved them - before the pieces are reordered below.
+        for ( size_t i = 0; i < frame.pieces.size() && i < pieceNames.size(); ++i ) {
+            std::string lower = pieceNames[i];
+            std::transform( lower.begin(), lower.end(), lower.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+            constexpr std::array<const char *, H4Map::MATERIAL_COUNT> markerNames{ "gold_number", "wood_number", "ore_number", "crystal_number",
+                                                                                  "sulfur_number", "mercury_number", "gems_number" };
+            for ( size_t material = 0; material < markerNames.size(); ++material ) {
+                if ( lower == markerNames[material] )
+                    frame.materialValues[material] = { frame.pieces[i].x(), frame.pieces[i].y(), frame.pieces[i].width(), frame.pieces[i].height() };
+            }
+        }
+
+        // Only the five covered resource icons need to move in front of the panel backdrop.
+        // The 800x600 menu icons are drawn separately below so their hover frames can change.
+        size_t backdropIndex = 0;
+        std::array<size_t, 5> coveredResourceIcons{};
+        if ( selectedLayoutWidth == 1280 ) {
+            backdropIndex = 48;
+            coveredResourceIcons = { 18, 26, 28, 39, 45 };
+        }
+        else if ( selectedLayoutWidth == 1024 ) {
+            backdropIndex = 27;
+            coveredResourceIcons = { 4, 11, 13, 20, 24 };
+        }
+        else if ( selectedLayoutWidth == 800 ) {
+            backdropIndex = 26;
+            coveredResourceIcons = { 4, 11, 13, 20, 23 };
+        }
+        if ( selectedLayoutWidth != 0 && frame.pieces.size() > backdropIndex ) {
+            std::vector<engine4heroes::Sprite> ordered;
+            ordered.reserve( frame.pieces.size() + resourceValueTags.size() );
+            for ( size_t i = 0; i < frame.pieces.size(); ++i ) {
+                if ( std::find( coveredResourceIcons.begin(), coveredResourceIcons.end(), i ) != coveredResourceIcons.end() )
+                    continue;
+                ordered.push_back( std::move( frame.pieces[i] ) );
+                if ( i == backdropIndex ) {
+                    for ( engine4heroes::Sprite & tag : resourceValueTags )
+                        ordered.push_back( std::move( tag ) );
+                    for ( const size_t iconIndex : coveredResourceIcons ) {
+                        if ( iconIndex < frame.pieces.size() )
+                            ordered.push_back( std::move( frame.pieces[iconIndex] ) );
+                    }
+                }
+            }
+            frame.pieces = std::move( ordered );
+        }
+        // Split the region markers off: they are the panel's layout, not art, so they are kept as
+        // rectangles and never drawn or measured.
+        for ( const engine4heroes::Sprite & piece : frame.pieces ) {
+            if ( isRegionMarker( piece ) )
+                frame.regions.push_back( { piece.x(), piece.y(), piece.width(), piece.height() } );
+        }
+        frame.pieces.erase( std::remove_if( frame.pieces.begin(), frame.pieces.end(), isRegionMarker ), frame.pieces.end() );
+        if ( frame.pieces.empty() ) {
+            frame.viewport = { 0, 0, width, height };
+            frame.core = frame.viewport;
+            return frame;
+        }
+
+        // The opening: the bounding box of everything the art does not cover OPAQUELY. The map is
+        // drawn there and the pieces are blitted back on top, so the ornate bands show the map
+        // through their gaps exactly as the original does.
+        std::vector<uint8_t> opaque( static_cast<size_t>( width ) * static_cast<size_t>( height ), 0 );
+        // Coverage by whole piece rectangles: the largest rectangle they leave entirely alone is
+        // the map area proper (`core`), used for the scroll band.
+        std::vector<uint8_t> covered( static_cast<size_t>( width ) * static_cast<size_t>( height ), 0 );
+        for ( const engine4heroes::Sprite & piece : frame.pieces ) {
+            for ( int32_t y = std::max( piece.y(), 0 ); y < std::min( piece.y() + piece.height(), height ); ++y ) {
+                const uint32_t * pixels = piece.image() + static_cast<size_t>( y - piece.y() ) * static_cast<size_t>( piece.width() );
+                for ( int32_t x = std::max( piece.x(), 0 ); x < std::min( piece.x() + piece.width(), width ); ++x ) {
+                    covered[static_cast<size_t>( y ) * width + x] = 1;
+                    if ( ( pixels[x - piece.x()] >> 24 ) != 0 )
+                        opaque[static_cast<size_t>( y ) * width + x] = 1;
+                }
+            }
+        }
+        int32_t left = width, top = height, right = 0, bottom = 0;
+        for ( int32_t y = 0; y < height; ++y ) {
+            for ( int32_t x = 0; x < width; ++x ) {
+                if ( opaque[static_cast<size_t>( y ) * width + x] )
+                    continue;
+                left = std::min( left, x );
+                right = std::max( right, x + 1 );
+                top = std::min( top, y );
+                bottom = std::max( bottom, y + 1 );
+            }
+        }
+        frame.viewport = left < right && top < bottom ? engine4heroes::Rect{ left, top, right - left, bottom - top } : engine4heroes::Rect{ 0, 0, width, height };
+        frame.core = largestFreeRect( covered, width, height );
+        if ( selectedLayoutWidth == 800 ) {
+            // The inset resource bar leaves a few transparent pixels beside its ends.
+            // Those are frame decoration, not an extension of the map viewport.
+            const int32_t coreBottom = frame.core.y + frame.core.height;
+            frame.viewport.height = std::min( frame.viewport.height, coreBottom - frame.viewport.y );
+        }
+        return frame;
+    }
+
+    // The mini-map's terrain palette, read straight out of heroes4.exe (UI.md, "Mini-map"):
+    // `FUN_0079EDD0` holds one BGR triple per terrain type - two for types 0-8, which have the two
+    // variants `terrainCode` bit 8 selects - and `FUN_0079F4A0` converts them to the screen format.
+    // Index = terrain type, exactly the engine's own 0..18 (TerrainAssets::terrainImageId).
+    constexpr uint8_t minimapPalette[19][2][3] = {
+        { { 83, 133, 183 }, { 65, 104, 143 } }, // 0  water
+        { { 68, 96, 19 }, { 44, 103, 15 } }, // 1  grass (dry / green)
+        { { 122, 121, 99 }, { 176, 175, 144 } }, // 2  rough
+        { { 62, 65, 37 }, { 107, 112, 64 } }, // 3  swamp
+        { { 131, 26, 13 }, { 53, 33, 47 } }, // 4  lava
+        { { 233, 236, 245 }, { 190, 203, 241 } }, // 5  snow
+        { { 222, 210, 145 }, { 252, 206, 96 } }, // 6  sand
+        { { 112, 88, 64 }, { 88, 76, 48 } }, // 7  dirt
+        { { 165, 156, 107 }, { 216, 209, 182 } }, // 8  subterranean
+        { { 83, 133, 183 }, { 83, 133, 183 } }, // 9  river, water
+        { { 223, 47, 0 }, { 223, 47, 0 } }, // 10 river, lava
+        { { 190, 203, 241 }, { 190, 203, 241 } }, // 11 river, ice
+        { { 105, 107, 121 }, { 105, 107, 121 } }, // 12 magic plains
+        { { 186, 127, 211 }, { 186, 127, 211 } }, // 13 magic, life
+        { { 104, 83, 211 }, { 104, 83, 211 } }, // 14 magic, order
+        { { 31, 30, 45 }, { 31, 30, 45 } }, // 15 magic, death
+        { { 155, 38, 38 }, { 155, 38, 38 } }, // 16 magic, chaos
+        { { 62, 197, 80 }, { 62, 197, 80 } }, // 17 magic, nature
+        { { 144, 64, 15 }, { 144, 64, 15 } }, // 18 field of glory
+    };
+
+    uint32_t minimapColour( const int16_t terrainCode )
+    {
+        const int32_t type = terrainCode & 0xFF;
+        const int32_t variant = ( terrainCode >> 8 ) & 1;
+        if ( type < 0 || type > 18 )
+            return 0xFF000000u;
+        const uint8_t * rgb = minimapPalette[type][variant];
+        return 0xFF000000u | ( static_cast<uint32_t>( rgb[2] ) << 16 ) | ( static_cast<uint32_t>( rgb[1] ) << 8 ) | rgb[0];
+    }
+
+    // Roads are not shown on the original mini-map. User-selected colours for stone, dirt,
+    // and cobblestone roads, in roadCode order.
+    constexpr uint32_t minimapRoadPalette[4] = { 0, 0xFF645E5Eu, 0xFFAB9586u, 0xFF836C57u };
+
+
+    // The mini-map's player colours (heroes4.exe `FUN_0079F710`, same B,G,R storage), in the
+    // table's own order - which is the player id, 0-based: the three heroes of "A Land without a
+    // King" are players 0, 1 and 2 and the original marks them red, blue and green. The last
+    // entry is the neutral grey the game appends through `FUN_005C7700`.
+    constexpr uint8_t minimapPlayerPalette[7][3] = {
+        { 230, 60, 60 }, // 0 red
+        { 22, 51, 224 }, // 1 blue
+        { 20, 160, 20 }, // 2 green
+        { 248, 157, 13 }, // 3 orange
+        { 210, 70, 210 }, // 4 purple
+        { 220, 220, 70 }, // 5 teal
+        { 160, 160, 160 }, // 6 neutral / unowned
+    };
+
+    uint32_t minimapPlayerColour( const uint8_t player )
+    {
+        const uint8_t * rgb = minimapPlayerPalette[player < 6 ? player : 6];
+        return 0xFF000000u | ( static_cast<uint32_t>( rgb[2] ) << 16 ) | ( static_cast<uint32_t>( rgb[1] ) << 8 ) | rgb[0];
+    }
+
+    // The map's own ornate border - the "painting frame" around the map itself, not around the
+    // screen (UI.md, section 3 "Map border frame"). "layers.map_frame.h4d" holds five named
+    // images, in this file order: bottom (200x50), corner (50x50), left (50x200), right (50x200),
+    // top (200x50). heroes4.exe looks them up by name in FUN_0077B1B0 and draws them entirely
+    // OUTSIDE the map rectangle: each band is 50 px thick and tiled with its own length, the
+    // phase anchored on the rectangle's own corner, and the single corner image is blitted
+    // unmirrored at each of the four outside corners.
+    struct MapBorder
+    {
+        std::vector<engine4heroes::Sprite> images;
+
+        bool valid() const
+        {
+            return images.size() == 5;
+        }
+        const engine4heroes::Sprite & bottom() const
+        {
+            return images[0];
+        }
+        const engine4heroes::Sprite & corner() const
+        {
+            return images[1];
+        }
+        const engine4heroes::Sprite & left() const
+        {
+            return images[2];
+        }
+        const engine4heroes::Sprite & right() const
+        {
+            return images[3];
+        }
+        const engine4heroes::Sprite & top() const
+        {
+            return images[4];
+        }
+    };
+
+    MapBorder loadMapBorder()
+    {
+        MapBorder border;
+        border.images = loadLayers( "layers.map_frame.h4d" );
+        return border;
+    }
+
+    // Blits one 32-bit sprite into an RGB565 view surface at map-pixel (mapX, mapY), clipped to
+    // `clip` (surface coordinates) and to the surface. Same alpha rules as engine4heroes::Blit.
+    void blitToSurface( TerrainRaster::Surface & surface, const TerrainRenderer::Camera & view, const engine4heroes::Sprite & sprite, const int32_t mapX,
+                        const int32_t mapY, const TerrainRaster::ClipRect & clip )
+    {
+        const int32_t originX = mapX + sprite.x() - view.viewLeft;
+        const int32_t originY = mapY + sprite.y() - view.viewTop;
+        const int32_t left = std::max( { originX, clip.left, 0 } );
+        const int32_t top = std::max( { originY, clip.top, 0 } );
+        const int32_t right = std::min( { originX + sprite.width(), clip.right, surface.width } );
+        const int32_t bottom = std::min( { originY + sprite.height(), clip.bottom, surface.height } );
+        const uint32_t * source = sprite.image();
+        for ( int32_t y = top; y < bottom; ++y ) {
+            const uint32_t * sourceRow = source + static_cast<size_t>( y - originY ) * static_cast<size_t>( sprite.width() );
+            uint16_t * destinationRow = surface.pixels.data() + static_cast<size_t>( y ) * static_cast<size_t>( surface.width );
+            for ( int32_t x = left; x < right; ++x ) {
+                const uint32_t pixel = sourceRow[x - originX];
+                const uint32_t alpha = pixel >> 24;
+                if ( alpha == 0 )
+                    continue;
+                uint32_t red = pixel & 0xFF, green = ( pixel >> 8 ) & 0xFF, blue = ( pixel >> 16 ) & 0xFF;
+                if ( alpha != 255 ) {
+                    const uint32_t under = TerrainRaster::rgb565ToImagePixel( destinationRow[x] );
+                    red = ( ( under & 0xFF ) * ( 255 - alpha ) + red * alpha ) / 255;
+                    green = ( ( ( under >> 8 ) & 0xFF ) * ( 255 - alpha ) + green * alpha ) / 255;
+                    blue = ( ( ( under >> 16 ) & 0xFF ) * ( 255 - alpha ) + blue * alpha ) / 255;
+                }
+                destinationRow[x] = TerrainRaster::toRgb565( static_cast<uint8_t>( red ), static_cast<uint8_t>( green ), static_cast<uint8_t>( blue ) );
+            }
+        }
+    }
+
+    // "layers.cursor.scroll.h4d" is 8 arrow images, each followed by a 1x1 image marking its
+    // hotspot. Returns arrow + hotspot per direction, indexed by (dy + 1) * 3 + (dx + 1).
+    struct ScrollCursors
+    {
+        std::array<const engine4heroes::Sprite *, 9> arrow{};
+        std::array<engine4heroes::Point, 9> hotspot{};
+        std::vector<engine4heroes::Sprite> images;
+
+        bool valid() const
+        {
+            return !images.empty();
+        }
+    };
+
+    ScrollCursors loadScrollCursors()
+    {
+        ScrollCursors cursors;
+        cursors.images = loadLayers( "layers.cursor.scroll.h4d" );
+        for ( size_t i = 0; i + 1 < cursors.images.size(); i += 2 ) {
+            const engine4heroes::Sprite & arrow = cursors.images[i];
+            const engine4heroes::Sprite & marker = cursors.images[i + 1];
+            if ( arrow.empty() || marker.width() != 1 )
+                continue;
+            // The hotspot sits at the arrow's pointing end, so its offset from the arrow's centre
+            // gives the direction.
+            const int32_t dx = marker.x() - ( arrow.x() + arrow.width() / 2 );
+            const int32_t dy = marker.y() - ( arrow.y() + arrow.height() / 2 );
+            const int32_t stepX = std::abs( dx ) * 3 < arrow.width() ? 0 : ( dx > 0 ? 1 : -1 );
+            const int32_t stepY = std::abs( dy ) * 3 < arrow.height() ? 0 : ( dy > 0 ? 1 : -1 );
+            const size_t index = static_cast<size_t>( ( stepY + 1 ) * 3 + ( stepX + 1 ) );
+            cursors.arrow[index] = &arrow;
+            cursors.hotspot[index] = { marker.x(), marker.y() };
+        }
+        return cursors;
+    }
+
+    // The horse the pointer becomes over a tile the selected hero can walk to
+    // ("layers.cursor.move.h4d", ADVENTURE_MAP.md 43h). Images 0..3 are the same horse with the
+    // journey's length written beside it - no number, "2", "3", "4+" turns - and the last image is
+    // a 1x1 pixel marking the hotspot.
+    struct MoveCursor
+    {
+        std::vector<engine4heroes::Sprite> images;
+        engine4heroes::Point hotspot{ 0, 0 };
+
+        bool valid() const
+        {
+            return images.size() >= 2;
+        }
+
+        // The horse for a journey of that many turns, clamped to the "4+" image.
+        const engine4heroes::Sprite * forTurns( const int32_t turns ) const
+        {
+            if ( !valid() )
+                return nullptr;
+            const size_t frames = images.size() - 1;
+            return &images[static_cast<size_t>( std::clamp<int32_t>( turns - 1, 0, static_cast<int32_t>( frames ) - 1 ) )];
+        }
+    };
+
+    // "layers.cursor.activate.h4d" - the rearing horse shown over an object the hero can visit - has
+    // the same layout (turn counts, then the hotspot marker), so it loads the same way.
+    MoveCursor loadMoveCursor( const char * resource = "layers.cursor.move.h4d" )
+    {
+        MoveCursor cursor;
+        cursor.images = loadLayers( resource );
+        if ( cursor.images.empty() )
+            return cursor;
+        const engine4heroes::Sprite & marker = cursor.images.back();
+        cursor.hotspot = marker.width() == 1 ? engine4heroes::Point{ marker.x(), marker.y() } : engine4heroes::Point{ 0, 0 };
+        return cursor;
+    }
+
+    uint32_t composeColor( const uint8_t r, const uint8_t g, const uint8_t b )
+    {
+        return 0xFF000000u | ( static_cast<uint32_t>( b ) << 16 ) | ( static_cast<uint32_t>( g ) << 8 ) | r;
+    }
+
+    // H4Player: 0=Red, 1=Blue, 2=Green, 3=Orange, 4=Purple, 5=Teal, 6=Neutral.
+    uint32_t playerColor( const uint8_t player )
+    {
+        switch ( player ) {
+        case 0:
+            return composeColor( 220, 30, 30 ); // Red
+        case 1:
+            return composeColor( 30, 90, 220 ); // Blue
+        case 2:
+            return composeColor( 30, 160, 60 ); // Green
+        case 3:
+            return composeColor( 230, 140, 20 ); // Orange
+        case 4:
+            return composeColor( 150, 60, 200 ); // Purple
+        case 5:
+            return composeColor( 30, 160, 160 ); // Teal
+        default:
+            return composeColor( 150, 150, 150 ); // Neutral
+        }
+    }
+
+    using Materials = std::array<int32_t, H4Map::MATERIAL_COUNT>;
+
+    // What each player owns, by H4Player colour. Lives for one game (showAdventureMap), across the
+    // level screens and the dialogs that rebuild them.
+    struct Kingdom
+    {
+        std::array<Materials, 6> materials{};
+        // The played hero's experience, by colour: the engine plays one hero per player and heroes have no
+        // experience of their own yet - a treasure chest's donated gold is counted here until they do.
+        std::array<int32_t, 6> heroExperience{};
+    };
+
+    // The starting materials, heroes4.exe 0x0098E9E8: `FUN_007E1030(computer, difficulty)` copies
+    // record computer * 5 + difficulty into the player's materials (+0xC8). Gold, wood, ore, crystal,
+    // sulfur, mercury, gems; difficulty 0 easy .. 4 impossible. A human gets less as the game gets
+    // harder and a computer more ("computer players start with nothing" on easy, strings.text).
+    constexpr std::array<std::array<Materials, 5>, 2> startingMaterials{ {
+        { { { 20000, 20, 20, 10, 10, 10, 10 },
+            { 15000, 15, 15, 7, 7, 7, 7 },
+            { 10000, 10, 10, 5, 5, 5, 5 },
+            { 5000, 10, 10, 5, 5, 5, 5 },
+            { 0, 10, 10, 5, 5, 5, 5 } } }, // human
+        { { { 0, 10, 10, 5, 5, 5, 5 },
+            { 5000, 10, 10, 5, 5, 5, 5 },
+            { 10000, 10, 10, 5, 5, 5, 5 },
+            { 15000, 15, 15, 7, 7, 7, 7 },
+            { 20000, 20, 20, 10, 10, 10, 10 } } }, // computer
+    } };
+
+    // One text of the game's "table.adventure object.h4d" (text.h4r): the row naming that object type,
+    // minor type (empty to match any) and keyword - e.g. "campfire" / "" / "Initial". Layout as table.heroes.h4d: u32 rows, per row u16
+    // cells, each a u16-length string; columns Major Type, Minor Type, Subtype, Keyword, Text. Empty
+    // when there is no such row.
+    std::string adventureObjectText( const std::string & majorType, const std::string & minorType, const std::string & keyword )
+    {
+        const auto lower = []( std::string text ) {
+            std::transform( text.begin(), text.end(), text.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+            while ( !text.empty() && text.back() == ' ' )
+                text.pop_back();
+            return text;
+        };
+        static const std::vector<std::vector<std::string>> rows = []() {
+            std::vector<std::vector<std::string>> result;
+            const std::vector<uint8_t> data = Assets::getRawResource( "table.adventure object.h4d" );
+            if ( data.size() < 4 )
+                return result;
+            ROStreamBuf stream( data );
+            const uint32_t count = stream.getLE32();
+            for ( uint32_t row = 0; row < count && !stream.fail(); ++row ) {
+                const uint16_t cellCount = stream.getLE16();
+                std::vector<std::string> cells;
+                for ( uint16_t cell = 0; cell < cellCount && !stream.fail(); ++cell ) {
+                    const uint16_t length = stream.getLE16();
+                    cells.push_back( length == 0 ? std::string() : stream.getString( length ) );
+                }
+                result.push_back( std::move( cells ) );
+            }
+            return result;
+        }();
+        const std::string wantedType = lower( majorType );
+        const std::string wantedMinor = lower( minorType );
+        const std::string wantedKeyword = lower( keyword );
+        for ( const std::vector<std::string> & cells : rows ) {
+            if ( cells.size() < 5 || lower( cells[0] ) != wantedType || lower( cells[3] ) != wantedKeyword
+                 || ( !wantedMinor.empty() && lower( cells[1] ) != wantedMinor ) )
+                continue;
+            std::string text = cells[4];
+            while ( !text.empty() && text.back() == ' ' )
+                text.pop_back();
+            return text;
+        }
+        return {};
+    }
+
+    // "15,000": the panel groups thousands like the original.
+    std::string formatMaterial( const int32_t amount )
+    {
+        std::string digits = std::to_string( std::abs( amount ) );
+        for ( int32_t i = static_cast<int32_t>( digits.size() ) - 3; i > 0; i -= 3 )
+            digits.insert( static_cast<size_t>( i ), "," );
+        return amount < 0 ? "-" + digits : digits;
+    }
+}
+
+namespace Game
+{
+    void dumpTerrainPatchesForTesting( const std::filesystem::path & h4cPath, std::ostream & out )
+    {
+        const auto map = H4Map::parseFullMap( h4cPath );
+        initializePatches( map );
+        out << map.mapSeed << ' ' << static_cast<int>( map.numLevels ) << ' ' << terrainPatches.blocks().size() << '\n';
+        for ( const auto & b : terrainPatches.blocks() ) {
+            out << b.x << ' ' << b.y << ' ' << b.level << ' ';
+            for ( int t = 0; t < 19; ++t ) for ( int v = 0; v < ( t < 9 ? 2 : 1 ); ++v ) out << b.picks[t][v] << ' ';
+            for ( const auto road : b.roads ) out << road << ' ';
+            out << b.offset << ' ' << b.offset << ' ';
+            for ( const auto & layers : b.layers ) {
+                out << layers.size() << ' ';
+                for ( const int i : layers ) out << terrainPatches.blocks()[i].x << ' ' << terrainPatches.blocks()[i].y << ' ';
+            }
+            out << '\n';
+        }
+    }
+
+    int32_t showAdventureMapLevel( H4Map::MapData & map, Kingdom & kingdom, const std::filesystem::path & h4cPath, const int32_t viewLevel, int32_t & heroRow,
+                                   int32_t & heroCol, int32_t & heroFacing, std::optional<engine4heroes::Point> & savedViewCenter )
+    {
+        if ( map.heroes.empty() )
+            return -1; // Nothing to show or move in this slice without a hero.
+
+        // This slice controls one hero: the first in the list. showAdventureMap() puts the human
+        // players' heroes (from the setup screen) first; a map opened directly plays the first
+        // placed hero, whoever owns it.
+        const H4Map::Hero & startingHero = map.heroes.front();
+        const int32_t heroLevel = startingHero.level;
+        const uint8_t heroPlayer = startingHero.player;
+        // The music of the hero's terrain: the game starts with the hero selected, and this screen is
+        // re-entered after a level change or the settings dialog (the same track just goes on).
+        const auto heroTerrainType = [&map, heroLevel, &heroRow, &heroCol]() {
+            return heroLevel >= 0 && heroLevel < static_cast<int32_t>( map.levels.size() )
+                       ? map.levels[static_cast<size_t>( heroLevel )].at( heroRow, heroCol ).terrainCode & 0x1F
+                       : 1;
+        };
+        playTerrainMusic( heroTerrainType() );
+
+        // Ambient sounds of the objects around the hero (heroes4.exe FUN_005039F0, ADVENTURE_MAP.md
+        // 43y): after the hero is selected and after every step, every object with a cell in the
+        // square from 6 tiles before to 5 after the hero on both axes starts its own loop - its
+        // sound is "sound.adv_object.<major>[.<minor>[.<sub>]]" - and each loop plays at
+        // -100 dB * d^2 / 144 (d = tiles from the hero to the object's anchor) until d^2 passes 144 or
+        // the hero changes level (FUN_005038C0; a gain of 10^(-5 d^2 / 144)).
+        // Engine limit: SDL_Mixer has 32 channels, so at most the 24 loudest loops play at once.
+        std::vector<std::string> objectAmbient( map.objects.size() ); // its sound resource, or empty
+        std::vector<bool> objectAmbientKnown( map.objects.size(), false );
+        std::unordered_set<size_t> ambientActive; // indices into map.objects
+        const auto ambientOf = [&]( const size_t index ) -> const std::string & {
+            if ( !objectAmbientKnown[index] ) {
+                objectAmbientKnown[index] = true;
+                static const std::unordered_set<std::string> available = []() {
+                    const std::vector<std::string> names = Assets::listResources( "sound.adv_object." );
+                    return std::unordered_set<std::string>( names.begin(), names.end() );
+                }();
+                if ( const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( map.objects[index].name ) ) ) {
+                    std::string name = "sound.adv_object." + model->majorType;
+                    if ( !model->minorType.empty() ) {
+                        name += "." + model->minorType;
+                        if ( !model->subType.empty() )
+                            name += "." + model->subType;
+                    }
+                    name += ".h4d";
+                    std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    if ( available.count( name ) != 0 )
+                        objectAmbient[index] = name;
+                }
+            }
+            return objectAmbient[index];
+        };
+        const auto updateAmbientSounds = [&]() {
+            // Start the loops of the objects that came into the square.
+            for ( size_t index = 0; index < map.objects.size(); ++index ) {
+                const H4Map::PlacedObject & object = map.objects[index];
+                if ( object.level != heroLevel || ambientActive.count( index ) != 0 || ambientOf( index ).empty() )
+                    continue;
+                const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
+                const int32_t rows = model != nullptr ? model->footprintHeight : 1;
+                const int32_t cols = model != nullptr ? model->footprintWidth : 1;
+                // The footprint's cells run from the anchor (TileGrid: +1) down and right.
+                const int32_t top = object.row + 1, left = object.col + 1;
+                if ( top + rows - 1 >= heroRow - 6 && top <= heroRow + 5 && left + cols - 1 >= heroCol - 6 && left <= heroCol + 5 ) {
+                    ambientActive.insert( index );
+                    std::cout << "Ambient sound starts: " << objectAmbient[index] << " (" << object.name << " at " << top << "," << left << ")" << std::endl;
+                }
+            }
+            // Set every loop's volume; drop those too far away, on another level, or gone.
+            std::vector<AudioManager::AmbientSound> sounds;
+            for ( auto iter = ambientActive.begin(); iter != ambientActive.end(); ) {
+                const H4Map::PlacedObject & object = map.objects[*iter];
+                const int32_t dRow = object.row + 1 - heroRow, dCol = object.col + 1 - heroCol;
+                const int32_t d2 = dRow * dRow + dCol * dCol;
+                if ( object.level != heroLevel || d2 > 144 ) {
+                    std::cout << "Ambient sound stops: " << objectAmbient[*iter] << " (" << object.name << ")" << std::endl;
+                    iter = ambientActive.erase( iter );
+                    continue;
+                }
+                sounds.push_back( { static_cast<uint64_t>( *iter ), objectAmbient[*iter], std::pow( 10.0, -5.0 * d2 / 144.0 ) } );
+                ++iter;
+            }
+            constexpr size_t maximumAmbientLoops = 24;
+            if ( sounds.size() > maximumAmbientLoops ) {
+                std::partial_sort( sounds.begin(), sounds.begin() + maximumAmbientLoops, sounds.end(),
+                                   []( const AudioManager::AmbientSound & a, const AudioManager::AmbientSound & b ) { return a.gain > b.gain; } );
+                sounds.resize( maximumAmbientLoops );
+            }
+            AudioManager::setAmbientSounds( sounds );
+        };
+        updateAmbientSounds();
+
+        // What stops movement (ADVENTURE_MAP.md 43j): every hero and army stack's tile, and each
+        // placed object's BLOCKED footprint cells from its passability bitmap - so a mountain
+        // blocks all its solid cells, not just its anchor, while flowers, most shrubs, stumps and
+        // the like block nothing. An object whose model is missing falls back to its anchor.
+        std::unordered_set<TileCoord, TileCoordHash> occupied;
+        // The object cells alone, without the armies: what stops a diagonal step cutting a corner.
+        std::unordered_set<TileCoord, TileCoordHash> objectBlocked;
+        for ( const H4Map::Hero & hero : map.heroes ) {
+            if ( hero.level == viewLevel )
+                occupied.insert( TileCoord{ hero.row, hero.col } );
+        }
+        for ( const H4Map::ArmyStack & army : map.armies ) {
+            if ( army.level == viewLevel )
+                occupied.insert( TileCoord{ army.row, army.col } );
+        }
+        for ( const H4Map::PlacedObject & object : map.objects ) {
+            if ( object.level != viewLevel )
+                continue;
+            // Objects are zero-based game coordinates; `occupied` is TileGrid (+1).
+            const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
+            if ( model == nullptr ) {
+                occupied.insert( TileCoord{ object.row + 1, object.col + 1 } );
+                objectBlocked.insert( TileCoord{ object.row + 1, object.col + 1 } );
+                continue;
+            }
+            for ( int32_t dx = 0; dx < model->footprintHeight; ++dx )
+                for ( int32_t dy = 0; dy < model->footprintWidth; ++dy )
+                    if ( model->blocksCell( dx, dy ) ) {
+                        occupied.insert( TileCoord{ object.row + 1 + dx, object.col + 1 + dy } );
+                        objectBlocked.insert( TileCoord{ object.row + 1 + dx, object.col + 1 + dy } );
+                    }
+        }
+        // Heroes and creatures are placed objects too (the hero's army, the random-monster
+        // placeholders), but heroes4.exe keeps them out of the blocked-cell count (43n), so they
+        // never stop a diagonal.
+        for ( const H4Map::Hero & hero : map.heroes )
+            objectBlocked.erase( TileCoord{ hero.row, hero.col } );
+        for ( const H4Map::ArmyStack & army : map.armies )
+            objectBlocked.erase( TileCoord{ army.row, army.col } );
+
+        // The level's objects a hero can visit, and their entrances (ADVENTURE_MAP.md 43v): every
+        // object with entrance edges that blocks at least one cell - towns, mines, dwellings,
+        // chests, piles, artifacts. It is entered by a straight step across one of its entrance
+        // edges; pointing at any of its blocked cells shows the activate cursor and sends the hero
+        // to the nearest entrance. `visitableAt` maps those cells (TileGrid) to the object. Only a
+        // town does something yet (its screen opens); at the rest the hero just stops in front.
+        struct Town
+        {
+            std::string faction; // "life", "order", ... as the town screen spells them
+            std::string terrain; // the town backdrop's terrain name
+            std::string name; // the town's own name from the map (may be empty)
+        };
+        struct Visitable
+        {
+            std::vector<std::pair<TileCoord, TileCoord>> gates; // (outside tile, object cell) per entrance edge
+            int32_t town{ -1 }; // index into `towns`, -1 for any other object
+            size_t object{}; // index into map.objects
+            std::vector<TileCoord> cells; // its blocked cells (TileGrid)
+        };
+        std::vector<Town> towns;
+        std::vector<Visitable> visitables;
+        std::unordered_map<TileCoord, size_t, TileCoordHash> visitableAt;
+        {
+            static const std::array<std::pair<const char *, const char *>, 6> factionOf{
+                { { "haven", "life" }, { "academy", "order" }, { "stronghold", "might" }, { "preserve", "nature" }, { "asylum", "chaos" }, { "necropolis", "death" } } };
+            std::unordered_set<TileCoord, TileCoordHash> armyTiles;
+            for ( const H4Map::ArmyStack & army : map.armies )
+                armyTiles.insert( TileCoord{ army.row, army.col } );
+            for ( size_t objectIndex = 0; objectIndex < map.objects.size(); ++objectIndex ) {
+                const H4Map::PlacedObject & object = map.objects[objectIndex];
+                if ( object.level != viewLevel )
+                    continue;
+                const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
+                if ( model == nullptr )
+                    continue;
+                // Armies (and the random-monster placeholders that became them) are fought, not
+                // visited - that is the attack cursor's business.
+                if ( armyTiles.count( TileCoord{ object.row + 1, object.col + 1 } ) != 0 )
+                    continue;
+                Visitable visitable;
+                visitable.object = objectIndex;
+                for ( const AdvObject::Model::Entrance & e : model->entrances() )
+                    visitable.gates.push_back( { TileCoord{ object.row + 1 + e.outsideDx, object.col + 1 + e.outsideDy },
+                                                 TileCoord{ object.row + 1 + e.insideDx, object.col + 1 + e.insideDy } } );
+                std::vector<TileCoord> cells;
+                for ( int32_t dx = 0; dx < model->footprintHeight; ++dx )
+                    for ( int32_t dy = 0; dy < model->footprintWidth; ++dy )
+                        if ( model->blocksCell( dx, dy ) )
+                            cells.push_back( TileCoord{ object.row + 1 + dx, object.col + 1 + dy } );
+                // An object that blocks nothing (event triggers, markers) is walked onto, not visited.
+                if ( visitable.gates.empty() || cells.empty() )
+                    continue;
+                if ( model->majorType == "town" ) {
+                    std::string name = object.name;
+                    std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    Town town;
+                    town.name = object.townName;
+                    for ( const auto & [key, faction] : factionOf )
+                        if ( name.find( key ) != std::string::npos )
+                            town.faction = faction;
+                    // Outposts and unresolved random towns have no town screen.
+                    if ( !town.faction.empty() ) {
+                        const TileCoord gate = visitable.gates.front().second;
+                        const int32_t type = map.levels[static_cast<size_t>( viewLevel )].at( gate.row, gate.col ).terrainCode & 0x1F;
+                        town.terrain = Game::townBackdropTerrain( type ); // the backdrop for the terrain under the gate
+                        visitable.town = static_cast<int32_t>( towns.size() );
+                        towns.push_back( std::move( town ) );
+                    }
+                }
+                for ( const TileCoord & cell : cells )
+                    visitableAt[cell] = visitables.size();
+                visitable.cells = cells;
+                visitables.push_back( std::move( visitable ) );
+            }
+        }
+        // The hero's own army is a placed object on its START tile, so that tile is in `occupied`
+        // too - but the hero may have walked away since (this function is re-entered after the
+        // settings dialog or a level change), so free the start tile, not wherever it stands now.
+        // Once it has moved, its current tile is taken, as finishStep() leaves it.
+        if ( viewLevel == heroLevel ) {
+            occupied.erase( TileCoord{ startingHero.row, startingHero.col } );
+            if ( heroRow != startingHero.row || heroCol != startingHero.col )
+                occupied.insert( TileCoord{ heroRow, heroCol } );
+        }
+
+        auto & display = engine4heroes::Display::instance();
+
+        // The decorative frame: `viewport` is the opening the map is drawn into, `core` the map
+        // area the art does not reach (used for the scroll band).
+        const AdventureFrame adventureFrame = loadAdventureFrame( display.width(), display.height() );
+        const engine4heroes::Rect viewport = adventureFrame.viewport;
+        const engine4heroes::Rect core = adventureFrame.core;
+        const ScrollCursors scrollCursors = loadScrollCursors();
+        const MoveCursor moveCursor = loadMoveCursor();
+        const MoveCursor activateCursor = loadMoveCursor( "layers.cursor.activate.h4d" );
+        struct MenuButtonArt {
+            engine4heroes::Sprite normal;
+            engine4heroes::Sprite glow;
+            engine4heroes::Sprite pressed;
+            engine4heroes::Rect hit;
+            bool disabled;
+        };
+        std::vector<MenuButtonArt> menuButtons;
+        engine4heroes::Rect menuStrip{ 0, 0, 0, 0 };
+        struct MenuButtonSpec {
+            const char * resource;
+            int32_t originX;
+            int32_t originY;
+            engine4heroes::Rect hit;
+            bool requiresUnderground;
+        };
+        std::vector<MenuButtonSpec> specs;
+        if ( display.width() == 800 && display.height() == 600 ) {
+            menuStrip = { 736, 18, 52, 160 };
+            specs = {
+                { "layers.button.system_menu.h4d", 740, 21, { 739, 20, 44, 38 }, false },
+                { "layers.button.game_menu.h4d", 742, 59, { 739, 58, 44, 43 }, false },
+                { viewLevel == 0 ? "layers.button.underground.h4d" : "layers.button.surface.h4d", 739, 100, { 739, 101, 43, 35 }, true },
+                { "layers.button.spell.h4d", 737, 133, { 738, 136, 46, 42 }, false },
+            };
+        }
+        else if ( display.width() == 1024 && display.height() == 768 ) {
+            menuStrip = { 956, 23, 52, 315 };
+            specs = {
+                { "layers.button.system_menu.h4d", 960, 27, { 959, 26, 44, 45 }, false },
+                { "layers.button.game_menu.h4d", 964, 72, { 963, 71, 43, 44 }, false },
+                { viewLevel == 0 ? "layers.button.underground.h4d" : "layers.button.surface.h4d", 962, 117, { 962, 118, 43, 36 }, true },
+                { "layers.button.spell.h4d", 959, 153, { 960, 156, 45, 42 }, false },
+                { "layers.button.move_army.h4d", 962, 192, { 962, 195, 40, 40 }, false },
+                { "layers.button.marketplace.h4d", 963, 234, { 963, 236, 42, 40 }, false },
+                { "layers.button.overview.h4d", 961, 279, { 963, 282, 39, 38 }, false },
+            };
+        }
+        else if ( display.width() == 1280 && display.height() == 1024 ) {
+            menuStrip = { 1213, 24, 52, 320 };
+            specs = {
+                { "layers.button.system_menu.h4d", 1217, 28, { 1216, 27, 44, 45 }, false },
+                { "layers.button.game_menu.h4d", 1221, 71, { 1220, 70, 43, 44 }, false },
+                { viewLevel == 0 ? "layers.button.underground.h4d" : "layers.button.surface.h4d", 1218, 120, { 1218, 121, 43, 36 }, true },
+                { "layers.button.spell.h4d", 1215, 154, { 1216, 157, 45, 42 }, false },
+                { "layers.button.move_army.h4d", 1218, 198, { 1218, 201, 40, 39 }, false },
+                { "layers.button.marketplace.h4d", 1221, 242, { 1221, 244, 41, 43 }, false },
+                { "layers.button.overview.h4d", 1216, 286, { 1218, 289, 39, 38 }, false },
+            };
+        }
+        for ( const MenuButtonSpec & spec : specs ) {
+            std::vector<engine4heroes::Sprite> states = loadLayers( spec.resource );
+            if ( states.size() < 4 )
+                continue;
+            // The archive stores disabled, hover, pressed, enabled in that order.
+            const bool disabled = spec.requiresUnderground && map.numLevels < 2;
+            const size_t restingState = disabled ? 0 : 3;
+            states[restingState].setPosition( spec.originX + states[restingState].x(), spec.originY + states[restingState].y() );
+            states[1].setPosition( spec.originX + states[1].x(), spec.originY + states[1].y() );
+            states[2].setPosition( spec.originX + states[2].x(), spec.originY + states[2].y() );
+            menuButtons.push_back( { std::move( states[restingState] ), std::move( states[1] ), std::move( states[2] ), spec.hit, disabled } );
+        }
+        // The playing kingdom's materials, written on the panel's value plates (the layout's
+        // "<material>_number" markers). `present` also shows them on screen, for a change after the
+        // frame has been drawn.
+        const auto drawMaterials = [&]( const bool present ) {
+            const Materials & owned = kingdom.materials[heroPlayer < kingdom.materials.size() ? heroPlayer : 0];
+            for ( size_t material = 0; material < owned.size(); ++material ) {
+                const engine4heroes::Rect & area = adventureFrame.materialValues[material];
+                if ( area.width <= 0 || area.height <= 0 )
+                    continue;
+                // The plate art under the old number first.
+                for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
+                    const int32_t left = std::max( piece.x(), area.x );
+                    const int32_t top = std::max( piece.y(), area.y );
+                    const int32_t right = std::min( piece.x() + piece.width(), area.x + area.width );
+                    const int32_t bottom = std::min( piece.y() + piece.height(), area.y + area.height );
+                    if ( left < right && top < bottom )
+                        engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
+                }
+                const engine4heroes::Text text{ formatMaterial( owned[material] ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
+                text.draw( area.x, area.y + ( area.height - text.height() ) / 2 + 1, area.width, display );
+                if ( present )
+                    display.render( area );
+            }
+        };
+        const auto drawFrame = [&]() {
+            // The frame art has transparent gaps, so clear first - otherwise whatever the previous
+            // screen (the main menu) left behind shows through them.
+            display.fill( 0xFF000000u );
+            for ( const engine4heroes::Sprite & piece : adventureFrame.pieces )
+                engine4heroes::Blit( piece, display, piece.x(), piece.y() );
+            drawMaterials( false );
+        };
+        // The map is drawn UNDER the ornate bands, so after presenting any part of it the pieces
+        // that touch that part are blitted back on top. `area` is in display coordinates.
+        const auto drawFramePieces = [&]( const engine4heroes::Rect & area ) {
+            for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
+                const int32_t left = std::max( piece.x(), area.x );
+                const int32_t top = std::max( piece.y(), area.y );
+                const int32_t right = std::min( piece.x() + piece.width(), area.x + area.width );
+                const int32_t bottom = std::min( piece.y() + piece.height(), area.y + area.height );
+                if ( left >= right || top >= bottom )
+                    continue;
+                engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
+            }
+        };
+        const auto drawMenuButtons = [&]( const int hovered, const int pressed ) {
+            if ( menuButtons.empty() )
+                return;
+            drawFramePieces( menuStrip );
+            for ( size_t i = 0; i < menuButtons.size(); ++i ) {
+                const engine4heroes::Sprite & image = static_cast<int>( i ) == pressed ? menuButtons[i].pressed
+                                                      : static_cast<int>( i ) == hovered ? menuButtons[i].glow
+                                                                                         : menuButtons[i].normal;
+                engine4heroes::Blit( image, display, image.x(), image.y() );
+            }
+        };
+        auto & events = LocalEvent::Get();
+
+        std::deque<TileCoord> pendingPath;
+        // The town the hero is on its way into: set when a path ends with the step through a
+        // gate (that step is not walked - the hero stops in front of the gate and the town opens).
+        int32_t townToOpen = -1;
+
+        // The path from the hero to `target`. A visitable object's cell as the target means "go
+        // and visit it": the shortest way to any of its entrances, plus the step through the
+        // entrance as the last tile (walked no further: the arrows stop in front of the object).
+        const auto planPath = [&]( const TileCoord & target ) {
+            occupied.erase( TileCoord{ heroRow, heroCol } ); // the hero's own tile must not block the way out
+            std::vector<TileCoord> path;
+            const auto visitable = visitableAt.find( target );
+            if ( visitable == visitableAt.end() ) {
+                path = findPath( map, heroLevel, TileCoord{ heroRow, heroCol }, target, occupied, objectBlocked );
+            }
+            else {
+                // Pointing at one of the object's gate cells (a town has two side by side) picks that
+                // gate; anywhere else on the object takes the cheapest one.
+                const auto & gates = visitables[visitable->second].gates;
+                const bool onGate = std::any_of( gates.begin(), gates.end(), [&target]( const auto & gate ) { return gate.second == target; } );
+                for ( const auto & [outside, inside] : gates ) {
+                    if ( onGate && !( inside == target ) )
+                        continue;
+                    std::vector<TileCoord> way;
+                    if ( !( outside == TileCoord{ heroRow, heroCol } ) ) {
+                        way = findPath( map, heroLevel, TileCoord{ heroRow, heroCol }, outside, occupied, objectBlocked );
+                        if ( way.empty() )
+                            continue;
+                    }
+                    way.push_back( inside );
+                    // By cost, not tile count: a mirrored town's two gates can both be two tiles away,
+                    // one straight on and one with a diagonal - the first found used to win, and the
+                    // hero zig-zagged to the other gate (A Tale of Two Enemies, red's start).
+                    const TileCoord from{ heroRow, heroCol };
+                    if ( path.empty() || pathCost( from, way ) < pathCost( from, path ) )
+                        path = std::move( way );
+                }
+            }
+            occupied.insert( TileCoord{ heroRow, heroCol } );
+            return path;
+        };
+        // The tile the cursor is over and the path the hero would walk to it: not drawn, but it
+        // turns the pointer into the horse and is what a click picks up.
+        TileCoord hoverTile{ -1, -1 };
+        std::deque<TileCoord> hoverPath;
+        // The destination a click has chosen, with the arrows on screen, waiting for the second
+        // click that commits to it.
+        TileCoord shownDestination{ -1, -1 };
+        std::deque<TileCoord> shownPath;
+        // A click while the hero is walking: it stops at the end of the step it is on, and the
+        // rest of the path stays on screen as the shown path, so clicking its destination again
+        // carries on (as the original does).
+        bool stopRequested = false;
+
+        // Camera: the map-pixel position at the centre of the view, independent of the hero. Map
+        // pixel space is TerrainRenderer's (tile top vertex at tileTopX/Y of the zero-based tile).
+        const TerrainRenderer::Camera origin = TerrainRenderer::defaultCamera( map.dimension );
+        const int32_t n = map.dimension;
+        const auto tileTopPixel = [&]( const int32_t row, const int32_t col ) {
+            return engine4heroes::Point{ TerrainRenderer::tileTopX( origin, n, row - 1, col - 1 ), TerrainRenderer::tileTopY( origin, n, row - 1, col - 1 ) };
+        };
+        // The map's outline on screen is a rectangle whose edges are the zig-zag of the outermost
+        // diamonds. Cutting those diamonds in half (through the notches between their points) gives
+        // straight edges: half a tile in from the outermost tips - 32 px on the sides, 16 px at the
+        // top and bottom. Everything outside is drawn black, and the view centre stays inside.
+        //
+        // The top and bottom cuts are NOT flat: the cut line runs through the boundary tiles' left
+        // and right corner vertices, and elevation raises those vertices, so the line follows the
+        // terrain (as the original game's map edge does). Both are precomputed per map-x column by
+        // interpolating between the two corner heights of each boundary tile.
+        int32_t tipLeft = std::numeric_limits<int32_t>::max(), tipRight = std::numeric_limits<int32_t>::min();
+        int32_t tipTop = std::numeric_limits<int32_t>::max(), tipBottom = std::numeric_limits<int32_t>::min();
+        {
+            const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( viewLevel )];
+            for ( int32_t row = 0; row < grid.size(); ++row ) {
+                for ( int32_t col = 0; col < grid.size(); ++col ) {
+                    if ( !grid.at( row, col ).exists )
+                        continue;
+                    const engine4heroes::Point top = tileTopPixel( row, col );
+                    tipLeft = std::min( tipLeft, top.x - tileHalfWidth );
+                    tipRight = std::max( tipRight, top.x + tileHalfWidth );
+                    tipTop = std::min( tipTop, top.y );
+                    tipBottom = std::max( tipBottom, top.y + tileHeight );
+                }
+            }
+        }
+        const int32_t mapLeft = tipLeft + tileHalfWidth;
+        const int32_t mapRight = tipRight - tileHalfWidth;
+        const int32_t mapTop = tipTop + tileHalfHeight;
+        const int32_t mapBottom = tipBottom - tileHalfHeight;
+
+        // Per map-x cut lines, filled from the boundary tiles of the top and bottom rows.
+        std::vector<int32_t> topCut( static_cast<size_t>( std::max( 0, tipRight - tipLeft ) ), mapTop );
+        std::vector<int32_t> bottomCut( topCut.size(), mapBottom );
+        {
+            const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( viewLevel )];
+            const H4Map::VertexGrid * vertices = viewLevel < static_cast<int32_t>( map.vertices.size() ) ? &map.vertices[static_cast<size_t>( viewLevel )] : nullptr;
+            for ( int32_t row = 0; row < grid.size(); ++row ) {
+                for ( int32_t col = 0; col < grid.size(); ++col ) {
+                    if ( !grid.at( row, col ).exists )
+                        continue;
+                    const engine4heroes::Point top = tileTopPixel( row, col );
+                    const bool isTopRow = top.y == tipTop;
+                    const bool isBottomRow = top.y + tileHeight == tipBottom;
+                    if ( !isTopRow && !isBottomRow )
+                        continue;
+                    // Zero-based tile (x, y): left corner vertex (x+1, y), right corner (x, y+1).
+                    const int32_t x = row - 1, y = col - 1;
+                    const int32_t heightLeft = vertices != nullptr ? vertices->height( x + 1, y ) : 0;
+                    const int32_t heightRight = vertices != nullptr ? vertices->height( x, y + 1 ) : 0;
+                    for ( int32_t px = 0; px < tileWidth; ++px ) {
+                        const int32_t index = top.x - tileHalfWidth + px - tipLeft;
+                        if ( index < 0 || index >= static_cast<int32_t>( topCut.size() ) )
+                            continue;
+                        const int32_t height = heightLeft + ( heightRight - heightLeft ) * px / tileWidth;
+                        if ( isTopRow )
+                            topCut[static_cast<size_t>( index )] = mapTop - height;
+                        if ( isBottomRow )
+                            bottomCut[static_cast<size_t>( index )] = mapBottom - height;
+                    }
+                }
+            }
+        }
+
+        // Blacks out, within `clip` of a view surface, everything outside the map edges. Terrain is
+        // cut on all four edges; objects only on the left, right and bottom ones, so whatever stands
+        // on the top row (walls, trees, buildings) still rises above the top edge.
+        const auto cutMapEdges = [&]( TerrainRaster::Surface & surface, const TerrainRenderer::Camera & view, const TerrainRaster::ClipRect & clip ) {
+            const int32_t left = mapLeft - view.viewLeft;
+            const int32_t right = mapRight - view.viewLeft;
+            for ( int32_t x = clip.left; x < clip.right; ++x ) {
+                if ( x < left || x >= right ) {
+                    for ( int32_t y = clip.top; y < clip.bottom; ++y )
+                        surface.pixels[static_cast<size_t>( y ) * static_cast<size_t>( surface.width ) + static_cast<size_t>( x )] = 0;
+                    continue;
+                }
+                const size_t column = static_cast<size_t>( x + view.viewLeft - tipLeft );
+                const int32_t top = column < topCut.size() ? topCut[column] - view.viewTop : std::numeric_limits<int32_t>::min();
+                const int32_t bottom = column < bottomCut.size() ? bottomCut[column] - view.viewTop : std::numeric_limits<int32_t>::max();
+                for ( int32_t y = clip.top; y < std::min( top, clip.bottom ); ++y )
+                    surface.pixels[static_cast<size_t>( y ) * static_cast<size_t>( surface.width ) + static_cast<size_t>( x )] = 0;
+                for ( int32_t y = std::max( bottom, clip.top ); y < clip.bottom; ++y )
+                    surface.pixels[static_cast<size_t>( y ) * static_cast<size_t>( surface.width ) + static_cast<size_t>( x )] = 0;
+            }
+        };
+        // The ornate map border and the camera limits that go with it (UI.md, section 3
+        // "Map border frame"). The border wraps the map rectangle - the straight-cut map edge - and
+        // its OUTER edge is the camera limit: the view rectangle stays inside the map rectangle
+        // grown by the band thickness, so panning stops with the frame flush against the edge of
+        // the map view and no black shows on any side. An axis smaller than the viewport is
+        // centred.
+        // The bottom uses the lowest point of the height-following bottom edge, so no black strip
+        // shows below it, and the left and right bands sit on the cut edge.
+        // At the TOP the original leaves a gap: heroes4.exe puts the map rectangle's top 255 px of
+        // sky ABOVE the terrain (FUN_0077F900: top = -255 - viewY; FUN_0077D840 starts the view
+        // exactly there), so the frame is that far above the map's top edge. The user asked for
+        // that gap at the top and for no black on the other three sides.
+        constexpr int32_t skyAboveMap = 255; // heroes4.exe, FUN_0077F900
+        int32_t bottomLimit = mapBottom;
+        for ( const int32_t cut : bottomCut )
+            bottomLimit = std::max( bottomLimit, cut );
+        const MapBorder mapBorder = loadMapBorder();
+        const int32_t borderThickness = mapBorder.valid() ? mapBorder.top().height() : 0;
+
+        // The level's objects, resolved once (independent of the camera).
+        // `baseScene` never changes; `objectScene` is what gets drawn - the base plus the current
+        // path arrows, merged into its painter's order (see buildArrowScene).
+        ObjectRenderer::Scene baseScene = ObjectRenderer::prepare( map, viewLevel );
+        // Skip the hero's own army record, which is on its START tile: the hero is drawn separately
+        // wherever it has walked to. Skipping its current tile instead left the start-tile army
+        // drawn as a second, frozen hero after re-entering this screen (settings dialog, level
+        // change) - and, had it walked onto another army, would have hidden that one.
+        ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel ? startingHero.row : -1, viewLevel == heroLevel ? startingHero.col : -1 );
+        ObjectRenderer::Scene objectScene = baseScene;
+
+        // The map rectangle: the straight-cut map edge on three sides, 255 px of sky above the
+        // terrain at the top (heroes4.exe, FUN_0077F900). The frame sits just outside it and is
+        // the camera limit: the view rectangle stays inside the rectangle grown by the band
+        // thickness, so panning stops with the frame flush against the edge of the map view.
+        const int32_t borderTop = mapTop - skyAboveMap;
+
+        const int32_t viewHalfWidth = viewport.width / 2;
+        const int32_t viewHalfHeight = viewport.height / 2;
+        const int32_t cameraLeft = mapLeft - borderThickness;
+        const int32_t cameraRight = mapRight + borderThickness;
+        const int32_t cameraTop = borderTop - borderThickness;
+        const int32_t cameraBottom = bottomLimit + borderThickness;
+        const int32_t cameraMinX = cameraLeft + viewHalfWidth;
+        const int32_t cameraMaxX = cameraRight - viewHalfWidth;
+        const int32_t cameraMinY = cameraTop + viewHalfHeight;
+        const int32_t cameraMaxY = cameraBottom - viewHalfHeight;
+
+        engine4heroes::Point viewCenter = savedViewCenter.value_or( tileTopPixel( heroRow, heroCol ) );
+        const auto clampView = [&]() {
+            viewCenter.x = cameraMinX <= cameraMaxX ? std::clamp( viewCenter.x, cameraMinX, cameraMaxX ) : ( cameraLeft + cameraRight ) / 2;
+            viewCenter.y = cameraMinY <= cameraMaxY ? std::clamp( viewCenter.y, cameraMinY, cameraMaxY ) : ( cameraTop + cameraBottom ) / 2;
+        };
+
+        // Draws the border over the composed view, topmost - after the terrain and the objects, so
+        // nothing on the map can paint over it. `clip` is in surface coordinates, so a partial
+        // redraw can repaint just its own rectangle of the border. The bands sit OUTSIDE the map
+        // rectangle, tiled and phase-anchored on its corners, with the corner image in each outside
+        // corner, exactly as heroes4.exe places them (UI.md, "Map border frame").
+        const auto drawMapBorder = [&]( TerrainRaster::Surface & surface, const TerrainRenderer::Camera & view, const TerrainRaster::ClipRect & clip ) {
+            if ( !mapBorder.valid() )
+                return;
+            const int32_t thickness = borderThickness;
+
+            // One band: `sprite` tiled over the map-pixel rectangle, clipped to it and to `clip`.
+            const auto band = [&]( const engine4heroes::Sprite & sprite, const int32_t bandLeft, const int32_t bandTop, const int32_t bandRight,
+                                   const int32_t bandBottom ) {
+                const TerrainRaster::ClipRect bandClip{ std::max( bandLeft - view.viewLeft, clip.left ), std::max( bandTop - view.viewTop, clip.top ),
+                                                        std::min( bandRight - view.viewLeft, clip.right ), std::min( bandBottom - view.viewTop, clip.bottom ) };
+                if ( bandClip.left >= bandClip.right || bandClip.top >= bandClip.bottom )
+                    return;
+                // Only the tiles overlapping the clip, phase kept on the band's own corner.
+                const int32_t stepX = sprite.width(), stepY = sprite.height();
+                const int32_t fromX = bandLeft + ( bandClip.left + view.viewLeft - bandLeft ) / stepX * stepX;
+                const int32_t fromY = bandTop + ( bandClip.top + view.viewTop - bandTop ) / stepY * stepY;
+                for ( int32_t y = fromY; y < bandBottom && y - view.viewTop < bandClip.bottom; y += stepY )
+                    for ( int32_t x = fromX; x < bandRight && x - view.viewLeft < bandClip.right; x += stepX )
+                        blitToSurface( surface, view, sprite, x, y, bandClip );
+            };
+            band( mapBorder.top(), mapLeft, borderTop - thickness, mapRight, borderTop );
+            band( mapBorder.bottom(), mapLeft, bottomLimit, mapRight, bottomLimit + thickness );
+            band( mapBorder.left(), mapLeft - thickness, borderTop, mapLeft, bottomLimit );
+            band( mapBorder.right(), mapRight, borderTop, mapRight + thickness, bottomLimit );
+
+            const engine4heroes::Sprite & corner = mapBorder.corner();
+            for ( const int32_t x : { mapLeft - thickness, mapRight } )
+                for ( const int32_t y : { borderTop - thickness, bottomLimit } )
+                    blitToSurface( surface, view, corner, x, y, clip );
+        };
+
+        // ---- The mini-map -------------------------------------------------------------------
+        // The whole level, scaled into the panel's mini-map box. The map's outline on screen is a
+        // rectangle (screen x is (col - row), screen y is (row + col), and both span the same
+        // range), which is why the original's mini-map is a filled square and not a diamond: it is
+        // simply the map's screen layout shrunk. So every mini-map pixel maps back through the
+        // ordinary tile transform, and the view rectangle is the camera's own rectangle scaled the
+        // same way. The box is one of the layout's region markers - always 148x147, at 552,25 in
+        // the 800 layout and 1014,25 in the 1280 one.
+        // The extent the mini-map covers. It is the map's STRAIGHT-CUT rectangle, not the raw
+        // extent of the diamond tips: sampling out to the tips walks off the map in the notches
+        // between them and leaves a black sawtooth all round the box (user's report, 2026-09-20).
+        const int32_t miniLeft = mapLeft;
+        const int32_t miniRight = mapRight;
+        const int32_t miniTop = mapTop;
+        const int32_t miniBottom = bottomLimit;
+        engine4heroes::Rect minimapBox{ 0, 0, 0, 0 };
+        for ( const engine4heroes::Rect & r : adventureFrame.regions ) {
+            if ( r.width == 148 && r.height == 147 )
+                minimapBox = r;
+        }
+        // Project a tile's centre into the same rectangle used by the terrain sampling below.
+        const auto tileOnMinimap = [&]( const int32_t row, const int32_t col ) {
+            const engine4heroes::Point top = tileTopPixel( row, col );
+            const int32_t px = std::clamp( ( top.x - miniLeft ) * minimapBox.width / std::max( 1, miniRight - miniLeft ), 0, minimapBox.width - 1 );
+            const int32_t py = std::clamp( ( top.y + tileHalfHeight - miniTop ) * minimapBox.height / std::max( 1, miniBottom - miniTop ), 0,
+                                           minimapBox.height - 1 );
+            return engine4heroes::Point{ minimapBox.x + px, minimapBox.y + py };
+        };
+        engine4heroes::Image minimapTerrain;
+        if ( minimapBox.width > 0 ) {
+            minimapTerrain = engine4heroes::Image( minimapBox.width, minimapBox.height );
+            minimapTerrain.fill( 0xFF000000u );
+            const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( viewLevel )];
+            uint32_t * out = minimapTerrain.image();
+            std::vector<uint8_t> voidPixels( static_cast<size_t>( minimapBox.width ) * minimapBox.height, 0 );
+            for ( int32_t py = 0; py < minimapBox.height; ++py ) {
+                // Centre of this mini-map pixel in map-pixel space, over the map's whole extent.
+                const int32_t mapY = miniTop + ( 2 * py + 1 ) * ( miniBottom - miniTop ) / ( 2 * minimapBox.height );
+                for ( int32_t px = 0; px < minimapBox.width; ++px ) {
+                    const int32_t mapX = miniLeft + ( 2 * px + 1 ) * ( miniRight - miniLeft ) / ( 2 * minimapBox.width );
+                    // Inverse of the tile transform, as screenToTile does it.
+                    const double u = ( 2.0 * mapX - origin.originX ) / tileWidth;
+                    const double v = ( 2.0 * mapY - origin.originY ) / tileHeight + n;
+                    const int32_t x = static_cast<int32_t>( std::floor( ( v - u ) / 2 ) ) + 1;
+                    const int32_t y = static_cast<int32_t>( std::floor( ( v + u ) / 2 ) ) + 1;
+                    if ( x < 0 || y < 0 || x >= grid.size() || y >= grid.size() )
+                        continue;
+                    const H4Map::Tile & tile = grid.at( x, y );
+                    if ( !tile.exists )
+                        continue;
+                    // heroes4.exe's tile colour, FUN_0079FCA0: any rock flavour (tile-word bits
+                    // 8-9, the file's `stoneCode & 3`) is black, and a tile that carries something
+                    // is drawn at 11/16 brightness - which is what gives the original's mini-map
+                    // its speckle. (Its other shade, 5/16, is the fogged state, which needs a
+                    // shroud the engine does not have.)
+                    const bool isVoid = ( tile.stoneCode & 3 ) != 0;
+                    uint32_t colour = isVoid ? 0xFF000000u : minimapColour( tile.terrainCode );
+                    const uint8_t roadType = tile.roadCode & 3;
+                    if ( roadType != 0 && !isVoid )
+                        colour = minimapRoadPalette[roadType];
+                    if ( occupied.count( TileCoord{ x, y } ) != 0 ) {
+                        const uint32_t r = ( ( colour & 0xFFu ) * 11 ) >> 4;
+                        const uint32_t g = ( ( ( colour >> 8 ) & 0xFFu ) * 11 ) >> 4;
+                        const uint32_t b = ( ( ( colour >> 16 ) & 0xFFu ) * 11 ) >> 4;
+                        colour = 0xFF000000u | ( b << 16 ) | ( g << 8 ) | r;
+                    }
+                    const size_t pixelIndex = static_cast<size_t>( py ) * minimapBox.width + px;
+                    out[pixelIndex] = colour;
+                    voidPixels[pixelIndex] = isVoid;
+                }
+            }
+
+            // At this scale some one-tile-wide stretches fall between sampled pixels. Join
+            // adjacent road-tile centres so the route reads as a continuous line.
+            const auto roadPixel = [&]( const int32_t x, const int32_t y, const uint32_t colour ) {
+                if ( x >= 0 && x < minimapBox.width && y >= 0 && y < minimapBox.height ) {
+                    const size_t pixelIndex = static_cast<size_t>( y ) * minimapBox.width + x;
+                    if ( !voidPixels[pixelIndex] )
+                        out[pixelIndex] = colour;
+                }
+            };
+            const auto roadLine = [&]( engine4heroes::Point a, const engine4heroes::Point b, const uint32_t colour ) {
+                a.x -= minimapBox.x;
+                a.y -= minimapBox.y;
+                const int32_t endX = b.x - minimapBox.x, endY = b.y - minimapBox.y;
+                const int32_t dx = std::abs( endX - a.x ), dy = std::abs( endY - a.y );
+                const int32_t stepX = a.x < endX ? 1 : -1, stepY = a.y < endY ? 1 : -1;
+                int32_t error = dx - dy;
+                while ( true ) {
+                    roadPixel( a.x, a.y, colour );
+                    if ( a.x == endX && a.y == endY )
+                        break;
+                    const int32_t twiceError = 2 * error;
+                    if ( twiceError > -dy ) {
+                        error -= dy;
+                        a.x += stepX;
+                    }
+                    if ( twiceError < dx ) {
+                        error += dx;
+                        a.y += stepY;
+                    }
+                }
+            };
+            for ( int32_t row = 0; row < grid.size(); ++row ) {
+                for ( int32_t col = 0; col < grid.size(); ++col ) {
+                    const H4Map::Tile & tile = grid.at( row, col );
+                    const uint8_t roadType = tile.roadCode & 3;
+                    if ( !tile.exists || ( tile.stoneCode & 3 ) != 0 || roadType == 0 )
+                        continue;
+                    const engine4heroes::Point at = tileOnMinimap( row, col );
+                    roadPixel( at.x - minimapBox.x, at.y - minimapBox.y, minimapRoadPalette[roadType] );
+                    for ( const auto & [dRow, dCol] : { std::pair{ 0, 1 }, std::pair{ 1, -1 }, std::pair{ 1, 0 }, std::pair{ 1, 1 } } ) {
+                        const int32_t neighbourRow = row + dRow, neighbourCol = col + dCol;
+                        if ( neighbourRow >= grid.size() || neighbourCol < 0 || neighbourCol >= grid.size() )
+                            continue;
+                        const H4Map::Tile & neighbour = grid.at( neighbourRow, neighbourCol );
+                        if ( neighbour.exists && ( neighbour.stoneCode & 3 ) == 0 && ( neighbour.roadCode & 3 ) != 0 )
+                            roadLine( at, tileOnMinimap( neighbourRow, neighbourCol ), minimapRoadPalette[roadType] );
+                    }
+                }
+            }
+        }
+
+        clampView(); // the starting view obeys the same limits
+
+        TerrainRenderer::Camera camera = origin;
+        const auto updateCamera = [&]() {
+            camera.viewLeft = viewCenter.x - viewport.width / 2;
+            camera.viewTop = viewCenter.y - viewport.height / 2;
+        };
+        updateCamera();
+
+        // Centres the view within the full range the camera can travel. Mapping the mini-map only
+        // to the terrain extent made its topmost position stop short of the real camera limit,
+        // because that limit also includes the 255 px sky gap and the ornate top frame.
+        const auto centreOnMinimap = [&]( const engine4heroes::Point & at ) {
+            if ( minimapBox.width <= 0 )
+                return;
+            const int32_t px = std::clamp( at.x - minimapBox.x, 0, minimapBox.width - 1 );
+            const int32_t py = std::clamp( at.y - minimapBox.y, 0, minimapBox.height - 1 );
+            viewCenter.x = cameraMinX <= cameraMaxX
+                               ? cameraMinX + px * ( cameraMaxX - cameraMinX ) / std::max( 1, minimapBox.width - 1 )
+                               : ( cameraLeft + cameraRight ) / 2;
+            viewCenter.y = cameraMinY <= cameraMaxY
+                               ? cameraMinY + py * ( cameraMaxY - cameraMinY ) / std::max( 1, minimapBox.height - 1 )
+                               : ( cameraTop + cameraBottom ) / 2;
+            clampView();
+        };
+
+        // The towns and heroes of this level, in their owner's colour, as the original marks them.
+        struct MinimapMarker
+        {
+            engine4heroes::Point at;
+            uint32_t colour;
+            int32_t radius;
+        };
+        std::vector<MinimapMarker> minimapMarkers;
+        if ( minimapBox.width > 0 ) {
+            for ( const H4Map::PlacedObject & object : map.objects ) {
+                if ( object.level != viewLevel || ( object.majorType != "town" && object.majorType != "outpost" && object.majorType.rfind( "random_town", 0 ) != 0 ) )
+                    continue;
+                minimapMarkers.push_back( { tileOnMinimap( object.row, object.col ), minimapPlayerColour( object.owner ), 3 } );
+            }
+            for ( const H4Map::Hero & hero : map.heroes ) {
+                if ( hero.level == viewLevel )
+                    minimapMarkers.push_back( { tileOnMinimap( hero.row, hero.col ), minimapPlayerColour( hero.player ), 2 } );
+            }
+        }
+        // A filled diamond, the shape the original uses for both.
+        const auto drawMarker = [&]( const MinimapMarker & marker ) {
+            uint32_t * pixels = display.image();
+            const int32_t stride = display.width();
+            for ( int32_t dy = -marker.radius; dy <= marker.radius; ++dy ) {
+                const int32_t span = marker.radius - std::abs( dy );
+                const int32_t y = marker.at.y + dy;
+                if ( y < minimapBox.y || y >= minimapBox.y + minimapBox.height )
+                    continue;
+                for ( int32_t dx = -span; dx <= span; ++dx ) {
+                    const int32_t x = marker.at.x + dx;
+                    if ( x >= minimapBox.x && x < minimapBox.x + minimapBox.width )
+                        pixels[static_cast<size_t>( y ) * stride + x] = marker.colour;
+                }
+            }
+        };
+
+        // Blits the mini-map and outlines the visible part of the map on it, as the original does.
+        const auto drawMinimap = [&]() {
+            if ( minimapBox.width <= 0 )
+                return;
+            engine4heroes::Blit( minimapTerrain, display, minimapBox.x, minimapBox.y );
+            for ( const MinimapMarker & marker : minimapMarkers )
+                drawMarker( marker );
+            const auto toBoxX = [&]( const int32_t mapX ) {
+                return minimapBox.x + std::clamp( ( mapX - miniLeft ) * minimapBox.width / std::max( 1, miniRight - miniLeft ), 0, minimapBox.width - 1 );
+            };
+            const auto toBoxY = [&]( const int32_t mapY ) {
+                return minimapBox.y + std::clamp( ( mapY - miniTop ) * minimapBox.height / std::max( 1, miniBottom - miniTop ), 0, minimapBox.height - 1 );
+            };
+            const int32_t left = toBoxX( camera.viewLeft ), right = toBoxX( camera.viewLeft + viewport.width - 1 );
+            const int32_t top = toBoxY( camera.viewTop ), bottom = toBoxY( camera.viewTop + viewport.height - 1 );
+            uint32_t * pixels = display.image();
+            const int32_t stride = display.width();
+            for ( int32_t x = left; x <= right; ++x ) {
+                pixels[static_cast<size_t>( top ) * stride + x] = 0xFFFFFFFFu;
+                pixels[static_cast<size_t>( bottom ) * stride + x] = 0xFFFFFFFFu;
+            }
+            for ( int32_t y = top; y <= bottom; ++y ) {
+                pixels[static_cast<size_t>( y ) * stride + left] = 0xFFFFFFFFu;
+                pixels[static_cast<size_t>( y ) * stride + right] = 0xFFFFFFFFu;
+            }
+        };
+
+        // A tile's TOP vertex on screen.
+        const auto tileScreenPos = [&]( const int32_t row, const int32_t col ) {
+            const engine4heroes::Point p = tileTopPixel( row, col );
+            return engine4heroes::Point{ p.x - camera.viewLeft, p.y - camera.viewTop };
+        };
+
+        // The view level's highest vertex bounds how far below the cursor a raised tile can lie.
+        const H4Map::VertexGrid * viewVertices = viewLevel < static_cast<int32_t>( map.vertices.size() ) ? &map.vertices[static_cast<size_t>( viewLevel )] : nullptr;
+        int32_t maxVertexHeight = 0;
+        if ( viewVertices != nullptr ) {
+            for ( int32_t x = 0; x <= n; ++x )
+                for ( int32_t y = 0; y <= n; ++y )
+                    maxVertexHeight = std::max( maxVertexHeight, viewVertices->height( x, y ) );
+        }
+
+        // Screen point -> tile, as drawn (UI.md "Tile picking"). The flat inverse of the tile
+        // transform - u = y - x across and v = x + y down, in half-tile units - only gives where
+        // the point would be on sea-level ground. Elevation lifts every corner by its height, so
+        // the tile actually under the cursor sits further down the grid: each of its candidates
+        // (up to maxVertexHeight / 16 diagonals below the flat guess) is raised to its real
+        // diamond, and the front-most one containing the point wins, front-to-back as the
+        // painter draws them. A point on no raised diamond (a cliff face, the black beyond the
+        // edge) falls back to the flat answer.
+        const auto screenToTile = [&]( const engine4heroes::Point & screen ) {
+            const double mapX = screen.x - viewport.x + camera.viewLeft;
+            const double mapY = screen.y - viewport.y + camera.viewTop;
+            const double u = ( 2.0 * mapX - origin.originX ) / tileWidth;
+            const double v = ( 2.0 * mapY - origin.originY ) / tileHeight + n;
+            const int32_t flatX = static_cast<int32_t>( std::floor( ( v - u ) / 2 ) );
+            const int32_t flatY = static_cast<int32_t>( std::floor( ( v + u ) / 2 ) );
+            if ( viewVertices == nullptr || maxVertexHeight <= 0 )
+                return TileCoord{ flatX + 1, flatY + 1 }; // back to one-based TileGrid
+
+            struct Corner
+            {
+                double x;
+                double y;
+            };
+            const auto corner = [&]( const int32_t x, const int32_t y ) {
+                return Corner{ static_cast<double>( TerrainRenderer::tileTopX( origin, n, x, y ) ),
+                               static_cast<double>( TerrainRenderer::tileTopY( origin, n, x, y ) - viewVertices->height( x, y ) ) };
+            };
+            const auto side = []( const Corner & a, const Corner & b, const double px, const double py ) {
+                return ( b.x - a.x ) * ( py - a.y ) - ( b.y - a.y ) * ( px - a.x );
+            };
+            const auto inTriangle = [&]( const Corner & a, const Corner & b, const Corner & c ) {
+                const double d1 = side( a, b, mapX, mapY ), d2 = side( b, c, mapX, mapY ), d3 = side( c, a, mapX, mapY );
+                const bool negative = d1 < 0 || d2 < 0 || d3 < 0;
+                const bool positive = d1 > 0 || d2 > 0 || d3 > 0;
+                return !( negative && positive );
+            };
+
+            const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( viewLevel )];
+            const int32_t flatSum = flatX + flatY;
+            const int32_t flatDiff = flatY - flatX;
+            const int32_t reach = maxVertexHeight * 2 / tileHeight + 2;
+            for ( int32_t sum = flatSum + reach; sum >= flatSum - 1; --sum ) {
+                for ( int32_t diff = flatDiff - 2; diff <= flatDiff + 2; ++diff ) {
+                    if ( ( ( sum + diff ) & 1 ) != 0 )
+                        continue;
+                    const int32_t x = ( sum - diff ) / 2, y = ( sum + diff ) / 2;
+                    if ( x < 0 || y < 0 || x + 1 >= grid.size() || y + 1 >= grid.size() || !grid.at( x + 1, y + 1 ).exists )
+                        continue;
+                    // Corners v0 left, v1 top, v2 right, v3 bottom; split along the v0-v2 diagonal.
+                    const Corner v0 = corner( x + 1, y ), v1 = corner( x, y ), v2 = corner( x, y + 1 ), v3 = corner( x + 1, y + 1 );
+                    if ( inTriangle( v0, v1, v2 ) || inTriangle( v0, v2, v3 ) )
+                        return TileCoord{ x + 1, y + 1 };
+                }
+            }
+            return TileCoord{ flatX + 1, flatY + 1 };
+        };
+
+        // Terrain comes from cached pieces (TerrainRenderer::ChunkCache): moving the camera only
+        // copies pixels. Objects are composed over a copy whenever the view or a frame changes.
+        TerrainRenderer::ChunkCache terrainCache( map, terrainPatches, viewLevel, origin );
+        TerrainRaster::Surface terrainSurface;
+        TerrainRaster::Surface frameSurface;
+
+        // The animation clock (the game's timeGetTime()) and the level's objects, resolved once.
+        const auto clockStart = std::chrono::steady_clock::now();
+        const auto animationClock = [&clockStart]() {
+            return static_cast<uint32_t>( std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - clockStart ).count() );
+        };
+        uint32_t lastAnimationTime = animationClock();
+        const auto & configuration = Configuration::instance();
+        const bool showAnimations = configuration.isShowAnimationsEnabled();
+        // High FPS presents at the refresh rate of the monitor the window is on (120 when SDL cannot
+        // tell), so a 144/240/360 Hz screen gets a new frame on every refresh. It is looked up
+        // again every second, in case the window is dragged to another monitor.
+        const auto wantedFrameInterval = [&display, &configuration]() {
+            double fps = 60.0;
+            if ( configuration.isHighFpsEnabled() ) {
+                const int32_t hz = display.getRefreshRate();
+                fps = hz >= 60 ? static_cast<double>( hz ) : 120.0;
+            }
+            return std::chrono::duration<double>{ 1.0 / fps };
+        };
+        std::chrono::duration<double> frameInterval = wantedFrameInterval();
+        // A disabled animation setting freezes ambient objects and the standing hero on their
+        // first frame. Explicit movement frames still advance so gameplay never becomes stuck.
+        const auto sceneTime = [showAnimations]( const uint32_t timeMs ) { return showAnimations ? timeMs : 0U; };
+
+        // Panning: arrow keys, or the mouse over the decorative border. Speed is ours, not yet
+        // taken from heroes4.exe (UI.md, section 3).
+        constexpr int32_t panSpeed = 800; // pixels per second, independent of the frame cap
+        // The camera eases towards the wanted pan velocity instead of jumping to it, and coasts to
+        // a stop after the key or the mouse is released (ours, not heroes4.exe's). Time constants
+        // in seconds: about 95% of full speed after three of them.
+        constexpr double panAccelerateTime = 0.06;
+        constexpr double panDecelerateTime = 0.08;
+        constexpr double panRestSpeed = 20.0; // below this many pixels per second, coasting ends
+        double panVelocityX = 0.0;
+        double panVelocityY = 0.0;
+        double panTimeDebt = 0.0; // wall-clock seconds not yet spent on panning
+        double panFractionX = 0.0;
+        double panFractionY = 0.0;
+        // Left-button drag state: where the last camera move was measured from, whether the
+        // drag started on the mini-map, and whether it has moved the view at all (a drag that did
+        // swallows the click that ends it).
+        bool dragging = false;
+        bool dragOnMinimap = false;
+        bool dragMoved = false;
+        engine4heroes::Point dragFrom{ 0, 0 };
+
+        const auto renderTerrain = [&]() {
+            updateCamera();
+            if ( terrainSurface.width != viewport.width || terrainSurface.height != viewport.height )
+                terrainSurface.resize( viewport.width, viewport.height );
+            terrainCache.compose( terrainSurface, camera );
+            cutMapEdges( terrainSurface, camera, { 0, 0, terrainSurface.width, terrainSurface.height } );
+        };
+
+        // The hero the player moves. It is kept out of the object scene (addArmies skips its start
+        // tile) because it walks, and is drawn as its own one-entry scene at wherever it has got
+        // to. The actor comes from the portrait's custom model (the expansion heroes, ADVENTURE_MAP.md
+        // 43s) or else the hero's class and gender; a map that leaves the hero random
+        // - most of them do, the game rolls it at start - falls back to the coloured marker.
+        const std::string heroActor = AdvActor::heroResource( startingHero.mainClass, startingHero.gender, startingHero.portrait );
+
+        // How the hero is animated (ADVENTURE_MAP.md 43f). A hero actor has six action groups -
+        // wait, fidget, prewalk, walk, postwalk, attack - each with its own art per facing, all at
+        // 10 fps. A move plays prewalk once, then walk while it travels, then postwalk once, and
+        // returns to wait while standing. Frame counts are half the images in each sequence, the
+        // other half being the shadows: walk has 6 frames, prewalk and postwalk 2, wait 1.
+        constexpr int32_t heroFps = 10;
+        // The Army Speed option scales every frame of a moving army, walk and prewalk/postwalk
+        // alike: heroes4.exe FUN_00544720 times a frame as `frame ms * 100 / speed`, speed being the
+        // option's percentage for the player's own armies (the Enemy Speed one for the rest). So at
+        // the default 150% a 100 ms frame lasts 66 ms. Read on every entry to this screen, so a
+        // change in the settings dialog applies as soon as it closes (UI.md, army speed).
+        // Ours, not the original's: only the travel time follows the option. The animation itself
+        // always plays at 1.25x the original 10 fps (80 ms a frame), because scaling it with the
+        // option made fast armies flail. The walk cycle therefore runs on the clock rather than on
+        // the distance covered, and the feet no longer keep exact step with the ground.
+        const int32_t heroFrameMs = std::max( 1, ( 1000 / heroFps ) * 100 / 125 );
+        // 🟡 One tile takes the time of one full walk cycle at the option's speed: 6 frames of
+        // `100 ms * 100 / speed`, 600 ms per tile at 100%. How long the original spends per tile is
+        // not measured.
+        constexpr int32_t walkFramesPerTile = 6;
+        const int32_t tileWalkMs = std::max( 1, walkFramesPerTile * ( 1000 / heroFps ) * 100 / std::max( 1, Configuration::instance().armySpeedPercent() ) );
+
+        enum class HeroPhase
+        {
+            Stand,
+            PreWalk,
+            Walk,
+            PostWalk
+        };
+        HeroPhase heroPhase = HeroPhase::Stand;
+        // The hero is placed like any army (heroes4.exe FUN_005243A0): SE or SW from the placement
+        // roll of its own army record (ADVENTURE_MAP.md 43q), not a fixed S. That record is on its
+        // start tile. `heroFacing` lives in the caller, like its tile, so re-entering this screen
+        // (settings dialog, level change) keeps the way it last walked; -1 = not placed yet.
+        if ( heroFacing < 0 ) {
+            heroFacing = AdvActor::S;
+            const std::vector<int32_t> facings = ObjectRenderer::placementFacings( map );
+            for ( size_t i = 0; i < map.armies.size(); ++i ) {
+                const H4Map::ArmyStack & army = map.armies[i];
+                if ( army.hasHero && army.level == heroLevel && army.row == startingHero.row && army.col == startingHero.col ) {
+                    heroFacing = facings[i];
+                    break;
+                }
+            }
+        }
+        uint32_t heroPhaseStart = 0; // animation-clock time the current phase began
+        // While a step is in progress the hero still belongs to the tile it is leaving
+        // (heroRow/heroCol); it is drawn slid towards heroStepTo by this many pixels.
+        TileCoord heroStepTo{ heroRow, heroCol };
+        int32_t heroPixelX = 0, heroPixelY = 0;
+        int32_t heroStepProgress = 0; // 0..1000 through the current step
+        // The follow camera (followHero): on while the hero walks and until the view has settled
+        // on it, off again as soon as the player pans or drags. The time constant is in seconds.
+        constexpr double heroFollowTime = 0.12;
+        bool heroCameraFollow = false;
+        double heroCameraX = 0.0, heroCameraY = 0.0; // the view centre with its sub-pixel part
+        auto heroCameraLast = std::chrono::steady_clock::now();
+        int32_t heroFrame = -1; // the frame to draw; -1 leaves the clock in charge
+        uint32_t heroWalkCycleStart = 0; // animation-clock time the walk cycle of this move began
+
+        // The facing a step from one tile to the next is walked in. Map x (row) runs down-left on
+        // screen and map y (col) down-right, so the eight steps map onto the eight facings.
+        const auto facingOf = []( const int32_t deltaRow, const int32_t deltaCol ) {
+            if ( deltaRow > 0 )
+                return deltaCol > 0 ? AdvActor::S : ( deltaCol < 0 ? AdvActor::W : AdvActor::SW );
+            if ( deltaRow < 0 )
+                return deltaCol > 0 ? AdvActor::E : ( deltaCol < 0 ? AdvActor::N : AdvActor::NE );
+            return deltaCol > 0 ? AdvActor::SE : AdvActor::NW;
+        };
+
+        // The movement arrows the game lays along the path the hero would take (ADVENTURE_MAP.md
+        // 43g): "adv_object.internal.<green|red>_arrow.<shape>.<facing>.h4d", plus a ".dest" cross
+        // on the last tile. Green is "reachable this turn", red is beyond the hero's movement -
+        // movement points are not implemented yet, so everything is green for now.
+        // The facing in the name is the direction the path ARRIVES in, and the shape says what it
+        // does next: straight on, or one step counter-clockwise (left) or clockwise (right).
+        const auto arrowModel = []( const char * shape, const int32_t facing ) -> const AdvObject::Model * {
+            static constexpr std::array<const char *, AdvActor::FacingCount> dirName{ "ne", "e", "se", "s", "sw", "w", "nw", "n" };
+            std::string name = std::string( "adv_object.internal.green_arrow." ) + shape;
+            if ( facing >= 0 )
+                name += std::string( "." ) + dirName[static_cast<size_t>( facing )];
+            return AdvObject::model( name + ".h4d" );
+        };
+        ObjectRenderer::Scene arrowScene;
+        arrowScene.mapSize = map.dimension;
+        // The arrows are ordinary map objects in heroes4.exe (ADVENTURE_MAP.md 43k): each one is
+        // placed like any tree or mine (FUN_007DBB30 -> vtable +0x70 = FUN_004F9590), and is not a
+        // background object, so it takes its place in the same painter's order. Whatever stands
+        // in front of an arrow covers it, and it covers whatever stands behind.
+        const auto mergeArrows = [&]() {
+            objectScene.entries = baseScene.entries;
+            objectScene.entries.insert( objectScene.entries.end(), arrowScene.entries.begin(), arrowScene.entries.end() );
+            ObjectRenderer::sortEntries( objectScene.entries );
+        };
+        // Lays the arrows out for a path that starts next to (heroRow, heroCol). An empty path
+        // clears them.
+        const auto layOutArrows = [&]( const std::deque<TileCoord> & path ) {
+            arrowScene.entries.clear();
+            // The "Show Movement Path" option: heroes4.exe (FUN_004BB2C0) lays out no arrows when it is
+            // off (show_move_path, DAT_00A7565F via FUN_007C91C0). The path itself - destination,
+            // second click to go - works the same; 🟡 whether the original also skips the arrows of a
+            // freshly clicked destination is not checked.
+            if ( path.empty() || viewLevel != heroLevel || !Configuration::instance().isShowMovementPathEnabled() )
+                return;
+            const H4Map::VertexGrid * vertices = heroLevel < static_cast<int32_t>( map.vertices.size() ) ? &map.vertices[static_cast<size_t>( heroLevel )] : nullptr;
+            // heroes4.exe (FUN_004D8250) gives every path tile the arrow of its step in and its step
+            // out, and the last tile the X - into a town too: the X sits on the gate cell and the
+            // town's art covers part of it, as in the original (ADVENTURE_MAP.md 43v).
+            TileCoord previous{ heroRow, heroCol };
+            for ( size_t i = 0; i < path.size(); ++i ) {
+                const int32_t arriving = facingOf( path[i].row - previous.row, path[i].col - previous.col );
+                const AdvObject::Model * model = nullptr;
+                if ( i + 1 == path.size() ) {
+                    model = arrowModel( "dest", -1 );
+                }
+                else {
+                    const int32_t leaving = facingOf( path[i + 1].row - path[i].row, path[i + 1].col - path[i].col );
+                    // Shortest signed turn, in eighths of a circle: negative is counter-clockwise.
+                    int32_t turn = ( ( leaving - arriving ) % 8 + 8 ) % 8;
+                    if ( turn > 4 )
+                        turn -= 8;
+                    model = arrowModel( turn == 0 ? "straight" : ( turn < 0 ? "left" : "right" ), arriving );
+                }
+                // ObjectRenderer entries are zero-based game coordinates; paths are TileGrid (+1).
+                const int32_t x = path[i].row - 1, y = path[i].col - 1;
+                if ( model != nullptr )
+                    arrowScene.entries.push_back( { model, x, y, vertices != nullptr ? vertices->height( x, y ) : 0, 0 } );
+                previous = path[i];
+            }
+        };
+        const auto buildArrowScene = [&]( const std::deque<TileCoord> & path ) {
+            layOutArrows( path );
+            mergeArrows();
+        };
+
+        // The models are cached by the actor code, so asking per frame is cheap.
+        const auto heroModelFor = [&heroActor]( const char * action, const int32_t facing ) -> const AdvObject::Model * {
+            return heroActor.empty() ? nullptr : AdvActor::objectModel( heroActor, action, facing );
+        };
+        const AdvObject::Model * heroModel = heroModelFor( "wait", heroFacing );
+
+        ObjectRenderer::Scene heroScene;
+        heroScene.mapSize = map.dimension;
+        if ( heroModel != nullptr )
+            heroScene.entries.push_back( { heroModel, heroRow - 1, heroCol - 1, 0, 0 } );
+        // The hero's anchor height. Between two tiles it rises or falls with the ground: it runs
+        // from the tile it left to the one it is entering, in step with the slide.
+        const auto heroHeight = [&]() {
+            const H4Map::VertexGrid * vertices = heroLevel < static_cast<int32_t>( map.vertices.size() ) ? &map.vertices[static_cast<size_t>( heroLevel )] : nullptr;
+            if ( vertices == nullptr )
+                return 0;
+            const int32_t fromHeight = vertices->height( heroRow - 1, heroCol - 1 );
+            const int32_t toHeight = vertices->height( heroStepTo.row - 1, heroStepTo.col - 1 );
+            return fromHeight + ( toHeight - fromHeight ) * heroStepProgress / 1000;
+        };
+        // Where the hero is drawn on the view surface: what an animated neighbour's repaint is
+        // tested against. It must be the rectangle drawHero really covers - raised by the terrain
+        // height, shadow included (AdvActor bounds) - or a repaint that only clips the hero erases
+        // that part and never redraws it (the "hero invisible / shadow gone / cut" report).
+        const auto heroMarkerRect = [&]() {
+            const auto heroPos = tileScreenPos( heroRow, heroCol );
+            if ( heroModel == nullptr )
+                return engine4heroes::Rect{ heroPos.x - 10, heroPos.y + tileHalfHeight - 10, 20, 20 };
+            const int32_t originY = heroPos.y + heroPixelY - heroHeight();
+            return engine4heroes::Rect{ heroPos.x + heroPixelX + heroModel->boundsLeft, originY + heroModel->boundsTop,
+                                        heroModel->boundsRight - heroModel->boundsLeft, heroModel->boundsBottom - heroModel->boundsTop };
+        };
+        // The hero as an extra renderer entry, sorted in among the objects' column slices (so a
+        // building in front of it covers it, ADVENTURE_MAP.md 43m) rather than drawn over
+        // everything. Empty when it is on the other level or has no actor art.
+        const auto heroEntries = [&]() {
+            std::vector<ObjectRenderer::Entry> entries;
+            if ( viewLevel != heroLevel || heroModel == nullptr )
+                return entries;
+            ObjectRenderer::Entry & entry = heroScene.entries.front();
+            entry.model = heroModel;
+            // heroRow/heroCol are TileGrid (one-based); entries are zero-based game coordinates.
+            // Passing them straight drew the hero - and the arrows - one tile down the screen
+            // from the tile it occupies (ADVENTURE_MAP.md 43j).
+            entry.x = heroRow - 1;
+            entry.y = heroCol - 1;
+            entry.pixelX = heroPixelX;
+            entry.pixelY = heroPixelY;
+            entry.frame = heroFrame;
+            entry.height = heroHeight();
+            // While it steps onto a tile further forward it already sorts with that tile, so what
+            // stands between the two does not cut through it.
+            entry.depthBoost = std::max( 0, ( heroStepTo.row + heroStepTo.col ) - ( heroRow + heroCol ) );
+            entry.seeThrough = true; // shows through whatever stands in front of it (43u)
+            entries.push_back( entry );
+            return entries;
+        };
+        // Only for a hero without actor art: the coloured marker, drawn over the finished view.
+        const auto drawHero = [&]() {
+            if ( viewLevel != heroLevel || heroModel != nullptr )
+                return;
+            const engine4heroes::Rect r = heroMarkerRect();
+            const int32_t left = std::max( r.x, 0 ), top = std::max( r.y, 0 );
+            const int32_t right = std::min( r.x + r.width, viewport.width ), bottom = std::min( r.y + r.height, viewport.height );
+            if ( left >= right || top >= bottom )
+                return;
+            engine4heroes::Image marker( right - left, bottom - top );
+            marker.fill( playerColor( heroPlayer ) );
+            engine4heroes::Blit( marker, display, viewport.x + left, viewport.y + top );
+        };
+
+        // Moves the hero on to `nowMs` and keeps its model, facing, frame and position in step.
+        // Returns true when anything about it changed, so the caller redraws. `cameraMoved` is set
+        // when the hero pulled the view with it, which also needs the terrain re-rendered.
+        // Set when the objects on the map change (a pile picked up): the next frame is composed in full.
+        bool sceneChanged = false;
+        // The "+400 gold" a picked-up pile leaves over the map (heroes4.exe FUN_007914D0 ->
+        // FUN_0088C930): "+%i " and the material's name, font size 25 (Antique 26), white, its top left
+        // on the pile's tile; it drifts 1 px up and left per 100 ms and is gone after 3000 ms
+        // (FUN_0088CB70). Kept on its map spot if the view moves meanwhile.
+        // Deliberate differences from the original (user decision, 2026-09-24/25): the drift drawn
+        // between pixels every frame instead of whole-pixel steps every 100 ms, and a linear fade over
+        // the last 1000 ms. The letters themselves look as in the original (white over the font's own
+        // black drop shadow); only their position is blended between pixels.
+        struct FloatingText
+        {
+            engine4heroes::Image image;
+            engine4heroes::Point position; // top left, in map pixels
+            std::chrono::steady_clock::time_point start;
+        };
+        constexpr int32_t floatingTextMs = 3000;
+        constexpr int32_t floatingFadeMs = 1000;
+        constexpr double floatingDriftPxPerMs = 0.01; // 1 px up and left per 100 ms
+        // All at once: piles picked up in quick succession each leave their own, as in the original.
+        std::vector<FloatingText> floatingTexts;
+        engine4heroes::Image floatingFrame; // the text as drawn this frame
+        const auto showFloatingText = [&]( const std::string & value, const engine4heroes::Point & position ) {
+            // Built from the glyphs directly, not through Text::draw: each glyph byte holds two 4-bit
+            // layers - the high nibble is the letter, the low nibble its drop shadow (the letter again,
+            // one pixel down and right). The original draws the letter white over a black shadow,
+            // which gives its white-to-grey shading and thin dark lower-right edge. Text::draw reads
+            // the byte as one alpha and blends onto the transparent image as if it were black, which
+            // gave a blurred letter in a black ring.
+            constexpr int32_t spaceWidth = 8; // FontSize::LARGE, as Text lays it out
+            std::vector<std::pair<int32_t, const engine4heroes::Sprite *>> glyphs;
+            int32_t width = 0, height = 0;
+            for ( const unsigned char c : value ) {
+                if ( c == ' ' ) {
+                    width += spaceWidth;
+                    continue;
+                }
+                const engine4heroes::Sprite & glyph = Assets::getImage( ImageId::FONT_PROSE_ANTIQUE_26, c );
+                if ( glyph.empty() )
+                    continue;
+                glyphs.emplace_back( width + glyph.x(), &glyph );
+                width += glyph.width() + glyph.x();
+                height = std::max( height, glyph.height() );
+            }
+            width = std::max( width, 1 );
+            height = std::max( height, 1 );
+            // Each layer's coverage, 0-1, over the whole text.
+            std::vector<double> letter( static_cast<size_t>( width ) * height, 0.0 ), shadow( letter.size(), 0.0 );
+            for ( const auto & [left, glyph] : glyphs ) {
+                const uint32_t * in = glyph->image();
+                for ( int32_t gy = 0; gy < glyph->height(); ++gy ) {
+                    for ( int32_t gx = 0; gx < glyph->width(); ++gx ) {
+                        const int32_t x = left + gx;
+                        if ( x < 0 || x >= width )
+                            continue;
+                        const uint32_t byte = in[static_cast<size_t>( gy ) * glyph->width() + gx] >> 24;
+                        const size_t at = static_cast<size_t>( gy ) * width + x;
+                        letter[at] = std::max( letter[at], ( byte >> 4 ) / 15.0 );
+                        shadow[at] = std::max( shadow[at], ( byte & 0x0Fu ) / 15.0 );
+                    }
+                }
+            }
+            FloatingText floating;
+            floating.image.resize( width, height );
+            uint32_t * pixels = floating.image.image();
+            for ( size_t i = 0; i < letter.size(); ++i ) {
+                // White letter over black shadow.
+                const double alpha = letter[i] + shadow[i] * ( 1.0 - letter[i] );
+                if ( alpha <= 0.0 ) {
+                    pixels[i] = 0;
+                    continue;
+                }
+                const uint32_t grey = static_cast<uint32_t>( 255.0 * letter[i] / alpha + 0.5 );
+                pixels[i] = ( static_cast<uint32_t>( alpha * 255.0 + 0.5 ) << 24 ) | ( grey << 16 ) | ( grey << 8 ) | grey;
+            }
+            floating.position = position;
+            floating.start = std::chrono::steady_clock::now();
+            floatingTexts.push_back( std::move( floating ) );
+        };
+        const auto drawOneFloatingText = [&]( const FloatingText & floating ) {
+            const double elapsed = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - floating.start ).count();
+            const double opacity = std::clamp( ( floatingTextMs - elapsed ) / floatingFadeMs, 0.0, 1.0 );
+            if ( opacity <= 0.0 )
+                return;
+
+            // Where it is now, between pixels: drawn one pixel larger, each pixel a blend of the four
+            // it lies between (colours weighted by their alpha, so the blend adds no dark edge).
+            const double drift = elapsed * floatingDriftPxPerMs;
+            const double exactX = floating.position.x - camera.viewLeft - drift;
+            const double exactY = floating.position.y - camera.viewTop - drift;
+            const int32_t x = static_cast<int32_t>( std::floor( exactX ) );
+            const int32_t y = static_cast<int32_t>( std::floor( exactY ) );
+            const double fx = exactX - x, fy = exactY - y;
+            const engine4heroes::Image & source = floating.image;
+            const int32_t sw = source.width(), sh = source.height();
+            const int32_t w = sw + 1, h = sh + 1;
+            const uint32_t * in = source.image();
+            floatingFrame.resize( w, h );
+            uint32_t * out = floatingFrame.image();
+            for ( int32_t py = 0; py < h; ++py ) {
+                for ( int32_t px = 0; px < w; ++px ) {
+                    double a = 0.0, c0 = 0.0, c1 = 0.0, c2 = 0.0;
+                    const auto add = [&]( const int32_t sx, const int32_t sy, const double weight ) {
+                        if ( sx < 0 || sy < 0 || sx >= sw || sy >= sh || weight <= 0.0 )
+                            return;
+                        const uint32_t pixel = in[static_cast<size_t>( sy ) * sw + sx];
+                        const double alpha = ( pixel >> 24 ) * weight;
+                        a += alpha;
+                        c0 += ( pixel & 0xFFu ) * alpha;
+                        c1 += ( ( pixel >> 8 ) & 0xFFu ) * alpha;
+                        c2 += ( ( pixel >> 16 ) & 0xFFu ) * alpha;
+                    };
+                    add( px, py, ( 1.0 - fx ) * ( 1.0 - fy ) );
+                    add( px - 1, py, fx * ( 1.0 - fy ) );
+                    add( px, py - 1, ( 1.0 - fx ) * fy );
+                    add( px - 1, py - 1, fx * fy );
+                    const uint32_t alpha = static_cast<uint32_t>( a * opacity + 0.5 );
+                    if ( alpha == 0 ) {
+                        out[static_cast<size_t>( py ) * w + px] = 0;
+                        continue;
+                    }
+                    const auto channel = [a]( const double sum ) { return static_cast<uint32_t>( std::clamp( sum / a + 0.5, 0.0, 255.0 ) ); };
+                    out[static_cast<size_t>( py ) * w + px] = ( std::min( alpha, 255u ) << 24 ) | ( channel( c2 ) << 16 ) | ( channel( c1 ) << 8 ) | channel( c0 );
+                }
+            }
+
+            const int32_t left = std::max( x, 0 ), top = std::max( y, 0 );
+            const int32_t right = std::min( x + w, viewport.width ), bottom = std::min( y + h, viewport.height );
+            if ( left < right && top < bottom )
+                engine4heroes::Blit( floatingFrame, left - x, top - y, display, viewport.x + left, viewport.y + top, right - left, bottom - top );
+        };
+        const auto drawFloatingText = [&]() {
+            for ( const FloatingText & floating : floatingTexts )
+                drawOneFloatingText( floating );
+        };
+        // Visiting a material pile (heroes4.exe FUN_007914D0): its amount goes to the visiting
+        // player (FUN_007E3DD0), "+amount material" floats over the map, one of the six
+        // miscellaneous.pick_up sounds plays (LCG r % 6) and the pile leaves it.
+        // What a visit shows once the hero stands (like a town's screen): a campfire's or a treasure
+        // object's message, a treasure chest's choice. Run with the object already gone from the map.
+        std::function<void()> visitDialog;
+        // The dialog's sound (FUN_005022A0): dialogue.treasure (0x1B), or dialogue.treasure_chest
+        // (0x1C) for a treasure chest. The music is held while the dialog is open.
+        int visitDialogSound = AudioId::NONE;
+        std::minstd_rand pickUpSoundRandom( static_cast<uint32_t>( std::chrono::steady_clock::now().time_since_epoch().count() ) );
+        const auto pickUpMaterial = [&]( const size_t visitableIndex ) {
+            const Visitable & visited = visitables[visitableIndex];
+            H4Map::PlacedObject & object = map.objects[visited.object];
+            const bool campfire = object.majorType == "campfire";
+            std::string lowerName = object.name;
+            std::transform( lowerName.begin(), lowerName.end(), lowerName.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+            const bool chest = object.majorType == "treasure" && lowerName == "resources.treasure chest";
+            const bool seaChest = object.majorType == "treasure" && lowerName == "water objects.sea chest";
+            // A backpack, skeleton or mage's chest (t_adv_travelers_backpack / t_adv_skeleton /
+            // t_adv_mages_chest): one artifact, shown by their shared visit FUN_00443E20. The key
+            // their texts are filed under in table.adventure object.
+            std::pair<const char *, const char *> artifactHolder{};
+            if ( object.majorType == "treasure" && lowerName == "resources.traveler's backpack" )
+                artifactHolder = { "treasure", "travelers_backpack" };
+            else if ( object.majorType == "treasure" && lowerName == "resources.mage's chest" )
+                artifactHolder = { "treasure", "mages_chest" };
+            else if ( object.majorType == "corpse" )
+                artifactHolder = { "corpse", "" };
+            const bool wagon = object.majorType == "medicine_wagon";
+            const bool treasure = chest || seaChest || artifactHolder.first != nullptr || wagon;
+            if ( ( object.material < 0 && !campfire && !treasure ) || object.level < 0 || heroPlayer >= kingdom.materials.size() )
+                return;
+            const auto replace = []( std::string text, const std::string & token, const std::string & value ) {
+                const size_t at = text.find( token );
+                if ( at != std::string::npos )
+                    text.replace( at, token.size(), value );
+                return text;
+            };
+            Materials & owned = kingdom.materials[heroPlayer];
+            visitDialogSound = chest ? AudioId::DIALOGUE_TREASURE_CHEST : AudioId::DIALOGUE_TREASURE;
+            constexpr std::array<const char *, H4Map::MATERIAL_COUNT> materialNames{ "gold", "wood", "ore", "crystal", "sulfur", "mercury", "gems" };
+            if ( campfire ) {
+                // heroes4.exe FUN_005AEDA0: the gold and the other material go to the visitor, and a
+                // human sees the campfire's "Initial" text with %material_list filled in, the materials
+                // shown as icons (FUN_00558050), with sound 0x1B.
+                std::vector<std::pair<int32_t, int32_t>> given;
+                std::string list;
+                for ( size_t material = 0; material < owned.size(); ++material ) {
+                    if ( object.contents[material] <= 0 )
+                        continue;
+                    owned[material] += object.contents[material];
+                    given.emplace_back( static_cast<int32_t>( material ), object.contents[material] );
+                    list += ( list.empty() ? "" : " and " ) + std::to_string( object.contents[material] ) + " " + materialNames[material];
+                }
+                std::string text = adventureObjectText( "campfire", "", "Initial" );
+                const size_t token = text.find( "%material_list" );
+                if ( token != std::string::npos )
+                    text.replace( token, std::string( "%material_list" ).size(), list );
+                std::cout << "Campfire at " << object.row + 1 << "," << object.col + 1 << ": " << text << std::endl;
+                visitDialog = [text, given]() { Game::showAdventureMessage( "Campfire", text, given ); };
+            }
+            else if ( artifactHolder.first != nullptr ) {
+                // heroes4.exe FUN_00443E20: the object leaves the map and a human sees its "Initial" text,
+                // %artifact_name the artifact's name and %an_artifact its name with article, above the
+                // artifact, with sound 0x1B. ❓ Not yet: heroes have no backpack, so the artifact is
+                // only named.
+                const std::string artifact = object.contentArtifacts.empty() ? std::string() : object.contentArtifacts.front();
+                const std::string title = adventureObjectText( artifactHolder.first, artifactHolder.second, "name" );
+                const std::string text = replace( replace( adventureObjectText( artifactHolder.first, artifactHolder.second, "Initial" ), "%artifact_name",
+                                                           Game::artifactDisplayName( artifact ) ),
+                                                  "%an_artifact", Game::artifactDisplayName( artifact, true ) );
+                std::cout << title << " at " << object.row + 1 << "," << object.col + 1 << ": " << text << std::endl;
+                std::vector<std::string> artifacts;
+                if ( !artifact.empty() )
+                    artifacts.push_back( artifact );
+                visitDialog = [title, text, artifacts]() { Game::showAdventureMessage( title, text, {}, artifacts ); };
+            }
+            else if ( wagon ) {
+                // heroes4.exe FUN_00446B30: the potions go to the hero, the wagon leaves the map, and a human
+                // sees its "Initial" text with %artifact_list = the names, "A, B and C", above the potions.
+                // Sound 0x1B. ❓ Not yet: the "empty" text (the wagon's list is never empty here);
+                // the potions are only named.
+                std::string list;
+                for ( size_t i = 0; i < object.contentArtifacts.size(); ++i ) {
+                    list += Game::artifactDisplayName( object.contentArtifacts[i] );
+                    if ( i + 2 < object.contentArtifacts.size() )
+                        list += ", ";
+                    else if ( i + 1 < object.contentArtifacts.size() )
+                        list += " and ";
+                }
+                const std::string title = adventureObjectText( "medicine_wagon", "", "name" );
+                const std::string text = replace( adventureObjectText( "medicine_wagon", "", "Initial" ), "%artifact_list", list );
+                std::cout << title << " at " << object.row + 1 << "," << object.col + 1 << ": " << text << std::endl;
+                const std::vector<std::string> potions = object.contentArtifacts;
+                visitDialog = [title, text, potions]() { Game::showAdventureMessage( title, text, {}, potions ); };
+            }
+            else if ( seaChest ) {
+                // heroes4.exe FUN_00468D90. Gold: it goes to the player, text "gold" with %material
+                // ("1000 gold", FUN_007503E0) above the gold. Otherwise text "Artifact", whose
+                // %an_artifact the original fills with the bare name (FUN_00430430 mode 0 - no
+                // article), above the artifact. Sound 0x1B. ❓ Not yet: only a hero on a boat can
+                // reach one, and boats are not in yet.
+                const int32_t gold = object.contents[H4Map::MATERIAL_GOLD];
+                const std::string title = adventureObjectText( "treasure", "sea_chest", "name" );
+                if ( gold > 0 ) {
+                    owned[H4Map::MATERIAL_GOLD] += gold;
+                    const std::string text = replace( adventureObjectText( "treasure", "sea_chest", "gold" ), "%material", std::to_string( gold ) + " gold" );
+                    std::cout << title << " at " << object.row + 1 << "," << object.col + 1 << ": " << text << std::endl;
+                    visitDialog = [title, text, gold]() { Game::showAdventureMessage( title, text, { { H4Map::MATERIAL_GOLD, gold } } ); };
+                }
+                else {
+                    const std::string artifact = object.contentArtifacts.empty() ? std::string() : object.contentArtifacts.front();
+                    const std::string text = replace( adventureObjectText( "treasure", "sea_chest", "artifact" ), "%an_artifact", Game::artifactDisplayName( artifact ) );
+                    std::cout << title << " at " << object.row + 1 << "," << object.col + 1 << ": " << text << std::endl;
+                    std::vector<std::string> artifacts;
+                    if ( !artifact.empty() )
+                        artifacts.push_back( artifact );
+                    visitDialog = [title, text, artifacts]() { Game::showAdventureMessage( title, text, {}, artifacts ); };
+                }
+            }
+            else if ( chest ) {
+                // heroes4.exe FUN_00475400. Gold: a human hero chooses (FUN_008C7260) - keep it, or
+                // donate it for gold - 500 experience (FUN_00641310). No gold: the chest held an
+                // artifact (FUN_00474A70). Both play sound 0x1C. ❓ Not yet: a hero's experience and
+                // backpack do not exist yet, so donated experience is only counted
+                // (Kingdom::heroExperience) and the artifact is only named.
+                const int32_t gold = object.contents[H4Map::MATERIAL_GOLD];
+                if ( gold > 0 ) {
+                    const int32_t experience = gold - 500;
+                    const std::string text = adventureObjectText( "treasure", "treasure_chest", "Initial" );
+                    const std::vector<Game::AdventureChoice> choices{
+                        { ImageId::LAYERS_ICONS_MATERIALS_64, 3, std::to_string( gold ),
+                          replace( adventureObjectText( "treasure", "treasure_chest", "gold" ), "%material", std::to_string( gold ) + " gold" ) },
+                        { ImageId::LAYERS_ICONS_STATS_44, 2, std::to_string( experience ),
+                          replace( adventureObjectText( "treasure", "treasure_chest", "experience" ), "%experience", std::to_string( experience ) ) } };
+                    std::cout << "Treasure chest at " << object.row + 1 << "," << object.col + 1 << ": " << gold << " gold or " << experience << " experience - \"" << choices[0].description << "\" / \""
+                              << choices[1].description << "\"" << std::endl;
+                    const uint8_t player = heroPlayer;
+                    // Keep the reward text at the chest's map position after its dialog closes.
+                    const H4Map::VertexGrid * vertices = heroLevel < static_cast<int32_t>( map.vertices.size() ) ? &map.vertices[static_cast<size_t>( heroLevel )] : nullptr;
+                    engine4heroes::Point at = tileTopPixel( object.row + 1, object.col + 1 );
+                    at.y -= vertices != nullptr ? vertices->height( object.row, object.col ) : 0;
+                    visitDialog = [&kingdom, &drawMaterials, &showFloatingText, text, choices, gold, experience, player, at]() {
+                        if ( Game::showAdventureChoice( text, choices ) == 0 ) {
+                            kingdom.materials[player][H4Map::MATERIAL_GOLD] += gold;
+                            showFloatingText( "+" + std::to_string( gold ) + " gold", at );
+                        }
+                        else {
+                            kingdom.heroExperience[player] += experience;
+                            showFloatingText( "+" + std::to_string( experience ) + " experience", at );
+                        }
+                        drawMaterials( true );
+                    };
+                }
+                else {
+                    // %an_artifact: the artifact's "Name With Article" (FUN_00430430 mode 1).
+                    const std::string artifact = object.contentArtifacts.empty() ? std::string() : object.contentArtifacts.front();
+                    const std::string title = adventureObjectText( "treasure", "treasure_chest", "name" );
+                    const std::string text
+                        = replace( adventureObjectText( "treasure", "treasure_chest", "artifact" ), "%an_artifact", Game::artifactDisplayName( artifact, true ) );
+                    std::cout << "Treasure chest at " << object.row + 1 << "," << object.col + 1 << ": " << text << std::endl;
+                    std::vector<std::string> artifacts;
+                    if ( !artifact.empty() )
+                        artifacts.push_back( artifact );
+                    visitDialog = [title, text, artifacts]() { Game::showAdventureMessage( title, text, {}, artifacts ); };
+                }
+            }
+            else {
+                owned[static_cast<size_t>( object.material )] += object.materialAmount;
+            }
+            // Off every level for the rest of the game (this screen is rebuilt from `map` after a
+            // dialog or a level change), and out of this one's blocking and drawing now.
+            object.level = -1;
+            for ( const TileCoord & cell : visited.cells ) {
+                visitableAt.erase( cell );
+                occupied.erase( cell );
+                objectBlocked.erase( cell );
+            }
+            baseScene = ObjectRenderer::prepare( map, viewLevel );
+            ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel ? startingHero.row : -1, viewLevel == heroLevel ? startingHero.col : -1 );
+            buildArrowScene( pendingPath );
+            if ( !campfire && !treasure ) {
+                // The pile's tile, raised to its terrain height like the pile itself.
+                const H4Map::VertexGrid * vertices = heroLevel < static_cast<int32_t>( map.vertices.size() ) ? &map.vertices[static_cast<size_t>( heroLevel )] : nullptr;
+                engine4heroes::Point at = tileTopPixel( object.row + 1, object.col + 1 );
+                at.y -= vertices != nullptr ? vertices->height( object.row, object.col ) : 0;
+                showFloatingText( "+" + std::to_string( object.materialAmount ) + " " + materialNames[static_cast<size_t>( object.material )], at );
+                AudioManager::PlaySound( AudioId::MISCELLANEOUS_PICK_UP_01 + static_cast<int>( pickUpSoundRandom() % 6 ) );
+            }
+            drawMaterials( true );
+            sceneChanged = true;
+            // A campfire or a chest had its own ambient loop.
+            updateAmbientSounds();
+        };
+
+        const auto stepHero = [&]( const uint32_t nowMs ) -> bool {
+            // The camera glides after the hero (followHero) rather than jumping a tile at a time.
+            const auto centerCameraOnHero = [&]() {
+                if ( !heroCameraFollow ) {
+                    heroCameraFollow = true;
+                    heroCameraX = viewCenter.x;
+                    heroCameraY = viewCenter.y;
+                    heroCameraLast = std::chrono::steady_clock::now();
+                    panVelocityX = panVelocityY = 0.0; // no coasting pan fighting the follow
+                }
+            };
+
+            // The hero's tile, and the camera if it is following it, after a step lands.
+            const auto finishStep = [&]() {
+                occupied.erase( TileCoord{ heroRow, heroCol } );
+                heroRow = heroStepTo.row;
+                heroCol = heroStepTo.col;
+                occupied.insert( TileCoord{ heroRow, heroCol } );
+                // A new tile can mean new terrain music (heroes4.exe FUN_004D7800).
+                playTerrainMusic( heroTerrainType() );
+                // ... and other objects in earshot (FUN_005039F0).
+                updateAmbientSounds();
+                heroPixelX = 0;
+                heroPixelY = 0;
+                heroStepProgress = 0;
+                // The arrows the hero has walked past are gone; the rest of the path stays lit.
+                buildArrowScene( pendingPath );
+                // The follow camera, started with the walk, keeps the hero centred from here; a
+                // player who panned away during the walk is not pulled back on every tile.
+            };
+
+            // When the next step is into a visitable object it is not walked: the journey ends in
+            // front of the entrance, facing it; a town then opens once the hero stands (townToOpen).
+            const auto enterObjectIfNext = [&]() {
+                if ( pendingPath.empty() )
+                    return false;
+                const auto visitable = visitableAt.find( pendingPath.front() );
+                if ( visitable == visitableAt.end() )
+                    return false;
+                heroFacing = facingOf( pendingPath.front().row - heroRow, pendingPath.front().col - heroCol );
+                townToOpen = visitables[visitable->second].town;
+                pendingPath.clear();
+                buildArrowScene( pendingPath );
+                pickUpMaterial( visitable->second );
+                return true;
+            };
+
+            // No actor art for this hero (a random hero the map never resolved): the coloured
+            // marker just hops from tile to tile.
+            if ( heroModel == nullptr ) {
+                if ( enterObjectIfNext() )
+                    return true;
+                if ( stopRequested ) {
+                    stopRequested = false;
+                    if ( !pendingPath.empty() ) {
+                        shownPath = pendingPath;
+                        shownDestination = shownPath.back();
+                        pendingPath.clear();
+                        buildArrowScene( shownPath );
+                        return true;
+                    }
+                }
+                if ( pendingPath.empty() || nowMs - heroPhaseStart < static_cast<uint32_t>( tileWalkMs ) )
+                    return false;
+                heroPhaseStart = nowMs;
+                heroStepTo = pendingPath.front();
+                pendingPath.pop_front();
+                finishStep();
+                centerCameraOnHero(); // no walk phases to start the follow from: every hop does
+                return true;
+            }
+
+            // Switches to another action group, keeping the facing. A group an actor does not have
+            // (not every actor has prewalk/postwalk) leaves the model alone and is reported missing
+            // so the state machine can skip that phase.
+            const auto useGroup = [&]( const char * action ) {
+                const AdvObject::Model * next = heroModelFor( action, heroFacing );
+                if ( next != nullptr )
+                    heroModel = next;
+                return next != nullptr;
+            };
+
+            // Honours a stop request: what is left of the walk becomes the shown path, arrows and
+            // all, waiting for the click on its destination that sends the hero on.
+            const auto haltIfRequested = [&]() {
+                if ( !stopRequested )
+                    return;
+                stopRequested = false;
+                if ( pendingPath.empty() )
+                    return;
+                shownPath = pendingPath;
+                shownDestination = shownPath.back();
+                pendingPath.clear();
+                buildArrowScene( shownPath );
+            };
+
+            const auto beginStep = [&]() {
+                heroStepTo = pendingPath.front();
+                pendingPath.pop_front();
+                heroFacing = facingOf( heroStepTo.row - heroRow, heroStepTo.col - heroCol );
+                useGroup( "walk" );
+                // A step straight after another starts where that one ended exactly, not at this
+                // frame, so no time is lost at tile boundaries and the pace stays even; the walk
+                // cycle carries on across the steps of one move.
+                if ( heroPhase == HeroPhase::Walk ) {
+                    heroPhaseStart += static_cast<uint32_t>( tileWalkMs );
+                }
+                else {
+                    heroPhaseStart = nowMs;
+                    heroWalkCycleStart = nowMs;
+                }
+                heroPhase = HeroPhase::Walk;
+                heroStepProgress = 0;
+            };
+
+            switch ( heroPhase ) {
+            case HeroPhase::Stand: {
+                if ( stopRequested && !pendingPath.empty() ) {
+                    haltIfRequested();
+                    return true;
+                }
+                if ( pendingPath.empty() )
+                    return false;
+                if ( enterObjectIfNext() ) { // already in front of the gate
+                    useGroup( "wait" );
+                    return true;
+                }
+                // The camera starts gliding to the hero as soon as movement starts, and follows it
+                // for the whole walk (followHero).
+                centerCameraOnHero();
+                // Face the first step before the legs start: prewalk is the hero rising out of its
+                // standing pose, so it is played in the direction it is about to walk.
+                heroFacing = facingOf( pendingPath.front().row - heroRow, pendingPath.front().col - heroCol );
+                heroPhaseStart = nowMs;
+                if ( useGroup( "prewalk" ) ) {
+                    heroPhase = HeroPhase::PreWalk;
+                    heroFrame = 0;
+                }
+                else {
+                    beginStep();
+                }
+                return true;
+            }
+            case HeroPhase::PreWalk:
+            case HeroPhase::PostWalk: {
+                // A one-shot sequence: its frames are played once, driven off the phase's own start
+                // rather than the map clock, and then the next phase begins.
+                const int32_t frameCount = std::max( 1, heroModel->frameCount() );
+                const int32_t index = static_cast<int32_t>( nowMs - heroPhaseStart ) / heroFrameMs;
+                if ( index < frameCount ) {
+                    if ( index == heroFrame )
+                        return false;
+                    heroFrame = index;
+                    return true;
+                }
+                if ( heroPhase == HeroPhase::PreWalk ) {
+                    haltIfRequested();
+                    enterObjectIfNext();
+                    if ( pendingPath.empty() ) { // the destination was cancelled mid-turn, or a click stopped it
+                        heroPhase = HeroPhase::Stand;
+                        heroFrame = -1;
+                        useGroup( "wait" );
+                        return true;
+                    }
+                    beginStep();
+                    return true;
+                }
+                heroPhase = HeroPhase::Stand;
+                heroFrame = -1;
+                useGroup( "wait" );
+                return true;
+            }
+            case HeroPhase::Walk: {
+                const int32_t elapsed = static_cast<int32_t>( nowMs - heroPhaseStart );
+                const int32_t progress = std::min( 1000, elapsed * 1000 / tileWalkMs );
+                // The walk cycle runs on the clock at the fixed animation speed, independent of how
+                // fast the option moves the army, and carries on across tiles so a path of several
+                // steps is one continuous gait.
+                const int32_t frameCount = std::max( 1, heroModel->frameCount() );
+                const int32_t frame = static_cast<int32_t>( ( nowMs - heroWalkCycleStart ) / static_cast<uint32_t>( heroFrameMs ) % static_cast<uint32_t>( frameCount ) );
+                // The tile's top vertex moves by half a tile on each axis per step.
+                const engine4heroes::Point from = tileTopPixel( heroRow, heroCol );
+                const engine4heroes::Point to = tileTopPixel( heroStepTo.row, heroStepTo.col );
+                const int32_t pixelX = ( to.x - from.x ) * progress / 1000;
+                const int32_t pixelY = ( to.y - from.y ) * progress / 1000;
+                const bool changed = pixelX != heroPixelX || pixelY != heroPixelY || frame != heroFrame;
+                heroPixelX = pixelX;
+                heroPixelY = pixelY;
+                heroStepProgress = progress;
+                heroFrame = frame;
+                if ( progress < 1000 )
+                    return changed;
+
+                finishStep();
+                haltIfRequested(); // a click stops the hero on the tile it has just reached
+                enterObjectIfNext();
+                if ( !pendingPath.empty() ) {
+                    beginStep();
+                    return true;
+                }
+                heroPhaseStart = nowMs;
+                if ( useGroup( "postwalk" ) ) {
+                    heroPhase = HeroPhase::PostWalk;
+                    heroFrame = 0;
+                }
+                else {
+                    heroPhase = HeroPhase::Stand;
+                    heroFrame = -1;
+                    useGroup( "wait" );
+                }
+                return true;
+            }
+            }
+            return false;
+        };
+
+        // The follow camera: while the hero walks, the view eases towards where the hero is drawn
+        // - its tile plus the slide towards the next one - every frame, so it moves as smoothly as
+        // the hero instead of jumping a tile at a time. It trails slightly at walking speed and
+        // settles on the hero once it stands. Wall-clock time, so the frame rate does not change it.
+        const auto followHero = [&]( bool & cameraMoved ) {
+            if ( !heroCameraFollow )
+                return;
+            const auto clockNow = std::chrono::steady_clock::now();
+            const double seconds = std::min( std::chrono::duration<double>( clockNow - heroCameraLast ).count(), 0.1 );
+            heroCameraLast = clockNow;
+
+            const engine4heroes::Point previousCenter = viewCenter;
+            const engine4heroes::Point heroTile = tileTopPixel( heroRow, heroCol );
+            viewCenter = { heroTile.x + heroPixelX, heroTile.y + heroPixelY };
+            clampView(); // aim at where the camera may actually go
+            const double targetX = viewCenter.x;
+            const double targetY = viewCenter.y;
+            const double blend = 1.0 - std::exp( -seconds / heroFollowTime );
+            heroCameraX += ( targetX - heroCameraX ) * blend;
+            heroCameraY += ( targetY - heroCameraY ) * blend;
+
+            const bool heroStill = pendingPath.empty() && heroPhase != HeroPhase::Walk;
+            if ( heroStill && std::abs( targetX - heroCameraX ) < 0.5 && std::abs( targetY - heroCameraY ) < 0.5 ) {
+                heroCameraX = targetX;
+                heroCameraY = targetY;
+                heroCameraFollow = false;
+            }
+            viewCenter = { static_cast<int32_t>( std::lround( heroCameraX ) ), static_cast<int32_t>( std::lround( heroCameraY ) ) };
+            clampView();
+            cameraMoved = cameraMoved || viewCenter != previousCenter;
+        };
+
+        // Moves the hero on and lets the camera follow it. Returns true when anything about the
+        // hero changed; `cameraMoved` is set when the view moved, which needs the terrain re-rendered.
+        const auto advanceHero = [&]( const uint32_t nowMs, bool & cameraMoved ) -> bool {
+            const bool changed = stepHero( nowMs );
+            followHero( cameraMoved );
+            return changed;
+        };
+
+        // Converts a region of frameSurface into the display.
+        const auto present = [&]( const TerrainRaster::ClipRect & r ) {
+            uint32_t * out = display.image();
+            for ( int32_t y = r.top; y < r.bottom; ++y ) {
+                const size_t row = static_cast<size_t>( y ) * static_cast<size_t>( frameSurface.width );
+                uint32_t * outRow = out + static_cast<size_t>( viewport.y + y ) * static_cast<size_t>( display.width() ) + viewport.x;
+                for ( int32_t x = r.left; x < r.right; ++x )
+                    outRow[x] = TerrainRaster::rgb565ToImagePixel( frameSurface.pixels[row + static_cast<size_t>( x )] );
+            }
+        };
+
+        // Debug FPS counter, toggled with F11 (ours, not the original's): presented frames in the
+        // last second, the current frame cap, and the average time a tick spent drawing. It is
+        // drawn on top of the map's top-left corner as part of whatever present covers it, so it
+        // does not cost a present of its own. Remembered for the rest of the run.
+        static bool fpsVisible = false;
+        std::string fpsLabel = "FPS: ...";
+        bool fpsLabelChanged = true;
+        int32_t fpsFrames = 0;
+        double fpsWorkSeconds = 0.0;
+        auto fpsWindowStart = std::chrono::steady_clock::now();
+        const auto fpsBox = [&]() {
+            const engine4heroes::Text text{ fpsLabel, { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::WHITE } };
+            return engine4heroes::Rect{ viewport.x + 6, viewport.y + 6, text.width() + 12, text.height() + 8 };
+        };
+        const auto drawFps = [&]() {
+            const engine4heroes::Rect box = fpsBox();
+            engine4heroes::Image backing( box.width, box.height );
+            backing.fill( 0xFF000000u );
+            engine4heroes::Blit( backing, display, box.x, box.y );
+            const engine4heroes::Text text{ fpsLabel, { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::WHITE } };
+            text.draw( box.x + 6, box.y + 5, display );
+            fpsLabelChanged = false;
+            return box;
+        };
+
+        // Whole view: terrain copy, every object, the hero, then present.
+        const auto compose = [&]( const uint32_t timeMs ) {
+            frameSurface = terrainSurface;
+            // The path arrows are part of objectScene (ADVENTURE_MAP.md 43k) and the hero is
+            // sorted in with it (43m).
+            ObjectRenderer::render( frameSurface, objectScene, camera, sceneTime( timeMs ), { 0, 0, frameSurface.width, frameSurface.height }, heroEntries() );
+            drawMapBorder( frameSurface, camera, { 0, 0, frameSurface.width, frameSurface.height } );
+            present( { 0, 0, frameSurface.width, frameSurface.height } );
+            drawHero();
+            drawFloatingText();
+            drawFramePieces( viewport );
+            drawMinimap();
+            if ( fpsVisible )
+                drawFps();
+            display.render();
+        };
+
+        // Only the rectangles of objects whose animation frame changed (the game invalidates just
+        // those, FUN_00782350): per rectangle, restore terrain, redraw every object overlapping it
+        // in painter's order, present that area.
+        std::vector<TerrainRaster::ClipRect> dirty;
+        const auto composeChanged = [&]( const uint32_t fromMs, const uint32_t toMs, const bool presentFrame ) {
+            if ( !showAnimations )
+                return;
+            dirty.clear();
+            objectScene.changedRects( camera, frameSurface.width, frameSurface.height, fromMs, toMs, dirty );
+            if ( dirty.empty() )
+                return;
+            const std::vector<ObjectRenderer::Entry> hero = heroEntries();
+            TerrainRaster::ClipRect united = dirty.front();
+            for ( const TerrainRaster::ClipRect & r : dirty ) {
+                for ( int32_t y = r.top; y < r.bottom; ++y ) {
+                    const size_t row = static_cast<size_t>( y ) * static_cast<size_t>( frameSurface.width );
+                    std::copy_n( terrainSurface.pixels.data() + row + r.left, r.right - r.left, frameSurface.pixels.data() + row + r.left );
+                }
+                // The hero is culled and clipped like any other entry (43l, 43m).
+                ObjectRenderer::render( frameSurface, objectScene, camera, toMs, r, hero );
+                drawMapBorder( frameSurface, camera, r );
+                present( r );
+                united = { std::min( united.left, r.left ), std::min( united.top, r.top ), std::max( united.right, r.right ), std::max( united.bottom, r.bottom ) };
+                drawFramePieces( { viewport.x + r.left, viewport.y + r.top, r.right - r.left, r.bottom - r.top } );
+            }
+            // The counter goes back on top when a changed object overlapped it.
+            if ( fpsVisible && presentFrame ) {
+                const engine4heroes::Rect box = fpsBox();
+                const bool overlaps = viewport.x + united.left < box.x + box.width && box.x < viewport.x + united.right
+                                      && viewport.y + united.top < box.y + box.height && box.y < viewport.y + united.bottom;
+                if ( overlaps || fpsLabelChanged ) {
+                    drawFps();
+                    united = { std::min( united.left, box.x - viewport.x ), std::min( united.top, box.y - viewport.y ),
+                               std::max( united.right, box.x + box.width - viewport.x ), std::max( united.bottom, box.y + box.height - viewport.y ) };
+                }
+            }
+            // One present per tick: its cost barely depends on the area.
+            if ( presentFrame )
+                display.render( engine4heroes::Rect{ viewport.x + united.left, viewport.y + united.top, united.right - united.left, united.bottom - united.top } );
+        };
+
+        const auto redraw = [&]() {
+            renderTerrain();
+            lastAnimationTime = animationClock();
+            compose( lastAnimationTime );
+        };
+        std::function<void()> updateMenuBackground;
+        if ( showAnimations ) {
+            updateMenuBackground = [&]() {
+                const uint32_t now = animationClock();
+                composeChanged( lastAnimationTime, now, false );
+                lastAnimationTime = now;
+            };
+        }
+
+        // Mouse panning uses the outer 20 pixels of the physical window on all four sides,
+        // including the top and bottom of the right-hand UI pane.
+        constexpr int32_t horizontalBand = 20;
+        constexpr int32_t verticalBand = 20;
+        const int32_t rightBandStart = display.width() - horizontalBand;
+        const int32_t bottomBandStart = display.height() - verticalBand;
+        const auto inScrollBand = [&]( const engine4heroes::Point & p ) {
+            if ( p.x < 0 || p.x >= display.width() || p.y < 0 || p.y >= display.height() )
+                return false;
+            return p.x < horizontalBand || p.x >= rightBandStart || p.y < verticalBand || p.y >= bottomBandStart;
+        };
+
+        // Pan direction this frame, as -1/0/1 per axis: held arrow keys, or the mouse over the
+        // decorative border - which is also where the arrow cursor shows.
+        struct PanIntent
+        {
+            engine4heroes::Point step;
+            bool fromFrame;
+        };
+        const auto panDirection = [&]() {
+            PanIntent pan{ { 0, 0 }, false };
+            const Uint8 * keys = SDL_GetKeyboardState( nullptr );
+            if ( keys[SDL_SCANCODE_LEFT] )
+                --pan.step.x;
+            if ( keys[SDL_SCANCODE_RIGHT] )
+                ++pan.step.x;
+            if ( keys[SDL_SCANCODE_UP] )
+                --pan.step.y;
+            if ( keys[SDL_SCANCODE_DOWN] )
+                ++pan.step.y;
+            if ( pan.step.x == 0 && pan.step.y == 0 && SDL_GetMouseFocus() != nullptr && inScrollBand( events.getMouseCursorPos() ) ) {
+                const engine4heroes::Point & mouse = events.getMouseCursorPos();
+                pan.fromFrame = true;
+                if ( mouse.x < horizontalBand )
+                    --pan.step.x;
+                else if ( mouse.x >= rightBandStart )
+                    ++pan.step.x;
+                if ( mouse.y < verticalBand )
+                    --pan.step.y;
+                else if ( mouse.y >= bottomBandStart )
+                    ++pan.step.y;
+            }
+            return pan;
+        };
+
+        // Edge scrolling starts at keyboard speed on the band's inner pixel and rises linearly
+        // to twice that speed on the outermost screen pixel.
+        const auto framePanSpeed = [&]( const int32_t position, const int32_t bandStart, const int32_t bandEnd, const int32_t direction ) {
+            if ( direction < 0 )
+                return panSpeed + panSpeed * ( bandEnd - 1 - position ) / std::max( 1, bandEnd - bandStart - 1 );
+            if ( direction > 0 )
+                return panSpeed + panSpeed * ( position - bandStart ) / std::max( 1, bandEnd - bandStart - 1 );
+            return panSpeed;
+        };
+
+        // The scroll arrow over the border, the horse over a tile the hero can reach, the pointer
+        // anywhere else. `shownCursor` is 0..8 for a scroll arrow, -1 for the pointer and -3 for
+        // the horse; -2 only until the first update.
+        constexpr int32_t cursorPointer = -1;
+        constexpr int32_t cursorMove = -3;
+        constexpr int32_t cursorActivate = -4; // the rearing horse: the path ends by visiting an object
+        int32_t shownCursor = -2;
+        const auto updateCursor = [&]( const engine4heroes::Point & step ) {
+            const bool overBorder = SDL_GetMouseFocus() != nullptr && inScrollBand( events.getMouseCursorPos() );
+            int32_t wanted = cursorPointer;
+            if ( overBorder && scrollCursors.valid() && ( step.x != 0 || step.y != 0 ) )
+                wanted = ( step.y + 1 ) * 3 + ( step.x + 1 );
+            else if ( activateCursor.valid() && !hoverPath.empty() && visitableAt.count( hoverTile ) != 0 )
+                wanted = cursorActivate;
+            else if ( moveCursor.valid() && !hoverPath.empty() )
+                wanted = cursorMove;
+            if ( wanted == shownCursor )
+                return;
+            shownCursor = wanted;
+            if ( wanted == cursorMove || wanted == cursorActivate ) {
+                // ❓ Movement points are not implemented, so every journey is "this turn" and the
+                // horse never carries a turn count yet.
+                const MoveCursor & cursor = wanted == cursorMove ? moveCursor : activateCursor;
+                const engine4heroes::Sprite * horse = cursor.forTurns( 1 );
+                if ( horse != nullptr ) {
+                    Cursor::Get().setCustomImage( *horse, { cursor.hotspot.x - horse->x(), cursor.hotspot.y - horse->y() } );
+                    return;
+                }
+            }
+            else if ( wanted >= 0 && scrollCursors.arrow[static_cast<size_t>( wanted )] != nullptr ) {
+                const engine4heroes::Sprite & arrow = *scrollCursors.arrow[static_cast<size_t>( wanted )];
+                const engine4heroes::Point & hotspot = scrollCursors.hotspot[static_cast<size_t>( wanted )];
+                Cursor::Get().setCustomImage( arrow, { hotspot.x - arrow.x(), hotspot.y - arrow.y() } );
+                return;
+            }
+            Cursor::Get().SetThemes( Cursor::POINTER, true );
+        };
+
+        drawFrame(); // static: later redraws only touch the viewport
+        int hoveredMenuButton = -1;
+        int pressedMenuButton = -1;
+        drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+        redraw();
+        // Diagnostic capture (Game::setAdventureCapture, engine4heroes.cpp --shot-map): scroll
+        // straight into one corner of the map, run the animation ticks the idle handler would,
+        // save the screen and leave - so the map edge, the map frame and the objects standing on
+        // the boundary rows can be checked without driving the window by hand.
+        if ( !capturePath.empty() ) {
+            // "tile:<row>,<col>" centres the view on that one-based tile; otherwise "left"/"right"
+            // and "top"/"bottom" pull the view to that edge, an axis the name does not mention is
+            // centred (so "top" alone is the middle of the top edge), and a trailing percentage
+            // moves along the free axis, e.g. "top:25" is a quarter of the way across.
+            const int32_t far_ = std::numeric_limits<int32_t>::max() / 4;
+            const size_t colon = captureCorner.find( ':' );
+            const std::string name = captureCorner.substr( 0, colon );
+            if ( name == "path" && colon != std::string::npos ) {
+                // "path:<row>,<col>": centres on the hero and lays the movement arrows along the
+                // path it would take to that one-based tile - the arrows without a mouse.
+                const char * spec = captureCorner.c_str() + colon + 1;
+                const char * comma = std::strchr( spec, ',' );
+                const TileCoord target{ std::atoi( spec ), comma != nullptr ? std::atoi( comma + 1 ) : 1 };
+                const std::vector<TileCoord> path = planPath( target );
+                shownPath.assign( path.begin(), path.end() );
+                shownDestination = target;
+                buildArrowScene( shownPath );
+                std::cout << "path from " << heroRow << "," << heroCol << " to " << target.row << "," << target.col << ": " << path.size() << " tiles, "
+                          << arrowScene.entries.size() << " arrows:";
+                for ( const TileCoord & step : path )
+                    std::cout << " " << step.row << "," << step.col;
+                std::cout << std::endl;
+                viewCenter = tileTopPixel( heroRow, heroCol );
+            }
+            else if ( name == "walk" && colon != std::string::npos ) {
+                // "walk:<row>,<col>:<ms>": sends the hero towards that tile, clicks after <ms> of
+                // simulated time, runs the hero until it stands and reports where it stopped and
+                // what is left of the path - the stop-on-click without a mouse.
+                const char * spec = captureCorner.c_str() + colon + 1;
+                const char * comma = std::strchr( spec, ',' );
+                const char * msSpec = std::strchr( spec, ':' );
+                const TileCoord target{ std::atoi( spec ), comma != nullptr ? std::atoi( comma + 1 ) : 1 };
+                const uint32_t clickAt = msSpec != nullptr ? static_cast<uint32_t>( std::atoi( msSpec + 1 ) ) : 0;
+                const std::vector<TileCoord> path = planPath( target );
+                pendingPath.assign( path.begin(), path.end() );
+                buildArrowScene( pendingPath );
+                bool cameraMoved = false;
+                uint32_t t = 0;
+                for ( ; t < 60000; t += 20 ) {
+                    if ( t == clickAt )
+                        stopRequested = true;
+                    advanceHero( t, cameraMoved );
+                    // Stood still with nothing left to walk: stopped by the click, or arrived.
+                    if ( t > 0 && heroPhase == HeroPhase::Stand && pendingPath.empty() && ( t > clickAt || shownPath.empty() ) )
+                        break;
+                }
+                std::cout << "walk to " << target.row << "," << target.col << " (" << path.size() << " tiles), click at " << clickAt << " ms: stopped on "
+                          << heroRow << "," << heroCol << " at " << t << " ms, " << shownPath.size() << " tiles left, destination "
+                          << shownDestination.row << "," << shownDestination.col << ", " << arrowScene.entries.size() << " arrows, army speed "
+                          << Configuration::instance().armySpeedPercent() << "% (position " << Configuration::instance().getArmySpeed() << ") = " << heroFrameMs << " ms a frame, " << tileWalkMs << " ms a tile" << std::endl;
+                viewCenter = tileTopPixel( heroRow, heroCol );
+            }
+            else if ( name == "tile" && colon != std::string::npos ) {
+                const char * spec = captureCorner.c_str() + colon + 1;
+                const char * comma = std::strchr( spec, ',' );
+                viewCenter = tileTopPixel( std::atoi( spec ), comma != nullptr ? std::atoi( comma + 1 ) : 1 );
+            }
+            else {
+                const int32_t percent = colon == std::string::npos ? 50 : std::atoi( captureCorner.c_str() + colon + 1 );
+                const auto along = [percent]( const int32_t from, const int32_t to ) { return from + ( to - from ) * percent / 100; };
+                viewCenter.x = name.find( "left" ) != std::string::npos    ? -far_
+                               : name.find( "right" ) != std::string::npos ? far_
+                                                                           : along( mapLeft, mapRight );
+                viewCenter.y = name.rfind( "top", 0 ) == 0      ? -far_
+                               : name.rfind( "bottom", 0 ) == 0 ? far_
+                                                                : along( borderTop, bottomLimit );
+            }
+            clampView();
+            // At time 0, not the wall clock redraw() uses: the ticks below count from 0, and how
+            // long the map took to load must not decide which animation frame is captured (it
+            // did - reopening a map in the same process caught a different frame).
+            renderTerrain();
+            lastAnimationTime = 0;
+            compose( 0 );
+            const uint32_t captureTime = static_cast<uint32_t>( captureTicks ) * 20;
+            for ( int32_t i = 0; i < captureTicks; ++i )
+                composeChanged( static_cast<uint32_t>( i ) * 20, static_cast<uint32_t>( i + 1 ) * 20, true );
+            engine4heroes::save( display, capturePath );
+
+            // "Does the per-rectangle animation repaint leave damage?" After the ticks, the view
+            // must be exactly what a full redraw at the same moment gives. Pixels that differ were
+            // erased and not redrawn (a hero or shadow cut away) or drawn twice (a darkened
+            // shadow) - ADVENTURE_MAP.md 43l.
+            if ( captureTicks > 0 ) {
+                const TerrainRaster::Surface incremental = frameSurface;
+                compose( captureTime );
+                int32_t differ = 0;
+                TerrainRaster::ClipRect box{ frameSurface.width, frameSurface.height, 0, 0 };
+                for ( int32_t y = 0; y < frameSurface.height; ++y ) {
+                    for ( int32_t x = 0; x < frameSurface.width; ++x ) {
+                        const size_t i = static_cast<size_t>( y ) * static_cast<size_t>( frameSurface.width ) + static_cast<size_t>( x );
+                        if ( incremental.pixels[i] == frameSurface.pixels[i] )
+                            continue;
+                        ++differ;
+                        box = { std::min( box.left, x ), std::min( box.top, y ), std::max( box.right, x + 1 ), std::max( box.bottom, y + 1 ) };
+                    }
+                }
+                std::cout << "  incremental repaint vs full redraw: " << differ << " pixels differ";
+                if ( differ > 0 )
+                    std::cout << " in " << box.left << "," << box.top << ".." << box.right << "," << box.bottom;
+                std::cout << std::endl;
+            }
+
+            // "Are objects being cut?", measured rather than eyeballed. The objects are drawn
+            // twice on two different backgrounds: a pixel that comes out the same in both is a
+            // fully OPAQUE object pixel, and every such pixel must survive into the finished
+            // frame. Ones that do not were painted over - by the map frame, which is drawn
+            // topmost, or (if they came out pure black) swallowed by the map-edge cut.
+            TerrainRaster::Surface onMagenta, onGreen;
+            onMagenta.resize( frameSurface.width, frameSurface.height );
+            onGreen.resize( frameSurface.width, frameSurface.height );
+            const uint16_t magenta = TerrainRaster::toRgb565( 255, 0, 255 );
+            std::fill( onMagenta.pixels.begin(), onMagenta.pixels.end(), magenta );
+            std::fill( onGreen.pixels.begin(), onGreen.pixels.end(), TerrainRaster::toRgb565( 0, 255, 0 ) );
+            ObjectRenderer::render( onMagenta, objectScene, camera, captureTime );
+            ObjectRenderer::render( onGreen, objectScene, camera, captureTime );
+            int32_t overpainted = 0, blackened = 0, top = frameSurface.height, bottom = 0;
+            for ( int32_t y = 0; y < frameSurface.height; ++y ) {
+                for ( int32_t x = 0; x < frameSurface.width; ++x ) {
+                    const size_t i = static_cast<size_t>( y ) * static_cast<size_t>( frameSurface.width ) + static_cast<size_t>( x );
+                    if ( onMagenta.pixels[i] != onGreen.pixels[i] || onMagenta.pixels[i] == magenta || frameSurface.pixels[i] == onMagenta.pixels[i] )
+                        continue;
+                    ++overpainted;
+                    if ( frameSurface.pixels[i] == 0 ) {
+                        ++blackened;
+                        top = std::min( top, y );
+                        bottom = std::max( bottom, y );
+                    }
+                    frameSurface.pixels[i] = TerrainRaster::toRgb565( 255, 0, 0 );
+                }
+            }
+            std::cout << "Saved " << captureCorner << " corner (" << captureTicks << " animation ticks) to " << capturePath << "\n  opaque object pixels overpainted: "
+                      << overpainted << ", of them left pure black (cut by the map edge): " << blackened;
+            if ( blackened > 0 )
+                std::cout << " in surface rows " << top << ".." << bottom;
+            std::cout << std::endl;
+            // The same frame with every overpainted object pixel in red, to see what was lost.
+            present( { 0, 0, frameSurface.width, frameSurface.height } );
+            drawFramePieces( viewport );
+            engine4heroes::save( display, capturePath.substr( 0, capturePath.rfind( '.' ) ) + ".marked.bmp" );
+            // The object layer alone on magenta: what the renderer actually produced, so a shape
+            // that looks cut in the finished frame can be checked against it.
+            frameSurface = onMagenta;
+            present( { 0, 0, frameSurface.width, frameSurface.height } );
+            engine4heroes::save( display, capturePath.substr( 0, capturePath.rfind( '.' ) ) + ".objects.bmp" );
+            capturePath.clear();
+            return -1;
+        }
+
+        auto lastFrame = std::chrono::steady_clock::now();
+        auto nextFrame = lastFrame + frameInterval;
+        auto lastRateCheck = lastFrame;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) )
+                return -1;
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_F11 ) ) {
+                fpsVisible = !fpsVisible;
+                fpsLabel = "FPS: ...";
+                fpsFrames = 0;
+                fpsWorkSeconds = 0.0;
+                fpsWindowStart = std::chrono::steady_clock::now();
+                // Showing it draws it on the next tick; hiding it needs the map under it back.
+                fpsLabelChanged = fpsVisible;
+                if ( !fpsVisible )
+                    redraw();
+            }
+
+            // The archive's second and third frames are hover and pressed art.
+            int nextHoveredMenuButton = -1;
+            int nextPressedMenuButton = -1;
+            if ( SDL_GetMouseFocus() != nullptr ) {
+                const engine4heroes::Point pointer = events.getMouseCursorPos();
+                for ( size_t i = 0; i < menuButtons.size(); ++i ) {
+                    if ( !menuButtons[i].disabled && ( menuButtons[i].hit & pointer ) ) {
+                        nextHoveredMenuButton = static_cast<int>( i );
+                        if ( events.isMouseLeftButtonPressedAndHeldInArea( menuButtons[i].hit ) )
+                            nextPressedMenuButton = static_cast<int>( i );
+                        break;
+                    }
+                }
+            }
+            if ( nextHoveredMenuButton != hoveredMenuButton || nextPressedMenuButton != pressedMenuButton ) {
+                hoveredMenuButton = nextHoveredMenuButton;
+                pressedMenuButton = nextPressedMenuButton;
+                drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                display.render( menuStrip );
+            }
+
+            // Presentation is capped at 60 FPS or the monitor's refresh rate; movement and
+            // animation use elapsed wall-clock time, so changing the cap does not change their speed.
+            const auto frameNow = std::chrono::steady_clock::now();
+            if ( frameNow - lastRateCheck >= std::chrono::seconds( 1 ) ) {
+                lastRateCheck = frameNow;
+                frameInterval = wantedFrameInterval();
+            }
+            if ( frameNow >= nextFrame ) {
+                const double elapsedSeconds = std::min( std::chrono::duration<double>( frameNow - lastFrame ).count(), 0.1 );
+                lastFrame = frameNow;
+                if ( configuration.isVSyncEnabled() && configuration.isHighFpsEnabled() ) {
+                    // The cap equals the refresh rate, so the vsync'd present paces the loop: waking
+                    // a little early keeps our timer from beating against the refresh and skipping
+                    // every other one.
+                    nextFrame = frameNow + frameInterval * 0.9;
+                }
+                else {
+                    nextFrame += frameInterval;
+                    if ( nextFrame <= frameNow )
+                        nextFrame = frameNow + frameInterval;
+                }
+                const uint32_t now = animationClock();
+                bool viewMoved = false;
+
+                // Left-button dragging, on the map and on the mini-map. The held state comes from
+                // SDL directly, because LocalEvent only reports the press and release events, not
+                // "still held" - the same reason panDirection() reads the arrow keys from
+                // SDL_GetKeyboardState. On the map the view follows the cursor (so the camera moves
+                // against it); on the mini-map the view centres wherever the cursor is, from the
+                // press onwards. Edge scrolling is suppressed while a drag is in progress so the
+                // two cannot fight, and a drag that actually moved swallows the click that ends it
+                // so the hero does not walk off to wherever the drag finished.
+                const bool leftHeld
+                    = SDL_GetMouseFocus() != nullptr && ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_LEFT ) ) != 0;
+                const engine4heroes::Point mouseNow = events.getMouseCursorPos();
+                if ( leftHeld && !dragging ) {
+                    const bool onMinimap = minimapBox.width > 0 && ( minimapBox & mouseNow );
+                    if ( onMinimap || ( viewport & mouseNow ) ) {
+                        dragging = true;
+                        dragOnMinimap = onMinimap;
+                        dragFrom = mouseNow;
+                        dragMoved = false;
+                    }
+                }
+                else if ( !leftHeld ) {
+                    dragging = false;
+                }
+                if ( dragging ) {
+                    const engine4heroes::Point before = viewCenter;
+                    if ( dragOnMinimap ) {
+                        centreOnMinimap( mouseNow );
+                        dragMoved = true; // the press alone has already moved the view
+                    }
+                    else if ( mouseNow.x != dragFrom.x || mouseNow.y != dragFrom.y ) {
+                        viewCenter.x -= mouseNow.x - dragFrom.x;
+                        viewCenter.y -= mouseNow.y - dragFrom.y;
+                        clampView();
+                        dragFrom = mouseNow;
+                        dragMoved = true;
+                    }
+                    viewMoved = viewCenter.x != before.x || viewCenter.y != before.y;
+                }
+
+                const PanIntent pan = dragging ? PanIntent{ { 0, 0 }, false } : panDirection();
+                // Pan time is advanced in whole frame intervals while the loop keeps to schedule,
+                // so a steady pan moves the same distance every frame: the loop's 1 ms sleep
+                // granularity otherwise shows up as visible stutter.
+                // The remainder is carried over, so the average speed stays exact.
+                const double frameSeconds = frameInterval.count();
+                panTimeDebt = std::min( panTimeDebt + elapsedSeconds, 0.1 );
+                const double panSeconds = std::round( panTimeDebt / frameSeconds ) * frameSeconds;
+                panTimeDebt -= panSeconds;
+                // The player taking the camera ends the follow for the rest of this walk (a plain
+                // click, which also starts a drag, does not).
+                if ( ( dragging && dragMoved ) || pan.step.x != 0 || pan.step.y != 0 )
+                    heroCameraFollow = false;
+                if ( dragging ) {
+                    // The drag owns the camera; any coasting from before it stops dead.
+                    panVelocityX = panVelocityY = 0.0;
+                }
+                {
+                    const int32_t speedX = pan.fromFrame ? framePanSpeed( mouseNow.x, pan.step.x < 0 ? 0 : rightBandStart,
+                                                                          pan.step.x < 0 ? horizontalBand : display.width(), pan.step.x )
+                                                         : panSpeed;
+                    const int32_t speedY = pan.fromFrame ? framePanSpeed( mouseNow.y, pan.step.y < 0 ? 0 : bottomBandStart,
+                                                                          pan.step.y < 0 ? verticalBand : display.height(), pan.step.y )
+                                                         : panSpeed;
+                    // Frame-rate independent exponential approach to the wanted velocity.
+                    const auto ease = [panSeconds]( double & velocity, const double target ) {
+                        const bool speedingUp = target != 0.0 && ( velocity == 0.0 || ( target > 0.0 ) == ( velocity > 0.0 ) ) && std::abs( target ) >= std::abs( velocity );
+                        const double tau = speedingUp ? panAccelerateTime : panDecelerateTime;
+                        velocity += ( target - velocity ) * ( 1.0 - std::exp( -panSeconds / tau ) );
+                        if ( target == 0.0 && std::abs( velocity ) < panRestSpeed )
+                            velocity = 0.0;
+                    };
+                    ease( panVelocityX, static_cast<double>( pan.step.x ) * speedX );
+                    ease( panVelocityY, static_cast<double>( pan.step.y ) * speedY );
+                }
+                if ( panVelocityX != 0.0 || panVelocityY != 0.0 ) {
+                    const engine4heroes::Point before = viewCenter;
+                    if ( panVelocityX == 0.0 ) panFractionX = 0.0;
+                    if ( panVelocityY == 0.0 ) panFractionY = 0.0;
+                    panFractionX += panVelocityX * panSeconds;
+                    panFractionY += panVelocityY * panSeconds;
+                    const int32_t moveX = static_cast<int32_t>( std::lround( panFractionX ) );
+                    const int32_t moveY = static_cast<int32_t>( std::lround( panFractionY ) );
+                    panFractionX -= moveX;
+                    panFractionY -= moveY;
+                    viewCenter.x += moveX;
+                    viewCenter.y += moveY;
+                    clampView();
+                    // Against the camera limit the pan stops there rather than pressing on.
+                    if ( viewCenter.x != before.x + moveX ) {
+                        panFractionX = 0.0;
+                        panVelocityX = 0.0;
+                    }
+                    if ( viewCenter.y != before.y + moveY ) {
+                        panFractionY = 0.0;
+                        panVelocityY = 0.0;
+                    }
+                    viewMoved = viewMoved || viewCenter.x != before.x || viewCenter.y != before.y;
+                }
+                else {
+                    panFractionX = 0.0;
+                    panFractionY = 0.0;
+                }
+                // The path to whatever tile the cursor is over, worked out once per tile the cursor
+                // enters rather than per frame. It is not drawn - the arrows only appear once the
+                // player clicks - but it decides whether the pointer turns into the horse, and a
+                // click that picks this tile already has its path in hand.
+                bool arrowsChanged = false;
+                if ( heroPhase == HeroPhase::Stand && pendingPath.empty() && viewLevel == heroLevel ) {
+                    const bool onMap = !dragging && SDL_GetMouseFocus() != nullptr && ( viewport & mouseNow );
+                    const TileCoord hovered = onMap ? screenToTile( mouseNow ) : TileCoord{ -1, -1 };
+                    if ( !( hovered == hoverTile ) ) {
+                        hoverTile = hovered;
+                        hoverPath.clear();
+                        if ( onMap ) {
+                            const std::vector<TileCoord> path = planPath( hovered );
+                            hoverPath.assign( path.begin(), path.end() );
+                        }
+                    }
+                }
+                else if ( !hoverPath.empty() ) {
+                    hoverPath.clear();
+                    hoverTile = TileCoord{ -1, -1 };
+                }
+
+                // After the hover, so the horse appears the moment the cursor enters a tile the
+                // hero can reach.
+                updateCursor( pan.step );
+
+                const bool heroChanged = advanceHero( now, viewMoved );
+                // A floating "+amount" moves every 100 ms and is gone after 3 s: the frame is composed in
+                // full while it is up, and once more to clear it.
+                if ( !floatingTexts.empty() ) {
+                    const auto clock = std::chrono::steady_clock::now();
+                    floatingTexts.erase( std::remove_if( floatingTexts.begin(), floatingTexts.end(),
+                                                         [&clock]( const FloatingText & floating ) { return clock - floating.start >= std::chrono::milliseconds( floatingTextMs ); } ),
+                                         floatingTexts.end() );
+                    sceneChanged = true;
+                }
+                if ( viewMoved ) {
+                    renderTerrain();
+                    compose( now );
+                }
+                else if ( heroChanged || arrowsChanged || sceneChanged ) {
+                    // A walking hero moves over the whole view, so its frame is composed in full.
+                    sceneChanged = false;
+                    compose( now );
+                }
+                else {
+                    composeChanged( lastAnimationTime, now, true );
+                }
+                lastAnimationTime = now;
+
+                if ( fpsVisible ) {
+                    const auto tickEnd = std::chrono::steady_clock::now();
+                    ++fpsFrames;
+                    fpsWorkSeconds += std::chrono::duration<double>( tickEnd - frameNow ).count();
+                    const double windowSeconds = std::chrono::duration<double>( tickEnd - fpsWindowStart ).count();
+                    if ( windowSeconds >= 1.0 ) {
+                        std::ostringstream label;
+                        label << "FPS: " << std::lround( fpsFrames / windowSeconds ) << " / cap " << std::lround( 1.0 / frameInterval.count() ) << "   draw "
+                              << std::fixed << std::setprecision( 1 ) << fpsWorkSeconds * 1000.0 / std::max( 1, fpsFrames ) << " ms";
+                        fpsLabel = label.str();
+                        fpsLabelChanged = true;
+                        fpsFrames = 0;
+                        fpsWorkSeconds = 0.0;
+                        fpsWindowStart = tickEnd;
+                    }
+                    // A new reading that no redraw has picked up yet gets a present of its own
+                    // (once a second).
+                    if ( fpsLabelChanged )
+                        display.render( drawFps() );
+                }
+
+                // The hero has stopped in front of a town gate (enterObjectIfNext): open the town,
+                // then bring the map back as it was.
+                if ( townToOpen >= 0 && heroPhase == HeroPhase::Stand ) {
+                    const Town & town = towns[static_cast<size_t>( townToOpen )];
+                    townToOpen = -1;
+                    Cursor::Get().SetThemes( Cursor::POINTER, true );
+                    // The town screen has no adventure-map ambience; it comes back after.
+                    AudioManager::setAmbientSounds( {} );
+                    Game::showTownScreen( town.faction, town.terrain, town.name );
+                    updateAmbientSounds();
+                    shownCursor = -2;
+                    hoverTile = TileCoord{ -1, -1 };
+                    hoverPath.clear();
+                    drawFrame();
+                    drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                    redraw();
+                    lastFrame = std::chrono::steady_clock::now();
+                    nextFrame = lastFrame + frameInterval;
+                }
+                // The hero has stopped at a campfire or a treasure object: its dialog, over the map with
+                // the object already gone.
+                if ( visitDialog && heroPhase == HeroPhase::Stand ) {
+                    const std::function<void()> dialog = std::move( visitDialog );
+                    visitDialog = nullptr;
+                    sceneChanged = false;
+                    redraw();
+                    Cursor::Get().SetThemes( Cursor::POINTER, true );
+                    {
+                        const AudioManager::MusicPause musicPause;
+                        AudioManager::PlaySound( std::exchange( visitDialogSound, AudioId::NONE ) );
+                        dialog();
+                    }
+                    shownCursor = -2;
+                    hoverTile = TileCoord{ -1, -1 };
+                    hoverPath.clear();
+                    redraw();
+                    lastFrame = std::chrono::steady_clock::now();
+                    nextFrame = lastFrame + frameInterval;
+                }
+            }
+
+            // While the hero is on its way, a click anywhere - the map, a panel button - stops it
+            // rather than doing what it would otherwise do (the original's behaviour); a drag that
+            // scrolled the view, the mini-map included, is not a click. PostWalk is the hero
+            // settling after its last step, already stopping.
+            const bool heroWalking = !pendingPath.empty() || heroPhase == HeroPhase::PreWalk || heroPhase == HeroPhase::Walk;
+            if ( heroWalking && events.MouseClickLeft() ) {
+                if ( dragMoved )
+                    dragMoved = false;
+                else
+                    stopRequested = true;
+                continue;
+            }
+
+            // Handle panel buttons before map clicks. The level button preserves the
+            // camera and hero coordinates while a fresh level view is built.
+            bool menuClick = false;
+            for ( size_t i = 0; i < menuButtons.size(); ++i ) {
+                if ( !menuButtons[i].disabled && events.MouseClickLeft( menuButtons[i].hit ) ) {
+                    menuClick = true;
+                    if ( i == 2 ) {
+                        savedViewCenter = viewCenter;
+                        return viewLevel == 0 ? 1 : 0;
+                    }
+                    if ( i < 2 ) {
+                        const int32_t selection = showAdventureSubmenu( i == 0, updateMenuBackground );
+                        if ( i == 0 && selection == 0 )
+                            return -4; // return to the existing New Scenario dialog
+                        if ( i == 0 && selection == 2 )
+                            Game::showLoadGameDialog();
+                        if ( i == 0 && selection == 3 ) {
+                            GameSave::State state;
+                            state.turn = 1;
+                            state.activePlayer = heroPlayer;
+                            state.scenarioId = h4cPath.string();
+                            const auto append32 = [&state]( const uint32_t value ) {
+                                for ( uint32_t shift = 0; shift < 32; shift += 8 )
+                                    state.payload.push_back( static_cast<uint8_t>( value >> shift ) );
+                            };
+                            // Preserve the playable slice's deterministic world and current hero
+                            // location. Later save-schema revisions can append the rest of the game
+                            // state without changing the dialog or file-selection behavior.
+                            state.payload.insert( state.payload.end(), { 'A', 'D', 'V', '1' } );
+                            append32( map.gameSeed );
+                            append32( static_cast<uint32_t>( heroRow ) );
+                            append32( static_cast<uint32_t>( heroCol ) );
+                            append32( static_cast<uint32_t>( viewLevel ) );
+                            (void)Game::showSaveGameDialog( state );
+                        }
+                        if ( i == 0 && selection == 4 && Game::confirmRestartGame( updateMenuBackground ) )
+                            return -5;
+                        if ( i == 0 && selection == 5 && Game::showGameSettingsDialog( updateMenuBackground ) ) {
+                            savedViewCenter = viewCenter;
+                            return -6; // rebuild the resolution-dependent adventure UI
+                        }
+                        if ( i == 0 && selection == 6 && Game::confirmReturnToMainMenu( updateMenuBackground ) )
+                            return -2; // unwind to the main menu
+                        if ( i == 0 && selection == 7 && Game::confirmQuitFromAdventureMap( updateMenuBackground ) )
+                            return -3; // unwind every menu and terminate the application
+                        hoveredMenuButton = -1;
+                        pressedMenuButton = -1;
+                        drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                        display.render( menuStrip );
+                    }
+                    break;
+                }
+            }
+            if ( menuClick )
+                continue;
+
+            // The hero walks in the frame tick above; while it is on the move the map ignores new
+            // destinations, so a path is finished before another is taken.
+            if ( heroPhase != HeroPhase::Stand || !pendingPath.empty() )
+                continue;
+
+            // The mini-map is driven entirely by the drag handler above (a press already centres
+            // the view), so its click is only consumed here, never acted on again.
+            if ( minimapBox.width > 0 && events.MouseClickLeft( minimapBox ) ) {
+                dragMoved = false;
+                continue;
+            }
+
+            if ( events.MouseClickLeft() ) {
+                // A click that ended a drag moved the camera, it did not pick a destination.
+                if ( dragMoved ) {
+                    dragMoved = false;
+                    continue;
+                }
+                if ( viewLevel != heroLevel )
+                    continue; // The selected hero is on the other level.
+                const TileCoord target = screenToTile( events.getMouseCursorPos() );
+
+                // Two clicks to move, as the original does it: the first picks a destination and
+                // lays the arrows along the way to it, the second (the double click, or any later
+                // click on that same destination) sends the hero.
+                if ( target == shownDestination && !shownPath.empty() ) {
+                    pendingPath = shownPath;
+                    shownPath.clear();
+                    shownDestination = TileCoord{ -1, -1 };
+                    hoverTile = TileCoord{ -1, -1 };
+                    hoverPath.clear();
+                    buildArrowScene( pendingPath );
+                    continue;
+                }
+
+                if ( target == hoverTile && !hoverPath.empty() ) {
+                    shownPath = hoverPath; // already worked out while the cursor sat there
+                }
+                else {
+                    std::vector<TileCoord> path = planPath( target );
+                    shownPath.assign( path.begin(), path.end() );
+                }
+                shownDestination = shownPath.empty() ? TileCoord{ -1, -1 } : target;
+                buildArrowScene( shownPath );
+                lastAnimationTime = animationClock();
+                compose( lastAnimationTime );
+            }
+        }
+        return -1;
+    }
+
+    uint32_t newGameSeed()
+    {
+        // random_device alone may be deterministic on some platforms, so the clock is mixed in.
+        std::random_device device;
+        const uint64_t ticks = static_cast<uint64_t>( std::chrono::high_resolution_clock::now().time_since_epoch().count() );
+        return device() ^ static_cast<uint32_t>( ticks ) ^ static_cast<uint32_t>( ticks >> 32 );
+    }
+
+    AdventureMapResult showAdventureMap( const std::filesystem::path & h4cPath, const std::optional<uint32_t> gameSeed, const GameSetup * setup )
+    {
+        H4Map::StartOptions startOptions;
+        if ( setup != nullptr ) {
+            startOptions.difficulty = setup->difficulty;
+            for ( const PlayerSetup & player : setup->players ) {
+                if ( player.color < startOptions.alignment.size() )
+                    startOptions.alignment[player.color]
+                        = static_cast<int8_t>( player.alignment < 0 ? -1 : H4Map::alignmentOfMaskBit( player.alignment ) );
+            }
+        }
+        const auto isHuman = [setup]( const uint8_t color ) {
+            return setup != nullptr
+                   && std::any_of( setup->players.begin(), setup->players.end(), [color]( const PlayerSetup & p ) { return p.human && p.color == color; } );
+        };
+
+        // The adventure map replaces the global cursor image with movement and edge-scroll
+        // cursors. Keep that state local to this screen so every way out (including exceptions)
+        // restores the pointer expected by the scenario dialog and main menu.
+        const MapResourceReleaser releaseMapResources;
+        Cursor::Get().SetThemes( Cursor::POINTER, true );
+        const CursorRestorer cursorRestorer( true, Cursor::POINTER );
+        const MenuMusicRestorer menuMusic;
+
+        // One pass per game. "Restart Game" (-5) starts a new one on the same map: the map is parsed
+        // again with a fresh seed, so the random placeholders roll anew and everything else the
+        // game changed is back to the map's start - exactly as picking the scenario again does.
+        // (It used to only move the hero back to its start tile over the old, already-rolled
+        // world. SKILLS.md 6f.)
+        std::optional<uint32_t> seed = gameSeed;
+        for ( ;; ) {
+            H4Map::MapData map = !seed.has_value() ? H4Map::parseFullMap( h4cPath )
+                                 : setup != nullptr ? H4Map::parseFullMap( h4cPath, *seed, startOptions )
+                                                    : H4Map::parseFullMap( h4cPath, *seed );
+            if ( setup != nullptr ) {
+                // This slice plays one hero: the first one of a human player's colour. Moving the human
+                // players' heroes to the front (keeping the file order otherwise) makes it that one.
+                std::stable_partition( map.heroes.begin(), map.heroes.end(), [&isHuman]( const H4Map::Hero & hero ) { return isHuman( hero.player ); } );
+            }
+            // Towns the map leaves unnamed get one from the game's list (TOWN_SCREEN.md 1a).
+            Game::assignTownNames( map );
+            // Logged so a game (and a bug in it) can be replayed with --play-map <map> <seed>.
+            std::cout << "Starting " << h4cPath.filename().string() << " with game seed " << map.gameSeed << std::endl;
+            initializePatches( map );
+            if ( map.heroes.empty() )
+                return AdventureMapResult::Closed;
+            const H4Map::Hero & startingHero = map.heroes.front();
+            int32_t heroRow = startingHero.row;
+            int32_t heroCol = startingHero.col;
+            int32_t viewLevel = startingHero.level;
+            int32_t heroFacing = -1;
+            // Each player starts with the materials for its difficulty, human or computer
+            // (startingMaterials). A map opened without the setup screen is played at normal, by
+            // whoever owns the first hero.
+            Kingdom kingdom;
+            const int32_t difficulty = std::clamp( setup != nullptr ? setup->difficulty : 1, 0, 4 );
+            for ( const H4Map::PlayerInfo & player : map.players ) {
+                if ( player.color >= kingdom.materials.size() )
+                    continue;
+                const bool human = setup != nullptr ? isHuman( player.color ) : player.color == startingHero.player;
+                kingdom.materials[player.color] = startingMaterials[human ? 0 : 1][static_cast<size_t>( difficulty )];
+            }
+            // Diagnostic capture "moved:<row>,<col>:<view>": enter the screen with the hero already on
+            // that one-based tile - the state this screen is rebuilt in after the settings dialog
+            // or a level change once the hero has walked - then capture <view> as usual.
+            if ( captureCorner.rfind( "moved:", 0 ) == 0 ) {
+                const char * spec = captureCorner.c_str() + 6;
+                const char * comma = std::strchr( spec, ',' );
+                const char * colon = std::strchr( spec, ':' );
+                if ( comma != nullptr && colon != nullptr ) {
+                    heroRow = std::atoi( spec );
+                    heroCol = std::atoi( comma + 1 );
+                    captureCorner = colon + 1;
+                }
+            }
+            std::optional<engine4heroes::Point> viewCenter;
+            bool restart = false;
+            while ( !restart && viewLevel >= 0 && viewLevel < static_cast<int32_t>( map.levels.size() ) ) {
+                const int32_t nextViewLevel = showAdventureMapLevel( map, kingdom, h4cPath, viewLevel, heroRow, heroCol, heroFacing, viewCenter );
+                if ( nextViewLevel == -2 )
+                    return AdventureMapResult::MainMenu;
+                if ( nextViewLevel == -3 )
+                    return AdventureMapResult::Quit;
+                if ( nextViewLevel == -4 )
+                    return AdventureMapResult::NewScenario;
+                if ( nextViewLevel == -5 ) {
+                    restart = true;
+                    continue;
+                }
+                if ( nextViewLevel == -6 )
+                    continue;
+                viewLevel = nextViewLevel;
+            }
+            if ( !restart )
+                return AdventureMapResult::Closed;
+            seed = newGameSeed();
+        }
+    }
+
+    engine4heroes::Image expandSurface( const TerrainRaster::Surface & surface )
+    {
+        engine4heroes::Image image( surface.width, surface.height );
+        uint32_t * out = image.image();
+        for ( size_t i = 0; i < surface.pixels.size(); ++i )
+            out[i] = TerrainRaster::rgb565ToImagePixel( surface.pixels[i] );
+        return image;
+    }
+
+    engine4heroes::Image renderTerrain16ForTesting( const std::filesystem::path & h4cPath, const int32_t level, const int32_t centerRow, const int32_t centerCol,
+                                                    const int32_t width, const int32_t height, std::string & report, const uint32_t timeMs )
+    {
+        const H4Map::MapData map = H4Map::parseFullMap( h4cPath );
+        initializePatches( map );
+        if ( level < 0 || level >= static_cast<int32_t>( map.levels.size() ) || width <= 0 || height <= 0 )
+            return {};
+
+        // Centre the view on the requested tile's top vertex (one-based TileGrid -> zero-based).
+        TerrainRenderer::Camera camera = TerrainRenderer::defaultCamera( map.dimension );
+        camera.viewLeft = TerrainRenderer::tileTopX( camera, map.dimension, centerRow - 1, centerCol - 1 ) - width / 2;
+        camera.viewTop = TerrainRenderer::tileTopY( camera, map.dimension, centerRow - 1, centerCol - 1 ) - height / 2;
+
+        TerrainRaster::Surface surface;
+        surface.resize( width, height );
+        const TerrainRenderer::Stats stats = TerrainRenderer::render( surface, map, terrainPatches, level, camera );
+        const ObjectRenderer::Stats objectStats = ObjectRenderer::render( surface, map, level, camera, timeMs );
+        report = "tiles " + std::to_string( stats.tilesDrawn ) + ", base layers " + std::to_string( stats.layersDrawn ) + ", transitions "
+                 + std::to_string( stats.transitionsDrawn ) + " (" + std::to_string( stats.scratchComposites ) + " via scratch), roads " + std::to_string( stats.roadsDrawn ) + ", stone tiles "
+                 + std::to_string( stats.stoneTiles ) + ", missing resources " + std::to_string( stats.missingResources ) + ", missing transitions "
+                 + std::to_string( stats.missingTransitions ) + ", objects " + std::to_string( objectStats.objectsDrawn ) + " (missing models " + std::to_string( objectStats.missingModels ) + "), animated " + std::to_string( objectStats.animated );
+        return expandSurface( surface );
+    }
+
+    engine4heroes::Image renderRegionForTesting( const std::filesystem::path & h4cPath, const int32_t centerRow, const int32_t centerCol, const int32_t radius )
+    {
+        std::string report;
+        const int32_t side = radius * 2 + 3;
+        return renderTerrain16ForTesting( h4cPath, 0, centerRow, centerCol, side * tileWidth, side * tileHeight, report );
+    }
+
+    engine4heroes::Image renderSyntheticTerrainForTesting( const int16_t terrainCode, const int32_t width, const int32_t height )
+    {
+        if ( width <= 0 || height <= 0 )
+            return {};
+
+        // A flat, single-level map where every tile of a width x height rhombus is `terrainCode`,
+        // with no boundary records, drawn through the real pipeline.
+        H4Map::MapData map;
+        map.dimension = static_cast<uint16_t>( std::max( width, height ) );
+        map.numLevels = 1;
+        map.mapSeed = 0;
+        map.levels.emplace_back( map.dimension + 2 );
+        map.vertices.emplace_back( 0 ); // no vertices: every corner flat at neutral light
+        for ( int32_t row = 1; row <= width; ++row ) {
+            for ( int32_t col = 1; col <= height; ++col ) {
+                H4Map::Tile & tile = map.levels[0].at( row, col );
+                tile.exists = true;
+                tile.terrainCode = terrainCode;
+            }
+        }
+
+        // Patch blocks covering exactly the rhombus (rows 0..width-1, columns 0..height-1).
+        std::vector<std::pair<int, int>> spans( static_cast<size_t>( ( width + 3 ) / 4 ), { 0, ( height + 3 ) / 4 } );
+        terrainPatches.build( map.mapSeed, spans, 1 );
+
+        TerrainRenderer::Camera camera = TerrainRenderer::defaultCamera( map.dimension );
+        camera.viewLeft = TerrainRenderer::tileTopX( camera, map.dimension, width - 1, 0 ) - tileHalfWidth;
+        camera.viewTop = TerrainRenderer::tileTopY( camera, map.dimension, 0, 0 );
+        TerrainRaster::Surface surface;
+        surface.resize( ( width + height ) * tileHalfWidth, ( width + height ) * tileHalfHeight );
+        TerrainRenderer::render( surface, map, terrainPatches, 0, camera );
+        return expandSurface( surface );
+    }
+}
+
+namespace Game
+{
+    void benchTerrainRender( const std::filesystem::path & h4cPath, const TerrainRenderer::Camera & camera, const int32_t width, const int32_t height )
+    {
+        const H4Map::MapData map = H4Map::parseFullMap( h4cPath );
+        initializePatches( map );
+        TerrainRaster::Surface surface;
+        surface.resize( width, height );
+        TerrainRenderer::render( surface, map, terrainPatches, 0, camera ); // load resources first
+        constexpr int iterations = 10;
+        const auto start = std::chrono::steady_clock::now();
+        for ( int i = 0; i < iterations; ++i )
+            TerrainRenderer::render( surface, map, terrainPatches, 0, camera );
+        const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - start ).count() / iterations;
+        std::cout << "terrain pass: " << ms << " ms average over " << iterations << " renders" << std::endl;
+    }
+}
+
+namespace Game
+{
+    bool checkTerrainCache( const std::filesystem::path & h4cPath, const int32_t width, const int32_t height )
+    {
+        const H4Map::MapData map = H4Map::parseFullMap( h4cPath );
+        initializePatches( map );
+        const TerrainRenderer::Camera origin = TerrainRenderer::defaultCamera( map.dimension );
+        TerrainRenderer::ChunkCache cache( map, terrainPatches, 0, origin );
+
+        // A sweep of views across the map at deliberately unaligned offsets.
+        int32_t checked = 0, mismatched = 0;
+        const int32_t n = map.dimension;
+        for ( int32_t i = 0; i < 12; ++i ) {
+            const int32_t x = ( n * ( 3 + 7 * i ) ) / 97 % n;
+            const int32_t y = ( n * ( 11 + 5 * i ) ) / 89 % n;
+            TerrainRenderer::Camera camera = origin;
+            camera.viewLeft = TerrainRenderer::tileTopX( origin, n, x, y ) - width / 2 + i * 37 - 200;
+            camera.viewTop = TerrainRenderer::tileTopY( origin, n, x, y ) - height / 2 + i * 13 - 100;
+            TerrainRaster::Surface full, pieced;
+            full.resize( width, height );
+            pieced.resize( width, height );
+            TerrainRenderer::render( full, map, terrainPatches, 0, camera );
+            cache.compose( pieced, camera );
+            ++checked;
+            if ( full.pixels != pieced.pixels ) {
+                ++mismatched;
+                size_t diff = 0;
+                std::map<int32_t, int32_t> byRowInPiece; // map-space y % 256, bucketed by 16
+                size_t pieceWasBlack = 0;
+                std::array<size_t, 4> deltaHistogram{};
+                for ( size_t p = 0; p < full.pixels.size(); ++p ) {
+                    if ( full.pixels[p] == pieced.pixels[p] )
+                        continue;
+                    ++diff;
+                    {
+                        const uint16_t a = full.pixels[p], b = pieced.pixels[p];
+                        const int32_t dr = std::abs( ( a >> 11 ) - ( b >> 11 ) ) * 8, dg = std::abs( ( ( a >> 5 ) & 63 ) - ( ( b >> 5 ) & 63 ) ) * 4,
+                                      db = std::abs( ( a & 31 ) - ( b & 31 ) ) * 8;
+                        const int32_t d = std::max( dr, std::max( dg, db ) );
+                        ++deltaHistogram[d < 8 ? 0 : d < 24 ? 1 : d < 64 ? 2 : 3];
+                    }
+                    const int32_t mapY = static_cast<int32_t>( p / static_cast<size_t>( width ) ) + camera.viewTop;
+                    ++byRowInPiece[( ( mapY % 256 ) + 256 ) % 256 / 16 * 16];
+                    pieceWasBlack += pieced.pixels[p] == 0;
+                }
+                std::cout << "  rows-in-piece:";
+                for ( const auto & [row, count] : byRowInPiece )
+                    std::cout << " " << row << ":" << count;
+                std::cout << "  (piece pixel black in " << pieceWasBlack << ")  colour delta <8: " << deltaHistogram[0] << ", 8-23: " << deltaHistogram[1] << ", 24-63: " << deltaHistogram[2] << ", 64+: " << deltaHistogram[3] << std::endl;
+                std::cout << "view " << i << " at " << camera.viewLeft << "," << camera.viewTop << ": " << diff << " pixels differ" << std::endl;
+            }
+        }
+        std::cout << "views checked " << checked << ", identical " << checked - mismatched << ", pieces cached " << cache.size() << std::endl;
+
+        // Cost of a pan step: view moved by 8 px, pieces mostly cached.
+        TerrainRenderer::Camera camera = origin;
+        camera.viewLeft = TerrainRenderer::tileTopX( origin, n, n / 2, n / 2 ) - width / 2;
+        camera.viewTop = TerrainRenderer::tileTopY( origin, n, n / 2, n / 2 ) - height / 2;
+        TerrainRaster::Surface view;
+        view.resize( width, height );
+        cache.compose( view, camera );
+        constexpr int steps = 200;
+        int32_t rendered = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for ( int s = 0; s < steps; ++s ) {
+            camera.viewLeft += 8;
+            rendered += cache.compose( view, camera );
+        }
+        const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - start ).count() / steps;
+        std::cout << "pan step (8 px): " << ms << " ms average over " << steps << " steps, " << rendered << " new pieces rendered" << std::endl;
+
+        // Animation by changed rectangles only (what the map screen does between camera moves)
+        // must end exactly where a full redraw at the final time does.
+        const ObjectRenderer::Scene scene = ObjectRenderer::prepare( map, 0 );
+        TerrainRaster::Surface patched = view;
+        ObjectRenderer::render( patched, scene, camera, 1000 );
+        std::vector<TerrainRaster::ClipRect> rects;
+        size_t rectCount = 0;
+        const auto patchStart = std::chrono::steady_clock::now();
+        for ( uint32_t t = 1020; t <= 3000; t += 20 ) {
+            rects.clear();
+            scene.changedRects( camera, width, height, t - 20, t, rects );
+            rectCount += rects.size();
+            for ( const TerrainRaster::ClipRect & r : rects ) {
+                for ( int32_t y = r.top; y < r.bottom; ++y )
+                    std::copy_n( view.pixels.data() + static_cast<size_t>( y ) * width + r.left, r.right - r.left,
+                                 patched.pixels.data() + static_cast<size_t>( y ) * width + r.left );
+                ObjectRenderer::render( patched, scene, camera, t, r );
+            }
+        }
+        const double patchMs = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - patchStart ).count() / 100;
+        TerrainRaster::Surface fresh = view;
+        ObjectRenderer::render( fresh, scene, camera, 3000 );
+        const bool patchedOk = fresh.pixels == patched.pixels;
+        std::cout << "animation by changed rects over 100 ticks: " << ( patchedOk ? "identical" : "DIFFERENT" ) << " to a full redraw, " << rectCount
+                  << " rects, " << patchMs << " ms per tick" << std::endl;
+        return mismatched == 0 && patchedOk;
+    }
+}
+
+namespace Game
+{
+    void setAdventureCapture( const std::string & corner, const std::string & path, const int32_t ticks )
+    {
+        captureCorner = corner;
+        capturePath = path;
+        captureTicks = ticks;
+    }
+
+    void printFrameInfo( const int32_t width, const int32_t height )
+    {
+        const AdventureFrame frame = loadAdventureFrame( width, height );
+        std::cout << width << "x" << height << ": pieces " << frame.pieces.size() << ", map opening " << frame.viewport.x << "," << frame.viewport.y << " "
+                  << frame.viewport.width << "x" << frame.viewport.height << ", visible core " << frame.core.x << "," << frame.core.y << " " << frame.core.width << "x" << frame.core.height << ", panel regions "
+                  << frame.regions.size() << std::endl;
+        for ( const engine4heroes::Rect & r : frame.regions )
+            std::cout << "    region " << r.x << "," << r.y << " " << r.width << "x" << r.height << std::endl;
+        // The whole area the pieces leave free, and a coarse map of it: '.' free, '#' covered.
+        std::vector<uint8_t> covered( static_cast<size_t>( width ) * static_cast<size_t>( height ), 0 );
+        for ( const engine4heroes::Sprite & piece : frame.pieces ) {
+            for ( int32_t y = std::max( piece.y(), 0 ); y < std::min( piece.y() + piece.height(), height ); ++y )
+                for ( int32_t x = std::max( piece.x(), 0 ); x < std::min( piece.x() + piece.width(), width ); ++x )
+                    covered[static_cast<size_t>( y ) * width + x] = 1;
+        }
+        int32_t left = width, top = height, right = 0, bottom = 0;
+        for ( int32_t y = 0; y < height; ++y ) {
+            for ( int32_t x = 0; x < width; ++x ) {
+                if ( covered[static_cast<size_t>( y ) * width + x] )
+                    continue;
+                left = std::min( left, x );
+                right = std::max( right, x + 1 );
+                top = std::min( top, y );
+                bottom = std::max( bottom, y + 1 );
+            }
+        }
+        std::cout << "  free area bounds " << left << "," << top << " " << right - left << "x" << bottom - top << std::endl;
+        const int32_t stepX = std::max( 1, width / 78 ), stepY = std::max( 1, height / 40 );
+        for ( int32_t y = 0; y < height; y += stepY ) {
+            std::string row;
+            for ( int32_t x = 0; x < width; x += stepX )
+                row += covered[static_cast<size_t>( y ) * width + x] ? '#' : '.';
+            std::cout << "  " << row << std::endl;
+        }
+        // The same, by OPAQUE PIXELS instead of piece rectangles: the ornate bands have large
+        // transparent regions that the original fills with the map, so this is the real opening.
+        std::vector<uint8_t> opaque( static_cast<size_t>( width ) * static_cast<size_t>( height ), 0 );
+        for ( const engine4heroes::Sprite & piece : frame.pieces ) {
+            for ( int32_t y = std::max( piece.y(), 0 ); y < std::min( piece.y() + piece.height(), height ); ++y ) {
+                const uint32_t * pixels = piece.image() + static_cast<size_t>( y - piece.y() ) * static_cast<size_t>( piece.width() );
+                for ( int32_t x = std::max( piece.x(), 0 ); x < std::min( piece.x() + piece.width(), width ); ++x ) {
+                    if ( ( pixels[x - piece.x()] >> 24 ) != 0 )
+                        opaque[static_cast<size_t>( y ) * width + x] = 1;
+                }
+            }
+        }
+        int32_t oLeft = width, oTop = height, oRight = 0, oBottom = 0;
+        for ( int32_t y = 0; y < height; ++y ) {
+            for ( int32_t x = 0; x < width; ++x ) {
+                if ( opaque[static_cast<size_t>( y ) * width + x] )
+                    continue;
+                oLeft = std::min( oLeft, x );
+                oRight = std::max( oRight, x + 1 );
+                oTop = std::min( oTop, y );
+                oBottom = std::max( oBottom, y + 1 );
+            }
+        }
+        std::cout << "  transparent-aware free bounds " << oLeft << "," << oTop << " " << oRight - oLeft << "x" << oBottom - oTop << std::endl;
+        for ( int32_t y = 0; y < height; y += stepY ) {
+            std::string row;
+            for ( int32_t x = 0; x < width; x += stepX )
+                row += opaque[static_cast<size_t>( y ) * width + x] ? '#' : '.';
+            std::cout << "  " << row << std::endl;
+        }
+    }
+}

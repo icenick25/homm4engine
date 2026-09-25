@@ -1,0 +1,398 @@
+/***************************************************************************
+ *   engine4heroes: https://github.com/ihhub/engine4heroes                 *
+ *   Copyright (C) 2026                                                    *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU General Public License as published by  *
+ *   the Free Software Foundation; either version 2 of the License, or     *
+ *   (at your option) any later version.                                   *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU General Public License     *
+ *   along with this program; if not, write to the                         *
+ *   Free Software Foundation, Inc.,                                       *
+ *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
+ ***************************************************************************/
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <tuple>
+#include <vector>
+
+// Parses the full body of a .h4c scenario file (terrain + placed objects/heroes),
+// picking up conceptually where game_mainmenu.cpp's readScenarioInfo() leaves off
+// (that function only reads the browser-list header). Sections of the format not
+// needed for rendering terrain and moving a hero around (map-wide scripted events,
+// oracles, artifact/skill/spell restrictions, AI hints) are only skip-parsed far
+// enough to keep the read position correct, not interpreted.
+//
+// Throws std::runtime_error with a descriptive message if the file cannot be read,
+// or if it uses a format feature this parser does not yet support (an unrecognized
+// placed-object type, or a non-trivial map-wide/per-object script) - by design,
+// rather than silently guessing and corrupting the rest of the parse.
+namespace H4Map
+{
+    // A single terrain-blend record attached to a tile, as stored in the .h4c file. The exact
+    // semantics of these fields (how they select one of a terrain resource's 100 frames) are
+    // under active investigation - see open-engine/local/h4-modding-reference/README.md.
+    struct Boundary
+    {
+        uint16_t code{};
+        uint8_t direction{};
+        uint8_t unk1{};
+        uint8_t variation{};
+    };
+
+    // A road-blend record, stored after the terrain ones: `code` is the neighbouring road type
+    // (0 = none, 1 = gravel "stone road", 2 = dirt, 3 = cobblestone), the other two fields as the
+    // community editor names them. See ADVENTURE_MAP.md section 38 for their meaning.
+    struct RoadBoundary
+    {
+        uint8_t code{};
+        uint16_t unk1{};
+        uint8_t unk2{};
+    };
+
+    // One diamond-grid terrain cell. Elevation lives on the vertices, not here - see VertexGrid.
+    struct Tile
+    {
+        int16_t terrainCode{};
+        int16_t stoneCode{}; // 1 == "void" terrain (always impassable, no sprite)
+        uint8_t roadCode{};
+        uint16_t terrainVariation{};
+        uint16_t terrainShape{};
+        bool exists{}; // false for (row, col) pairs outside the diamond (never visited by
+                       // diamondOrder() - the map's bounding coordinate space is a square, but
+                       // only roughly half of it is real tiles, per the 45-degree-rotated layout)
+        std::vector<Boundary> boundaries; // terrain-blend records, empty for most tiles
+        std::vector<RoadBoundary> roadBoundaries; // road-blend records
+    };
+
+    // heroes4.exe keeps a tile's rock state in tile-word bits 8-9 (flavour: 1 = cave, 2 = stone -
+    // "rock.cave.terrain" / "rock.Stone.terrain") and bit 10; the file's stoneCode supplies them as
+    // (stoneCode & 3) and (stoneCode >> 8) & 1. A tile is solid rock - painted black, nothing else
+    // drawn, impassable - when it has a flavour and bit 10 is clear (FUN_0078A0B0). Verified on all
+    // 11,704 tiles of a live capture (ADVENTURE_MAP.md 38b). Bit-10 tiles (257/258)
+    // are ordinary terrain.
+    inline bool isStoneTile( const Tile & tile )
+    {
+        return ( tile.stoneCode & 3 ) != 0 && ( tile.stoneCode & 0x100 ) == 0;
+    }
+
+    // One entry of the header's player list (H4PlayerInfoParser): five bytes per player, of which
+    // the alignment mask is what decides a random hero's class (SKILLS.md 6).
+    struct PlayerInfo
+    {
+        uint8_t color{}; // H4Player colour id
+        uint8_t canBeHuman{};
+        uint8_t hasCustomAlignments{};
+        uint8_t unknown{};
+        // Bit per alignment the player may choose, 63 = all six, in heroes4.exe's own order:
+        // 0 life, 1 order, 2 death, 3 chaos, 4 nature, 5 might - NOT the Alignment enum's order;
+        // convert with alignmentOfMaskBit(). Confirmed: every fixed-alignment player of the bundled
+        // maps owns that bit's town (UI.md 2a).
+        uint8_t alignmentMask{ 63 };
+    };
+
+    // The six alignments, in this engine's own order (town names, hero classes, spell schools).
+    // PlayerInfo::alignmentMask uses a different bit order - see alignmentOfMaskBit().
+    enum Alignment : int32_t
+    {
+        ALIGNMENT_LIFE = 0,
+        ALIGNMENT_ORDER,
+        ALIGNMENT_MIGHT,
+        ALIGNMENT_NATURE,
+        ALIGNMENT_CHAOS,
+        ALIGNMENT_DEATH,
+        ALIGNMENT_COUNT
+    };
+
+    // An alignmentMask bit (life, order, death, chaos, nature, might) as an Alignment.
+    inline Alignment alignmentOfMaskBit( const int32_t bit )
+    {
+        constexpr Alignment byBit[ALIGNMENT_COUNT]
+            = { ALIGNMENT_LIFE, ALIGNMENT_ORDER, ALIGNMENT_DEATH, ALIGNMENT_CHAOS, ALIGNMENT_NATURE, ALIGNMENT_MIGHT };
+        return bit >= 0 && bit < ALIGNMENT_COUNT ? byBit[bit] : ALIGNMENT_LIFE;
+    }
+
+    // heroes4.exe's seven materials, in its own order (the "gold".."gems" strings, the player's
+    // material array at +0xC8, the starting-resource table): gold first.
+    enum Material : int32_t
+    {
+        MATERIAL_GOLD = 0,
+        MATERIAL_WOOD,
+        MATERIAL_ORE,
+        MATERIAL_CRYSTAL,
+        MATERIAL_SULFUR,
+        MATERIAL_MERCURY,
+        MATERIAL_GEMS,
+        MATERIAL_COUNT
+    };
+
+    // A placed hero's start state, as much as this slice needs of it.
+    struct Hero
+    {
+        int32_t row{};
+        int32_t col{};
+        int32_t level{}; // 0 = surface, 1 = underground
+        uint8_t player{}; // H4Player colour id: 0-based (0 red .. 5 teal), 6 = neutral
+        // H4HeroClass: which adventure actor and portrait the hero uses. 255 in the file means the
+        // map left it random and the game decides at start; parseFullMap resolves it, and
+        // `randomClass` records that it did (SKILLS.md 6).
+        uint8_t mainClass{};
+        uint8_t gender{};
+        bool randomClass{ false };
+        bool randomGender{ false };
+        uint16_t portrait{};
+        std::string name;
+    };
+
+    // A placed army stack: a wandering monster group, or the escort of a hero. Slots keep the
+    // order they have in the file; an empty slot is simply absent.
+    struct ArmyStack
+    {
+        int32_t row{};
+        int32_t col{};
+        int32_t level{};
+        uint8_t player{}; // 6 = neutral (wandering monsters)
+        bool hasHero{ false }; // a hero travels with this army, so it draws as the hero
+        std::vector<std::pair<uint16_t, uint16_t>> creatures; // (creature id, amount)
+    };
+
+    // A placed non-army object (decoration, building, wall piece, ...), as saved in the map. Rock
+    // walls are ordinary objects of this kind - "internal.Walls.cavern.NNx" / "...stone.NNx",
+    // one per wall tile (ADVENTURE_MAP.md 39e). row/col use the same convention as
+    // Hero (TileGrid indices).
+    struct PlacedObject
+    {
+        std::string name;
+        std::string majorType; // lower-cased
+        std::string minorType; // lower-cased
+        int32_t row{};
+        int32_t col{};
+        int32_t level{};
+        // H4Player colour id for the object types that have one (towns). The ids are 0-based -
+        // 0 red, 1 blue, 2 green, 3 orange, 4 purple, 5 teal - and 6 is neutral/unowned.
+        uint8_t owner{};
+        // A town's own name from the map (H4CastleInfo); empty when the map leaves it to the game.
+        std::string townName;
+
+        // H4LinkageObject, carried by the random placeholders: what the roll is tied to. Either
+        // "player" with `linkPlayer` set, "town" with `linkTown` naming another town, or empty.
+        std::string linkType;
+        uint8_t linkPlayer{ 6 };
+        std::string linkTown;
+
+        // H4RandomCreature's two limits: the stack the roll produces must be worth between these,
+        // in the game's own "strength" units (SKILLS.md 6c). Both 0 means "no limit given".
+        uint32_t minStrength{ 0 };
+        uint32_t maxStrength{ 0 };
+
+        // H4MagicShrine's allowed-spell mask: bit i (LSB first) is spell id i. All 0xFF - the
+        // editor's default - means any spell (SKILLS.md 6e). Empty unless the object is a shrine.
+        std::vector<uint8_t> spellMask;
+
+        // A material pile's material (MATERIAL_GOLD..MATERIAL_GEMS) and the amount it gives, rolled
+        // at game start as heroes4.exe's t_material_pile does (SKILLS.md 6d); -1 / 0 otherwise.
+        int8_t material{ -1 };
+        int32_t materialAmount{ 0 };
+        // What a campfire holds (gold and one other material, FUN_005AEB50) or a treasure chest (gold,
+        // FUN_00475740), rolled at game start; all 0 for anything else.
+        std::array<int32_t, MATERIAL_COUNT> contents{};
+        // The artifacts a treasure object holds, as "artifacts.<kind>.<Name>" names, rolled at game start
+        // (SKILLS.md 6d): a treasure or sea chest's instead of gold, a backpack's, a skeleton's or a
+        // mage's chest's one artifact, a medicine wagon's 2-3 potions. Empty otherwise.
+        std::vector<std::string> contentArtifacts;
+
+        // Set by resolveRandomObjects() on a random placeholder it has turned into a real object:
+        // `name`/`majorType`/`minorType` then describe the rolled object, not the placeholder.
+        bool resolvedFromRandom{ false };
+    };
+
+    // A dense [row][col] grid, one per map level, sized (dimension+2) on a side so every
+    // diamondOrder() (row, col) pair (which runs 1..dimension, roughly) can be indexed directly
+    // with no offset math at each call site. Cells outside the diamond have Tile::exists == false.
+    class TileGrid
+    {
+    public:
+        explicit TileGrid( const int32_t size = 0 ) : _size( size ), _tiles( static_cast<size_t>( size ) * size ) {}
+
+        const Tile & at( const int32_t row, const int32_t col ) const
+        {
+            static const Tile empty{};
+            if ( row < 0 || row >= _size || col < 0 || col >= _size )
+                return empty;
+            return _tiles[static_cast<size_t>( row ) * _size + col];
+        }
+
+        Tile & at( const int32_t row, const int32_t col )
+        {
+            return _tiles[static_cast<size_t>( row ) * _size + col];
+        }
+
+        int32_t size() const
+        {
+            return _size;
+        }
+
+    private:
+        int32_t _size{};
+        std::vector<Tile> _tiles;
+    };
+
+    // One map level's terrain vertices, in the game's own zero-based coordinates: vertex (x, y) is
+    // the TOP corner of zero-based tile (x, y), which is TileGrid's (row, col) minus one. Tile
+    // (x, y) therefore has corners v0 = (x+1, y) left, v1 = (x, y) top, v2 = (x, y+1) right and
+    // v3 = (x+1, y+1) bottom - the order heroes4.exe's rasteriser takes them in.
+    //
+    // Heights come straight from the file (one byte per vertex, used as a pixel offset with no
+    // scaling); lights are derived from them at load exactly as the game does (FUN_00405BB0 /
+    // FUN_00406890), 0x8000 meaning unchanged brightness. Both were validated against a read-only
+    // capture of a running heroes4.exe - see ADVENTURE_MAP.md sections 32-33.
+    class VertexGrid
+    {
+    public:
+        explicit VertexGrid( const int32_t size = 0 )
+            : _size( size )
+            , _height( static_cast<size_t>( size ) * size, -1 )
+            , _light( static_cast<size_t>( size ) * size, 0x8000 )
+        {}
+
+        bool exists( const int32_t x, const int32_t y ) const
+        {
+            return inside( x, y ) && _height[index( x, y )] >= 0;
+        }
+
+        // 0 for vertices outside the lattice, so a tile on the map edge still gets a defined shape.
+        int32_t height( const int32_t x, const int32_t y ) const
+        {
+            return exists( x, y ) ? _height[index( x, y )] : 0;
+        }
+
+        int32_t light( const int32_t x, const int32_t y ) const
+        {
+            return exists( x, y ) ? _light[index( x, y )] : 0x8000;
+        }
+
+        void set( const int32_t x, const int32_t y, const int32_t height, const int32_t light )
+        {
+            if ( !inside( x, y ) )
+                return;
+            _height[index( x, y )] = height;
+            _light[index( x, y )] = light;
+        }
+
+        int32_t size() const
+        {
+            return _size;
+        }
+
+    private:
+        bool inside( const int32_t x, const int32_t y ) const
+        {
+            return x >= 0 && x < _size && y >= 0 && y < _size;
+        }
+
+        size_t index( const int32_t x, const int32_t y ) const
+        {
+            return static_cast<size_t>( x ) * _size + y;
+        }
+
+        int32_t _size{};
+        std::vector<int32_t> _height;
+        std::vector<int32_t> _light;
+    };
+
+    // What the new-game setup screen decides that changes how a map starts (UI.md 2a).
+    struct StartOptions
+    {
+        // The Alignment each H4Player colour picked (this enum's order, not the mask's);
+        // -1 is the setup screen's "Random Alignment", which leaves the choice to the map.
+        std::array<int8_t, 6> alignment{ -1, -1, -1, -1, -1, -1 };
+        // 0 easy (Novice) .. 4 impossible (Champion); 1 is normal.
+        int32_t difficulty{ 1 };
+    };
+
+    struct MapData
+    {
+        StartOptions start; // set before the random placeholders are resolved
+        uint16_t dimension{}; // 76/152/228/304 = Small/Medium/Large/XL, tiles per side
+        uint8_t numLevels{}; // 1 = surface only, 2 = surface + underground
+        uint32_t mapSeed{}; // stored right after numLevels in the header - drives the game's own
+                            // deterministic-per-map terrain-patch generation (which 6x6 atlas
+                            // patch uses a terrain's base vs "_ALT" resource, etc.) - previously
+                            // read and discarded as "unknown bytes" by every known parser,
+                            // including this one and the community map editor - see project
+                            // history for how this was identified.
+        // The seed of this GAME's start-of-game rolls (random towns, heroes, monsters, artifacts,
+        // resources, dwellings, shrines, army facings) - resolveRandomObjects() and the army
+        // facings use it, never mapSeed, because mapSeed also fixes the terrain art and must not
+        // change. A new game draws a fresh one (Game::newGameSeed), so every game rolls a different
+        // world, as the original does; parseFullMap( path ) sets it to mapSeed so the diagnostics
+        // stay reproducible. A save must store it to bring the same world back. SKILLS.md 6f.
+        uint32_t gameSeed{};
+        // The expansion the scenario was made for: the u16 after the format version (formats 28+;
+        // 0 before). 0 = base game, 1 = The Gathering Storm, 2 = Winds of War - the bundled maps
+        // hold exactly 0, 1 and 2. 🟡 Taken to be what heroes4.exe's random rolls compare a
+        // creature's / artifact's expansion against (game +0x20C, SKILLS.md 6g): a GS map rolls no
+        // Winds of War creature.
+        uint16_t expansion{};
+        std::vector<PlayerInfo> players; // the header's player list, in file order
+        std::vector<TileGrid> levels; // one grid per level, indexed [row][col]
+        std::vector<VertexGrid> vertices; // one per level, zero-based game coordinates (see VertexGrid)
+        std::vector<Hero> heroes;
+        std::vector<PlacedObject> objects;
+        std::vector<ArmyStack> armies; // every placed army stack (wandering monsters and hero escorts)
+        // Every placed object's (row, col, level), including heroes and decorations - used for the
+        // simplified "anything placed here blocks movement" passability rule. Not used for
+        // rendering (objects aren't drawn in this slice, only terrain and the hero).
+        std::vector<std::tuple<int32_t, int32_t, int32_t>> occupiedTiles;
+    };
+
+    // Gives every hero the map left random (H4HeroClass / gender 255) a concrete class and gender,
+    // the way the game decides them when a scenario starts. Called by parseFullMap; exposed so the
+    // choice can be re-made once the setup screen lets a player pick their alignment. See
+    // SKILLS.md 6 for what the original bases it on and what is still missing.
+    void resolveRandomObjects( MapData & map );
+
+    // Every object name resolveRandomObjects() can produce: each artifact, each material pile and
+    // each faction's town. The "--check-random-tables" diagnostic loads all of them, so a roll can
+    // never land on a name the archive has no art for.
+    std::vector<std::string> randomRollNames();
+
+    // The (row, col) sequence that terrain/elevation records are stored in - a
+    // staggered diamond/rhombus, not row-major order. Shared by parsing and by
+    // anything that needs to map a tile index back to a map coordinate.
+    std::vector<std::pair<int32_t, int32_t>> diamondOrder( int32_t mapSize );
+
+    // For each zero-based vertex row x = 0..mapSize, the [begin, end) range of vertex columns that
+    // exist, in the order the file stores elevation bytes. Vertex row x holds the bottom corners of
+    // tile row x-1 and the top corners of tile row x, so its span is the union of those two tile
+    // spans widened by one. Matches the file's byte counts for all four map sizes and the row
+    // structure of a live heroes4.exe capture exactly (section 33).
+    std::vector<std::pair<int32_t, int32_t>> vertexRowSpans( int32_t mapSize );
+
+    // Parses the given .h4c file's full body (beyond the browser-list header) and resolves its
+    // random placeholders with `gameSeed`. Without one, the map's own seed is used, so the same map
+    // always resolves the same way (what the diagnostics want); a new game passes a fresh seed.
+    MapData parseFullMap( const std::filesystem::path & h4cPath );
+    MapData parseFullMap( const std::filesystem::path & h4cPath, uint32_t gameSeed );
+    // As above, for a game started from the setup screen with that screen's choices.
+    MapData parseFullMap( const std::filesystem::path & h4cPath, uint32_t gameSeed, const StartOptions & options );
+
+    // Maps a tile's terrainCode to the ImageId that renders it (see
+    // open-engine/local/h4-modding-reference/all-terrain-assets/README.md for the code -> family
+    // mapping this implements). Returns ImageId::NONE for an unrecognized/unsupported code (the 6
+    // "magic" special terrains beyond MAGIC_PLAINS, or a genuinely invalid code).
+    // For the nine base terrain families, alternateArt selects the paired trailing-.2 H4D
+    // resource (the extracted *_alt folder). It has no effect for rivers and magic terrains.
+    int32_t terrainImageId( int16_t terrainCode, bool alternateArt = false );
+}

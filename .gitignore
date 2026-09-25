@@ -1,6 +1,7 @@
 /build/
 /local/
-/upstream/
+/upstream/*
+!/upstream/engine4heroes-master/
 *.exe
 *.dll
 *.h4r
