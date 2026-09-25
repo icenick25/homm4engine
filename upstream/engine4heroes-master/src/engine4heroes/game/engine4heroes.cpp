@@ -489,6 +489,33 @@ int main( int argc, char ** argv )
                 return EXIT_FAILURE;
             }
         }
+        if ( argc == 6 && std::string( argv[1] ) == "--dump-road-grid" ) {
+            // <map.h4c> <row> <col> <radius>: level 0 around a one-based TileGrid tile, one character
+            // per tile - its road type (tile.roadCode & 3: 1, 2, 3), '.' for none, ' ' for no tile;
+            // '@' marks the centre. Rows are map rows (x), columns map columns (y).
+            try {
+                const H4Map::MapData map = H4Map::parseFullMap( argv[2] );
+                const auto & grid = map.levels[0];
+                const int32_t centerRow = std::atoi( argv[3] ), centerCol = std::atoi( argv[4] ), radius = std::atoi( argv[5] );
+                for ( int32_t row = centerRow - radius; row <= centerRow + radius; ++row ) {
+                    std::cout << ( row < 100 ? " " : "" ) << row << " ";
+                    for ( int32_t col = centerCol - radius; col <= centerCol + radius; ++col ) {
+                        if ( row < 0 || col < 0 || row >= grid.size() || col >= grid.size() || !grid.at( row, col ).exists ) {
+                            std::cout << ' ';
+                            continue;
+                        }
+                        const int32_t road = grid.at( row, col ).roadCode & 3;
+                        std::cout << ( row == centerRow && col == centerCol ? '@' : road == 0 ? '.' : static_cast<char>( '0' + road ) );
+                    }
+                    std::cout << "\n";
+                }
+                return EXIT_SUCCESS;
+            }
+            catch ( const std::exception & ex ) {
+                std::cerr << "Parse failed: " << ex.what() << std::endl;
+                return EXIT_FAILURE;
+            }
+        }
         if ( ( argc == 3 || argc == 6 ) && std::string( argv[1] ) == "--dump-boundaries" ) {
             // Temporary diagnostic: correlate each tile's H4TerrainBoundary records with its
             // actual 8 grid neighbors' terrain codes, to reverse-engineer what the boundary

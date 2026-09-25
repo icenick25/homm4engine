@@ -454,6 +454,46 @@ namespace
         return File::getImages( resource, data, names );
     }
 
+    // `source` scaled by `scale` (< 1 shrinks), each output pixel the alpha-weighted average of the
+    // source pixels it covers, so edges stay clean; its position (the layer offset) is scaled too.
+    engine4heroes::Sprite scaledSprite( const engine4heroes::Sprite & source, const double scale )
+    {
+        if ( source.empty() || scale == 1.0 )
+            return source;
+        const int32_t w = std::max( 1, static_cast<int32_t>( std::lround( source.width() * scale ) ) );
+        const int32_t h = std::max( 1, static_cast<int32_t>( std::lround( source.height() * scale ) ) );
+        engine4heroes::Sprite out( w, h, static_cast<int32_t>( std::lround( source.x() * scale ) ), static_cast<int32_t>( std::lround( source.y() * scale ) ) );
+        const uint32_t * in = source.image();
+        for ( int32_t y = 0; y < h; ++y ) {
+            const double y0 = y / scale, y1 = ( y + 1 ) / scale;
+            for ( int32_t x = 0; x < w; ++x ) {
+                const double x0 = x / scale, x1 = ( x + 1 ) / scale;
+                double weight = 0, alpha = 0, r = 0, g = 0, b = 0;
+                for ( int32_t sy = static_cast<int32_t>( y0 ); sy < std::min( source.height(), static_cast<int32_t>( std::ceil( y1 ) ) ); ++sy ) {
+                    const double wy = std::min<double>( sy + 1, y1 ) - std::max<double>( sy, y0 );
+                    for ( int32_t sx = static_cast<int32_t>( x0 ); sx < std::min( source.width(), static_cast<int32_t>( std::ceil( x1 ) ) ); ++sx ) {
+                        const double cover = wy * ( std::min<double>( sx + 1, x1 ) - std::max<double>( sx, x0 ) );
+                        if ( cover <= 0 )
+                            continue;
+                        const uint32_t pixel = in[static_cast<size_t>( sy ) * source.width() + sx];
+                        const double a = ( pixel >> 24 ) * cover;
+                        weight += cover;
+                        alpha += a;
+                        r += ( pixel & 0xFF ) * a;
+                        g += ( ( pixel >> 8 ) & 0xFF ) * a;
+                        b += ( ( pixel >> 16 ) & 0xFF ) * a;
+                    }
+                }
+                uint32_t value = 0;
+                if ( alpha > 0 && weight > 0 )
+                    value = static_cast<uint32_t>( std::lround( r / alpha ) ) | ( static_cast<uint32_t>( std::lround( g / alpha ) ) << 8 )
+                            | ( static_cast<uint32_t>( std::lround( b / alpha ) ) << 16 ) | ( static_cast<uint32_t>( std::lround( alpha / weight ) ) << 24 );
+                out.image()[static_cast<size_t>( y ) * w + x] = value;
+            }
+        }
+        return out;
+    }
+
     // The adventure panel's two scroll submenus share the original scroll art (game_scrollmenu).
     // Returns the selected row, or -1 when dismissed.
     int32_t showAdventureSubmenu( const bool optionsMenu, const std::function<void()> & updateBackground )
@@ -1761,19 +1801,57 @@ namespace Game
                         engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
                 }
                 const engine4heroes::Text text{ formatMaterial( owned[material] ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
-                text.draw( area.x, area.y + ( area.height - text.height() ) / 2 + 1, area.width, display );
+                text.draw( area.x, area.y + ( area.height - text.height() ) / 2 - 1, area.width, display ); // 2 px higher than centred+1: it sat low (user, 2026-09-25)
                 if ( present )
                     display.render( area );
             }
         };
-        // The date on the panel's day scroll ("day_scroll" marker): strings.text's
-        // "date.adventure_frame", "Day %day of Week %week" over "Month %month", where day = d % 7 + 1,
-        // week = d / 7 % 4 + 1 and month = d / 28 + 1 (heroes4.exe FUN_00658A10).
-        // 🟡 The font and placement inside the scroll are the engine's own.
+        // The day scroll (heroes4.exe t_day_scroll_window, FUN_00658D80 on the scroll window
+        // FUN_0083A320; UI.md "The day scroll"). Art: layers.adventure.day_scroll.h4d, placed at the
+        // layout's "day_scroll" marker - Background (193x48), the separate Right roll (17x48 at
+        // 183,0), and the markers "left" (20x10 at 1,0: the rolled-up width is its right edge, 21)
+        // and "text" (163x28 at 19,9). The background shows through a clip whose width is the
+        // scroll's; the Right roll rides on its edge, and the text is clipped with it.
+        // The text is strings.text "date.adventure_frame", "Day %day of Week %week" over "Month
+        // %month": day = d % 7 + 1, week = d / 7 % 4 + 1, month = d / 28 + 1 (FUN_00658A10).
+        // 🟡 The font is the engine's own.
+        struct DayScrollArt
+        {
+            engine4heroes::Sprite background;
+            engine4heroes::Sprite right;
+            int32_t rolledWidth{ 21 };
+            engine4heroes::Rect text{ 19, 9, 163, 28 };
+        };
+        const DayScrollArt dayScrollArt = []() {
+            DayScrollArt art;
+            std::vector<std::string> names;
+            std::vector<engine4heroes::Sprite> images = loadLayers( "layers.adventure.day_scroll.h4d", &names );
+            for ( size_t i = 0; i < images.size() && i < names.size(); ++i ) {
+                std::string name = names[i];
+                std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                if ( name == "background" )
+                    art.background = images[i];
+                else if ( name == "right" )
+                    art.right = images[i];
+                else if ( name == "left" )
+                    art.rolledWidth = images[i].x() + images[i].width();
+                else if ( name == "text" )
+                    art.text = { images[i].x(), images[i].y(), images[i].width(), images[i].height() };
+            }
+            return art;
+        }();
+        // The scroll's open width, and the day it shows (it keeps the old date until it has rolled up).
+        int32_t dayScrollWidth = dayScrollArt.background.width();
+        int32_t dayScrollShownDay = kingdom.day;
         const auto drawDate = [&]( const bool present ) {
-            const engine4heroes::Rect & area = adventureFrame.dayScroll;
-            if ( area.width <= 0 || area.height <= 0 )
+            const engine4heroes::Rect & marker = adventureFrame.dayScroll;
+            if ( marker.width <= 0 || marker.height <= 0 )
                 return;
+            const int32_t x = marker.x, y = marker.y;
+            const bool haveArt = dayScrollArt.background.width() > 0;
+            const engine4heroes::Rect area = haveArt ? engine4heroes::Rect{ x, y, std::max( dayScrollArt.background.width(), dayScrollArt.right.x() + dayScrollArt.right.width() ),
+                                                                            dayScrollArt.background.height() }
+                                                     : marker;
             for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
                 const int32_t left = std::max( piece.x(), area.x );
                 const int32_t top = std::max( piece.y(), area.y );
@@ -1782,18 +1860,77 @@ namespace Game
                 if ( left < right && top < bottom )
                     engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
             }
-            const int32_t day = kingdom.day;
+            const int32_t width = haveArt ? std::clamp( dayScrollWidth, 0, dayScrollArt.background.width() ) : marker.width;
+            engine4heroes::Rect textBox{ marker.x, marker.y, marker.width, marker.height };
+            if ( haveArt ) {
+                engine4heroes::Blit( dayScrollArt.background, 0, 0, display, x + dayScrollArt.background.x(), y + dayScrollArt.background.y(), width,
+                                     dayScrollArt.background.height() );
+                textBox = { x + dayScrollArt.text.x, y + dayScrollArt.text.y, dayScrollArt.text.width, dayScrollArt.text.height };
+            }
+            const int32_t day = dayScrollShownDay;
             const std::array<std::string, 2> lines{ "Day " + std::to_string( day % 7 + 1 ) + " of Week " + std::to_string( day / 7 % 4 + 1 ),
                                                     "Month " + std::to_string( day / 28 + 1 ) };
-            const engine4heroes::FontType font{ engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY };
+            const engine4heroes::FontType font{ engine4heroes::FontSize::ADVENTURE_MESSAGE, engine4heroes::FontColor::GRAY };
             int32_t lineHeight = 0;
             for ( const std::string & line : lines )
                 lineHeight = std::max( lineHeight, engine4heroes::Text{ line, font }.height() );
-            const int32_t top = area.y + ( area.height - lineHeight * 2 ) / 2;
-            for ( size_t i = 0; i < lines.size(); ++i )
-                engine4heroes::Text{ lines[i], font }.draw( area.x, top + static_cast<int32_t>( i ) * lineHeight, area.width, display );
+            const int32_t top = textBox.y + ( textBox.height - lineHeight * 2 ) / 2 - 2; // 2 px up: it sat low (user, 2026-09-25)
+            // Only what the open part of the scroll shows.
+            const engine4heroes::Rect clip{ x, y, haveArt ? width : marker.width, area.height };
+            for ( size_t i = 0; i < lines.size(); ++i ) {
+                const engine4heroes::Text text{ lines[i], font };
+                text.drawInRoi( textBox.x + ( textBox.width - text.width() ) / 2, top + static_cast<int32_t>( i ) * lineHeight, display, clip );
+            }
+            if ( haveArt && dayScrollArt.right.width() > 0 )
+                engine4heroes::Blit( dayScrollArt.right, display, x + dayScrollArt.right.x() + width - dayScrollArt.background.width(), y + dayScrollArt.right.y() );
             if ( present )
                 display.render( area );
+        };
+        // The new-day roll (FUN_0083A870, one step per tick of the window's timer): state 1 narrows
+        // the scroll 20 px a step down to the rolled-up width; there the day scroll's handler
+        // (FUN_00658F50) puts the new date in and sets state 2, which widens it 20 px a step back to
+        // full and stops. 🟡 The step period: the timer is made with 0x42 (FUN_00748B00(1, 0x42)),
+        // read as 66 ms.
+        constexpr int32_t dayScrollStepMs = 66;
+        int32_t dayScrollState = 0;
+        auto dayScrollNextStep = std::chrono::steady_clock::now();
+        const auto startDayScrollRoll = [&]() {
+            if ( dayScrollArt.background.width() == 0 ) {
+                dayScrollShownDay = kingdom.day;
+                drawDate( true );
+                return;
+            }
+            dayScrollState = 1;
+            dayScrollNextStep = std::chrono::steady_clock::now();
+        };
+        // One step of the roll when it is due; true while it is still going.
+        const auto stepDayScroll = [&]() {
+            if ( dayScrollState == 0 )
+                return false;
+            const auto now = std::chrono::steady_clock::now();
+            bool changed = false;
+            while ( dayScrollState != 0 && now >= dayScrollNextStep ) {
+                dayScrollNextStep += std::chrono::milliseconds( dayScrollStepMs );
+                changed = true;
+                if ( dayScrollState == 1 ) {
+                    dayScrollWidth -= 20;
+                    if ( dayScrollWidth <= dayScrollArt.rolledWidth ) {
+                        dayScrollWidth = dayScrollArt.rolledWidth;
+                        dayScrollShownDay = kingdom.day;
+                        dayScrollState = 2;
+                    }
+                }
+                else {
+                    dayScrollWidth += 20;
+                    if ( dayScrollWidth >= dayScrollArt.background.width() ) {
+                        dayScrollWidth = dayScrollArt.background.width();
+                        dayScrollState = 0;
+                    }
+                }
+            }
+            if ( changed )
+                drawDate( true );
+            return dayScrollState != 0;
         };
         // The End Turn button ("end_turn" marker). layers.button.end_turn has three layers, named
         // Disabled, Highlighted and Released (the hourglass grey, glowing, gold): Released at rest,
@@ -1810,13 +1947,48 @@ namespace Game
             }
         }
         int endTurnButtonState = 0; // 0 resting, 1 hover, 2 pressed
+        // The hourglass (heroes4.exe: the adventure window keeps "animation.hourglass.flip" at
+        // +0x178 and an animation window over the End Turn button at +0x180, 100 ms a frame -
+        // FUN_004AA200). End Turn (FUN_004B2930) hides the button, shows that window and plays it
+        // from frame 0: the hourglass tips over into its box. When it is done FUN_004B41B0 hides it
+        // and shows the button again. Its 14 frames sit at the button's marker by their own
+        // offsets. (animation.hourglass.run, 18 frames of a running hourglass, is not referenced
+        // by heroes4.exe.)
+        const std::vector<engine4heroes::Sprite> hourglassFlip = loadLayers( "animation.hourglass.flip.h4d" );
+        constexpr int32_t hourglassFrameMs = 100;
+        int32_t hourglassFrame = -1; // -1: the button is shown
+        auto hourglassStart = std::chrono::steady_clock::now();
         const auto drawEndTurnButton = [&]( const bool present ) {
             if ( !endTurnButtonLoaded )
                 return;
             const engine4heroes::Sprite & image = endTurnButtonState == 2 ? endTurnButton.pressed : endTurnButtonState == 1 ? endTurnButton.glow : endTurnButton.normal;
-            const engine4heroes::Rect area{ std::min( image.x(), endTurnButton.hit.x ), std::min( image.y(), endTurnButton.hit.y ),
-                                            std::max( image.x() + image.width(), endTurnButton.hit.x + endTurnButton.hit.width ) - std::min( image.x(), endTurnButton.hit.x ),
-                                            std::max( image.y() + image.height(), endTurnButton.hit.y + endTurnButton.hit.height ) - std::min( image.y(), endTurnButton.hit.y ) };
+            engine4heroes::Rect area{ std::min( image.x(), endTurnButton.hit.x ), std::min( image.y(), endTurnButton.hit.y ),
+                                      std::max( image.x() + image.width(), endTurnButton.hit.x + endTurnButton.hit.width ) - std::min( image.x(), endTurnButton.hit.x ),
+                                      std::max( image.y() + image.height(), endTurnButton.hit.y + endTurnButton.hit.height ) - std::min( image.y(), endTurnButton.hit.y ) };
+            // The flip's frames reach a little past the button's own art.
+            for ( const engine4heroes::Sprite & frame : hourglassFlip ) {
+                const int32_t fx = adventureFrame.endTurn.x + frame.x(), fy = adventureFrame.endTurn.y + frame.y();
+                const int32_t right = std::max( area.x + area.width, fx + frame.width() ), bottom = std::max( area.y + area.height, fy + frame.height() );
+                area.x = std::min( area.x, fx );
+                area.y = std::min( area.y, fy );
+                area.width = right - area.x;
+                area.height = bottom - area.y;
+            }
+            if ( hourglassFrame >= 0 && hourglassFrame < static_cast<int32_t>( hourglassFlip.size() ) ) {
+                for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
+                    const int32_t left = std::max( piece.x(), area.x );
+                    const int32_t top = std::max( piece.y(), area.y );
+                    const int32_t right = std::min( piece.x() + piece.width(), area.x + area.width );
+                    const int32_t bottom = std::min( piece.y() + piece.height(), area.y + area.height );
+                    if ( left < right && top < bottom )
+                        engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
+                }
+                const engine4heroes::Sprite & frame = hourglassFlip[static_cast<size_t>( hourglassFrame )];
+                engine4heroes::Blit( frame, display, adventureFrame.endTurn.x + frame.x(), adventureFrame.endTurn.y + frame.y() );
+                if ( present )
+                    display.render( area );
+                return;
+            }
             for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
                 const int32_t left = std::max( piece.x(), area.x );
                 const int32_t top = std::max( piece.y(), area.y );
@@ -1839,8 +2011,15 @@ namespace Game
             drawDate( false );
             drawEndTurnButton( false );
         };
+        // What the panel draws over its own pieces (the date scroll, the End Turn hourglass, the army
+        // list and info): drawFramePieces puts these back where it has covered them. Set once they
+        // are defined.
+        std::function<void( const engine4heroes::Rect & )> redrawPanelOverlays;
         // The map is drawn UNDER the ornate bands, so after presenting any part of it the pieces
-        // that touch that part are blitted back on top. `area` is in display coordinates.
+        // that touch that part are blitted back on top. `area` is in display coordinates. The
+        // opening's bounding box reaches into the panel (its bottom right corner), so this used
+        // to paint the panel backdrop over the date scroll and the hourglass on every full
+        // redraw - while the hero walked, for instance.
         const auto drawFramePieces = [&]( const engine4heroes::Rect & area ) {
             for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
                 const int32_t left = std::max( piece.x(), area.x );
@@ -1851,6 +2030,8 @@ namespace Game
                     continue;
                 engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
             }
+            if ( redrawPanelOverlays )
+                redrawPanelOverlays( area );
         };
         const auto drawMenuButtons = [&]( const int hovered, const int pressed ) {
             if ( menuButtons.empty() )
@@ -1936,7 +2117,7 @@ namespace Game
             engine4heroes::Sprite strengthBar;
             engine4heroes::Rect portrait{ 19, 11, 52, 52 };
         };
-        const ArmyRingArt ringArt = []() {
+        ArmyRingArt ringArt = []() {
             ArmyRingArt art;
             std::vector<std::string> names;
             std::vector<engine4heroes::Sprite> images = loadLayers( "layers.adventure.army_rings.h4d", &names );
@@ -1958,7 +2139,23 @@ namespace Game
             }
             return art;
         }();
-        const engine4heroes::Sprite heroPortrait = heroPortrait52( heroKeyword( startingHero, map.gameSeed ) );
+        // DELIBERATE DIFFERENCE (user decision, 2026-09-25): at 800x600 the rings are drawn at 95%.
+        // Full size, three of them (81 px, 77 apart) from the top of the "Hero_List" column (183)
+        // end at 414, under the army strip, which starts at 406 there (its marker at 414, lifted
+        // 8 px - armyStripLift + armyInfoLift). At 95% they are 77 px, 73 apart, and end at 406.
+        // Stacked from the column's top, each ring still covers the ring slot the panel backdrop
+        // paints under it (the next ring, or the strip, covers the rest).
+        const double ringScale = display.width() == 800 ? 0.95 : 1.0;
+        const int32_t fullRingWidth = ringArt.frame.width(), fullRingHeight = ringArt.frame.height();
+        if ( ringScale != 1.0 ) {
+            for ( engine4heroes::Sprite * piece : { &ringArt.frame, &ringArt.highlight, &ringArt.empty, &ringArt.moveBar, &ringArt.strengthBar } )
+                *piece = scaledSprite( *piece, ringScale );
+            ringArt.portrait = { static_cast<int32_t>( std::lround( ringArt.portrait.x * ringScale ) ), static_cast<int32_t>( std::lround( ringArt.portrait.y * ringScale ) ),
+                                 static_cast<int32_t>( std::lround( ringArt.portrait.width * ringScale ) ),
+                                 static_cast<int32_t>( std::lround( ringArt.portrait.height * ringScale ) ) };
+        }
+        const engine4heroes::Sprite heroPortrait52Art = heroPortrait52( heroKeyword( startingHero, map.gameSeed ) );
+        const engine4heroes::Sprite heroPortrait = scaledSprite( heroPortrait52Art, ringScale );
         // The hero's own army record (its escort), for the strength.
         const H4Map::ArmyStack * heroArmy = nullptr;
         for ( const H4Map::ArmyStack & army : map.armies )
@@ -2005,11 +2202,14 @@ namespace Game
         const auto ringRects = [&]() {
             std::vector<engine4heroes::Rect> rects;
             const engine4heroes::Rect & column = adventureFrame.heroList;
-            const int32_t step = ringArt.frame.height() - 4;
-            if ( column.width <= 0 || step <= 0 )
+            // As many as fit at full size (3); the smaller 800x600 rings (ringScale) are stacked from
+            // the column's top at their own spacing, centred across it like the full-size ones.
+            const int32_t fullStep = fullRingHeight - 4;
+            const int32_t step = ringArt.frame.height() - static_cast<int32_t>( std::lround( 4 * ringScale ) );
+            if ( column.width <= 0 || fullStep <= 0 || step <= 0 )
                 return rects;
-            for ( int32_t offset = 0; offset + step <= column.height; offset += step )
-                rects.push_back( { column.x, column.y + offset, ringArt.frame.width(), ringArt.frame.height() } );
+            for ( int32_t offset = 0, slot = 0; offset + fullStep <= column.height; offset += fullStep, ++slot )
+                rects.push_back( { column.x + ( fullRingWidth - ringArt.frame.width() ) / 2, column.y + slot * step, ringArt.frame.width(), ringArt.frame.height() } );
             return rects;
         };
         std::pair<int32_t, int32_t> shownRingFill{ -1, -1 };
@@ -2177,11 +2377,48 @@ namespace Game
             }
             return places;
         }();
+        // The info area's layers, DELIBERATELY moved up 4 px from the layout (user decision,
+        // 2026-09-25) so the army strip's bottom counts clear the date scroll. The parchment scroll
+        // behind the name and stats is the panel backdrop's own art and stays where it is.
+        constexpr int32_t armyInfoLift = 4;
+        const std::map<std::string, engine4heroes::Sprite> infoPieces = [&]() {
+            std::map<std::string, engine4heroes::Sprite> pieces;
+            for ( const char * name : { "creature_name", "hero_class", "health_icon", "damage_icon", "move_icon", "mana_icon", "creature_health", "creature_damage",
+                                        "creature_move", "creature_mana", "luck", "morale", "creature icon holders", "army" } ) {
+                const auto found = adventureFrame.named.find( name );
+                if ( found == adventureFrame.named.end() )
+                    continue;
+                engine4heroes::Sprite piece = found->second;
+                piece.setPosition( piece.x(), piece.y() - armyInfoLift );
+                pieces.emplace( name, std::move( piece ) );
+            }
+            return pieces;
+        }();
         const auto namedPiece = [&]( const char * name ) -> const engine4heroes::Sprite * {
-            const auto found = adventureFrame.named.find( name );
-            return found == adventureFrame.named.end() ? nullptr : &found->second;
+            const auto found = infoPieces.find( name );
+            return found == infoPieces.end() ? nullptr : &found->second;
         };
         const auto pieceRect = []( const engine4heroes::Sprite & piece ) { return engine4heroes::Rect{ piece.x(), piece.y(), piece.width(), piece.height() }; };
+        // Where the army strip's rings start. heroes4.exe puts them at the "army" marker's corner;
+        // DELIBERATE DIFFERENCE (user's choice, 2026-09-25): the engine centres the rings under
+        // the skill holders ("Creature Icon Holders") and lifts them a little, away from the date
+        // scroll - at the marker's corner they sat right of centre and their bottom row ran into
+        // the scroll.
+        constexpr int32_t armyStripLift = 4; // 10 was "way too up" (user, 2026-09-25)
+        const std::pair<int32_t, int32_t> armyStripOrigin = [&]() -> std::pair<int32_t, int32_t> {
+            const engine4heroes::Sprite * army = namedPiece( "army" );
+            if ( army == nullptr )
+                return { 0, 0 };
+            int32_t left = std::numeric_limits<int32_t>::max(), right = std::numeric_limits<int32_t>::min();
+            for ( const CreatureRingPlace & place : creatureRingPlaces ) {
+                left = std::min( left, place.x );
+                right = std::max( right, place.x + place.piece->width() );
+            }
+            const engine4heroes::Sprite * holders = namedPiece( "creature icon holders" );
+            if ( holders == nullptr || left > right )
+                return { army->x(), army->y() - armyStripLift };
+            return { holders->x() + ( holders->width() - ( right - left ) ) / 2 - left, army->y() - armyStripLift };
+        }();
         // The screen area the info covers: its layers and the rings (which reach past "army").
         const engine4heroes::Rect armyInfoArea = [&]() {
             int32_t left = std::numeric_limits<int32_t>::max(), top = left, right = std::numeric_limits<int32_t>::min(), bottom = right;
@@ -2197,7 +2434,7 @@ namespace Game
                     add( pieceRect( *piece ) );
             if ( const engine4heroes::Sprite * army = namedPiece( "army" ) )
                 for ( const CreatureRingPlace & place : creatureRingPlaces )
-                    add( { army->x() + place.x, army->y() + place.y, place.piece->width(), place.piece->height() } );
+                    add( { armyStripOrigin.first + place.x, armyStripOrigin.second + place.y, place.piece->width(), place.piece->height() } );
             return left <= right ? engine4heroes::Rect{ left, top, right - left, bottom - top } : engine4heroes::Rect{ 0, 0, 0, 0 };
         }();
         // The screen rectangles of the seven army slots' portraits, for clicks.
@@ -2207,7 +2444,7 @@ namespace Game
             if ( army == nullptr )
                 return rects;
             for ( const CreatureRingPlace & place : creatureRingPlaces )
-                rects.push_back( { army->x() + place.x - place.piece->x() + creatureRingArt.portrait.x, army->y() + place.y - place.piece->y() + creatureRingArt.portrait.y,
+                rects.push_back( { armyStripOrigin.first + place.x - place.piece->x() + creatureRingArt.portrait.x, armyStripOrigin.second + place.y - place.piece->y() + creatureRingArt.portrait.y,
                                    creatureRingArt.portrait.width, creatureRingArt.portrait.height } );
             return rects;
         };
@@ -2240,7 +2477,8 @@ namespace Game
                 if ( const engine4heroes::Sprite * piece = namedPiece( name ) )
                     engine4heroes::Blit( *piece, display, piece->x(), piece->y() );
 
-            const auto write = [&]( const char * marker, const std::string & text, const engine4heroes::FontSize size ) {
+            // `raise` lifts the line within its box (the stat values sat low in theirs - user, 2026-09-25).
+            const auto write = [&]( const char * marker, const std::string & text, const engine4heroes::FontSize size, const int32_t raise = 0 ) {
                 const engine4heroes::Sprite * piece = namedPiece( marker );
                 if ( piece == nullptr || text.empty() )
                     return;
@@ -2248,7 +2486,7 @@ namespace Game
                 engine4heroes::Text line{ text, { size, engine4heroes::FontColor::GRAY } };
                 if ( line.width() > piece->width() && size != engine4heroes::FontSize::SMALL )
                     line = engine4heroes::Text{ text, { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
-                line.draw( piece->x() + ( piece->width() - line.width() ) / 2, piece->y() + ( piece->height() - line.height() ) / 2 + 1, display );
+                line.draw( piece->x() + ( piece->width() - line.width() ) / 2, piece->y() + ( piece->height() - line.height() ) / 2 + 1 - raise, display );
             };
             // FUN_0064CC00. A hero: its name, "Level %level %class_name" (strings.text
             // hero_level.dialog), and its stats from its level L (t_hero +0x6A0):
@@ -2279,10 +2517,10 @@ namespace Game
             }
             write( "creature_name", name, engine4heroes::FontSize::NORMAL );
             write( "hero_class", classLine, engine4heroes::FontSize::SMALL );
-            write( "creature_health", health, engine4heroes::FontSize::SMALL );
-            write( "creature_damage", damage, engine4heroes::FontSize::SMALL );
-            write( "creature_move", std::to_string( movement / 100 ) + " / " + std::to_string( dailyLandMovement / 100 ), engine4heroes::FontSize::SMALL );
-            write( "creature_mana", mana, engine4heroes::FontSize::SMALL );
+            write( "creature_health", health, engine4heroes::FontSize::SMALL, 2 );
+            write( "creature_damage", damage, engine4heroes::FontSize::SMALL, 2 );
+            write( "creature_move", std::to_string( movement / 100 ) + " / " + std::to_string( dailyLandMovement / 100 ), engine4heroes::FontSize::SMALL, 2 );
+            write( "creature_mana", mana, engine4heroes::FontSize::SMALL, 2 );
             // Morale and luck: 0 with nothing to change them. ❓ Not yet: what changes them.
             for ( const auto & [marker, icon] : { std::pair<const char *, const char *>{ "morale", "0 morale" }, { "luck", "0 luck" } } ) {
                 const engine4heroes::Sprite * piece = namedPiece( marker );
@@ -2294,28 +2532,46 @@ namespace Game
 
             // The army's slots.
             if ( const engine4heroes::Sprite * army = namedPiece( "army" ) ) {
-                const auto inset = creatureRingArt.pieces.find( "inset" );
-                const auto insetText = creatureRingArt.pieces.find( "inset_text" );
                 for ( size_t i = 0; i < creatureRingPlaces.size(); ++i ) {
                     const CreatureRingPlace & place = creatureRingPlaces[i];
-                    const int32_t x = army->x() + place.x, y = army->y() + place.y;
+                    const int32_t x = armyStripOrigin.first + place.x, y = armyStripOrigin.second + place.y;
                     // The piece's origin: its own point less its offset in the layer.
                     const int32_t originX = x - place.piece->x(), originY = y - place.piece->y();
                     if ( i < slots.size() ) {
-                        const engine4heroes::Sprite * portrait = slots[i].hero ? &heroPortrait : creatureIcon( slots[i].creature );
+                        const engine4heroes::Sprite * portrait = slots[i].hero ? &heroPortrait52Art : creatureIcon( slots[i].creature );
                         if ( portrait != nullptr && !portrait->empty() )
                             engine4heroes::Blit( *portrait, display, originX + creatureRingArt.portrait.x, originY + creatureRingArt.portrait.y );
                     }
                     const engine4heroes::Sprite & ring
                         = static_cast<int32_t>( i ) == selectedArmySlot && place.highlight != nullptr ? *place.highlight : *place.piece;
                     engine4heroes::Blit( ring, display, originX + ring.x(), originY + ring.y() );
-                    if ( i < slots.size() && !slots[i].hero && inset != creatureRingArt.pieces.end() && insetText != creatureRingArt.pieces.end() ) {
-                        engine4heroes::Blit( inset->second, display, originX + inset->second.x(), originY + inset->second.y() );
-                        // 🟡 The original's text colour is not traced ((200,200,200) is its second colour).
-                        const engine4heroes::Text count{ std::to_string( slots[i].count ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
-                        count.draw( originX + insetText->second.x() + ( insetText->second.width() - count.width() ) / 2,
-                                    originY + insetText->second.y() + ( insetText->second.height() - count.height() ) / 2 + 1, display );
-                    }
+                }
+            }
+            // The rings reach under the End Turn hourglass and the date scroll, and the backdrop put
+            // back above covered them: draw them again on top.
+            const auto overlaps = [&area]( const engine4heroes::Rect & r ) {
+                return r.width > 0 && r.x < area.x + area.width && area.x < r.x + r.width && r.y < area.y + area.height && area.y < r.y + r.height;
+            };
+            if ( overlaps( { adventureFrame.dayScroll.x, adventureFrame.dayScroll.y, 200, 48 } ) )
+                drawDate( false );
+            if ( overlaps( { adventureFrame.endTurn.x - 8, adventureFrame.endTurn.y - 8, adventureFrame.endTurn.width + 16, adventureFrame.endTurn.height + 16 } ) )
+                drawEndTurnButton( false );
+            // The counts last, on top of everything: a top-row count's banner hangs over the ring
+            // below it, which is drawn after it, and the bottom row's reach the date scroll - both
+            // hid the numbers (user report, 2026-09-25).
+            if ( namedPiece( "army" ) != nullptr ) {
+                const auto inset = creatureRingArt.pieces.find( "inset" );
+                const auto insetText = creatureRingArt.pieces.find( "inset_text" );
+                for ( size_t i = 0; i < creatureRingPlaces.size() && i < slots.size(); ++i ) {
+                    if ( slots[i].hero || inset == creatureRingArt.pieces.end() || insetText == creatureRingArt.pieces.end() )
+                        continue;
+                    const CreatureRingPlace & place = creatureRingPlaces[i];
+                    const int32_t originX = armyStripOrigin.first + place.x - place.piece->x(), originY = armyStripOrigin.second + place.y - place.piece->y();
+                    engine4heroes::Blit( inset->second, display, originX + inset->second.x(), originY + inset->second.y() );
+                    // 🟡 The original's text colour is not traced ((200,200,200) is its second colour).
+                    const engine4heroes::Text count{ std::to_string( slots[i].count ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
+                    count.draw( originX + insetText->second.x() + ( insetText->second.width() - count.width() ) / 2,
+                                originY + insetText->second.y() + ( insetText->second.height() - count.height() ) / 2 - 1, display ); // 2 px up: it sat low (user)
                 }
             }
             if ( present )
@@ -2982,11 +3238,18 @@ namespace Game
                 }
                 else {
                     const int32_t leaving = facingOf( path[i + 1].row - path[i].row, path[i + 1].col - path[i].col );
-                    // Shortest signed turn, in eighths of a circle: negative is counter-clockwise.
-                    int32_t turn = ( ( leaving - arriving ) % 8 + 8 ) % 8;
-                    if ( turn > 4 )
-                        turn -= 8;
-                    model = arrowModel( turn == 0 ? "straight" : ( turn < 0 ? "left" : "right" ), arriving, beyondToday );
+                    // heroes4.exe's name table (0x00A76430, FUN_007DBC90) by turn = (leaving -
+                    // arriving) & 7, in eighths clockwise: 0 "straight.<arriving>", 1
+                    // "right.<arriving>", 7 "left.<arriving>", and any sharper turn (2..6) a
+                    // "straight.<leaving>" - there is no curved art for them. Curving a 90-degree turn
+                    // put a stray bent arrow outside a town gate.
+                    const int32_t turn = ( ( leaving - arriving ) % 8 + 8 ) % 8;
+                    if ( turn == 1 )
+                        model = arrowModel( "right", arriving, beyondToday );
+                    else if ( turn == 7 )
+                        model = arrowModel( "left", arriving, beyondToday );
+                    else
+                        model = arrowModel( "straight", turn == 0 ? arriving : leaving, beyondToday );
                 }
                 // ObjectRenderer entries are zero-based game coordinates; paths are TileGrid (+1).
                 const int32_t x = path[i].row - 1, y = path[i].col - 1;
@@ -4220,6 +4483,24 @@ namespace Game
             display.render();
         };
 
+        redrawPanelOverlays = [&]( const engine4heroes::Rect & area ) {
+            const auto touches = [&area]( const engine4heroes::Rect & r ) {
+                return r.width > 0 && r.x < area.x + area.width && area.x < r.x + r.width && r.y < area.y + area.height && area.y < r.y + r.height;
+            };
+            const engine4heroes::Rect & dayScroll = adventureFrame.dayScroll;
+            if ( touches( { dayScroll.x, dayScroll.y, std::max( dayScroll.width, 200 ), std::max( dayScroll.height, dayScrollArt.background.height() ) } ) )
+                drawDate( false );
+            // The End Turn art and the flip reach a few pixels past the marker.
+            const engine4heroes::Rect & endTurn = adventureFrame.endTurn;
+            if ( touches( { endTurn.x - 8, endTurn.y - 8, endTurn.width + 16, endTurn.height + 16 } ) )
+                drawEndTurnButton( false );
+            const std::vector<engine4heroes::Rect> rings = ringRects();
+            if ( !rings.empty() && touches( { rings.front().x, rings.front().y, rings.front().width, rings.back().y + rings.back().height - rings.front().y } ) )
+                drawArmyList( false );
+            if ( touches( armyInfoArea ) )
+                drawArmyInfo( false );
+        };
+
         // Only the rectangles of objects whose animation frame changed (the game invalidates just
         // those, FUN_00782350): per rectangle, restore terrain, redraw every object overlapping it
         // in painter's order, present that area.
@@ -4856,6 +5137,12 @@ namespace Game
                     shownCursor = -2;
                     hoverTile = TileCoord{ -1, -1 };
                     hoverPath.clear();
+                    // The whole screen: a dialog can reach past the map onto the panel, and redraw()
+                    // alone repaints only the map, which left a strip of it behind.
+                    drawFrame();
+                    drawArmyList( false );
+                    drawArmyInfo( false );
+                    drawMenuButtons( hoveredMenuButton, pressedMenuButton );
                     redraw();
                     lastFrame = std::chrono::steady_clock::now();
                     nextFrame = lastFrame + frameInterval;
@@ -4883,7 +5170,17 @@ namespace Game
             // End Turn: its button or E (strings.text "end_turn.hot_keys"). A day passes for every
             // kingdom (startNewDay) and the date moves on. ❓ Not yet: the other players' turns and
             // the reminder about heroes that can still move (FUN_007C9160).
-            if ( endTurnButtonLoaded ) {
+            // The hourglass and the day scroll run on their own clocks after End Turn.
+            if ( hourglassFrame >= 0 ) {
+                const int32_t frame = static_cast<int32_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - hourglassStart ).count() / hourglassFrameMs );
+                if ( frame != hourglassFrame ) {
+                    hourglassFrame = frame < static_cast<int32_t>( hourglassFlip.size() ) ? frame : -1; // done: the button is back
+                    drawEndTurnButton( true );
+                }
+            }
+            stepDayScroll();
+            if ( endTurnButtonLoaded && hourglassFrame < 0 ) {
                 int nextState = 0;
                 if ( SDL_GetMouseFocus() != nullptr && ( endTurnButton.hit & events.getMouseCursorPos() ) )
                     nextState = events.isMouseLeftButtonPressedAndHeldInArea( endTurnButton.hit ) ? 2 : 1;
@@ -4892,12 +5189,18 @@ namespace Game
                     drawEndTurnButton( true );
                 }
             }
-            if ( !heroWalking && !visitDialog
+            if ( !heroWalking && !visitDialog && hourglassFrame < 0 && dayScrollState == 0
                  && ( ( endTurnButtonLoaded && events.MouseClickLeft( endTurnButton.hit ) ) || events.isKeyPressed( engine4heroes::Key::KEY_E ) ) ) {
                 // The Movement Reminder (heroes4.exe FUN_004B2930 / FUN_007C9160): while an army can
                 // still move, ask first.
                 if ( Configuration::instance().isMovementReminderEnabled() && heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].movement > 0 ) {
                     const bool endTurn = Game::confirmEndTurnWithMovementLeft( updateMenuBackground );
+                    // The whole screen, not just the map: the dialog reaches onto the panel, and a
+                    // strip of it stayed behind (user screenshot, 2026-09-25).
+                    drawFrame();
+                    drawArmyList( false );
+                    drawArmyInfo( false );
+                    drawMenuButtons( hoveredMenuButton, pressedMenuButton );
                     redraw();
                     if ( !endTurn )
                         continue;
@@ -4910,7 +5213,15 @@ namespace Game
                 endTurnMusicHold.emplace();
                 endTurnChannel = AudioManager::PlaySound( AudioId::END_TURN );
                 drawMaterials( true );
-                drawDate( true );
+                // The hourglass tips over in the button's place, and the day scroll rolls up and
+                // comes back with the new date.
+                if ( !hourglassFlip.empty() ) {
+                    hourglassFrame = 0;
+                    hourglassStart = std::chrono::steady_clock::now();
+                    endTurnButtonState = 0;
+                    drawEndTurnButton( true );
+                }
+                startDayScrollRoll();
                 const int32_t day = kingdom.day;
                 std::cout << "End turn: day " << day % 7 + 1 << " of week " << day / 7 % 4 + 1 << ", month " << day / 28 + 1 << std::endl;
                 continue;
@@ -4963,8 +5274,13 @@ namespace Game
                             return -3; // unwind every menu and terminate the application
                         hoveredMenuButton = -1;
                         pressedMenuButton = -1;
+                        // The whole screen: the scroll menu and the dialogs it opens (load, save,
+                        // confirmations) reach over the map and the panel.
+                        drawFrame();
+                        drawArmyList( false );
+                        drawArmyInfo( false );
                         drawMenuButtons( hoveredMenuButton, pressedMenuButton );
-                        display.render( menuStrip );
+                        redraw();
                     }
                     break;
                 }
