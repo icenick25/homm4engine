@@ -888,6 +888,21 @@ int main( int argc, char ** argv )
             std::cout << std::endl;
             return EXIT_SUCCESS;
         }
+        if ( argc == 3 && std::string( argv[1] ) == "--dump-layers" ) {
+            // <resource.h4d>: each layer's name, size and offset, in file order.
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            const std::vector<uint8_t> data = Assets::getRawResource( argv[2] );
+            std::vector<std::string> names;
+            const std::vector<engine4heroes::Sprite> images = data.empty() ? std::vector<engine4heroes::Sprite>{} : File::getImages( argv[2], data, &names );
+            for ( size_t i = 0; i < images.size(); ++i )
+                std::cout << ( i < names.size() ? names[i] : std::string( "?" ) ) << "\t" << images[i].width() << "x" << images[i].height() << "\tat "
+                          << images[i].x() << "," << images[i].y() << "\n";
+            std::cout << images.size() << " layers" << std::endl;
+            return data.empty() ? EXIT_FAILURE : EXIT_SUCCESS;
+        }
         if ( argc == 3 && std::string( argv[1] ) == "--dump-flag" ) {
             // <colour 0-6>: the owner flag model as the renderer gets it (AdvActor::flagModel) -
             // its frame table, speed and a checksum per image, to see that it really animates.
