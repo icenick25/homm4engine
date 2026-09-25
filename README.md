@@ -6,6 +6,11 @@ data files. It is a fork of the GPLv3
 behavior verified against the original `heroes4.exe` through reverse engineering.
 Decompiler output is used as research evidence only, never as source.
 
+![The engine running "A Land without a King" at 1280x1024](docs/images/adventure-map.jpg)
+
+*Version 0.1.5 at 1280x1024 on "A Land without a King", with the hero selected and a
+path planned. Captured with `--shot-map` using user-owned game data.*
+
 ## Goals
 
 1. Reach behavioral compatibility with Heroes IV Complete 3.0 WoW.
