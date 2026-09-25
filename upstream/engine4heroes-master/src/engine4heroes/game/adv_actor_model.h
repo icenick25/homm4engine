@@ -120,6 +120,14 @@ namespace AdvActor
     // origin is the actor tile's top vertex. nullptr if the resource is missing.
     const AdvObject::Model * neutralRingModel();
 
+    // The owner's flag of player colour 0-5, or 6 for the gray one (animation.flags.<colour>),
+    // pinned at its trailer origin: drawn at a flagged object's (flagX, flagY). Null if missing.
+    const AdvObject::Model * flagModel( uint8_t colour );
+
+    // An "animation.*" resource (layer images, then the frame-time / frame-order / pin trailer) as
+    // a model whose images are placed relative to the pin, moved down by pinOffsetY.
+    const AdvObject::Model * animationModel( const std::string & resource, const char * majorType, int32_t pinOffsetY, bool background );
+
     // The creature's own keyword for that id ("air elemental"), or "" if the id is unknown.
     std::string creatureKeyword( int32_t creatureId );
 

@@ -188,6 +188,14 @@ namespace AudioId
         // treasure objects and a treasure chest's choice.
         DIALOGUE_TREASURE,
         DIALOGUE_TREASURE_CHEST,
+        // FUN_005022A0's 0x14 (a sign or ocean bottle), FUN_005020A0's 2 (a mine is claimed,
+        // ADVENTURE_MAP.md 44), and the End Turn sting (FUN_004B2930 plays it as music).
+        DIALOGUE_SIGN,
+        MISCELLANEOUS_FLAG_MINE,
+        END_TURN,
+        // FUN_005022A0's 0x0F (a magic gem) and 0x03 (a Tree of Knowledge), ADVENTURE_MAP.md 45.
+        DIALOGUE_POWER_UP,
+        DIALOGUE_EXPERIENCE,
 
         // WARNING!!!
         // Put all entries above this line.

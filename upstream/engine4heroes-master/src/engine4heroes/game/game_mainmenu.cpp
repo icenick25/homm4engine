@@ -406,6 +406,7 @@ namespace
         std::string keyword;
         std::string name;
         std::string nameWithArticle;
+        std::string pickUpText; // "Pick Up Text", shown when a hero picks it up from the map
     };
 
     const ArtifactText * findArtifactText( const std::string & artifact )
@@ -424,8 +425,9 @@ namespace
                     const uint16_t length = stream.getLE16();
                     cells.push_back( length == 0 ? std::string() : stream.getString( length ) );
                 }
+                // Keyword, File, Name, Name With Article, Slot, Cost, Level, Help Text, Pick Up Text, ...
                 if ( cells.size() >= 4 && !cells[0].empty() )
-                    result[looseKey( cells[0] )] = { cells[0], cells[2], cells[3] };
+                    result[looseKey( cells[0] )] = { cells[0], cells[2], cells[3], cells.size() >= 9 ? cells[8] : std::string() };
             }
             return result;
         }();
@@ -457,6 +459,24 @@ namespace
                     return icons[i];
             }
         }
+        return {};
+    }
+
+    // A hero statistic's icon from layers.icons.stats.44, whose images are named after the statistic
+    // ("experience", "melee_defense", "melee_attack", "speed", "spell_points", ...) - the keywords
+    // heroes4.exe's FUN_0055B850 is given (FUN_0055A640, FUN_0055BDE0, FUN_0055BBD0, FUN_0055B220).
+    engine4heroes::Sprite findStatIcon( const std::string & statistic )
+    {
+        static const std::pair<std::vector<std::string>, std::vector<engine4heroes::Sprite>> set = []() {
+            std::pair<std::vector<std::string>, std::vector<engine4heroes::Sprite>> result;
+            const std::vector<uint8_t> data = Assets::getRawResource( "layers.icons.stats.44.h4d" );
+            if ( !data.empty() )
+                result.second = File::getImages( "layers.icons.stats.44.h4d", data, &result.first );
+            return result;
+        }();
+        for ( size_t i = 0; i < set.first.size() && i < set.second.size(); ++i )
+            if ( looseKey( set.first[i] ) == looseKey( statistic ) )
+                return set.second[i];
         return {};
     }
 
@@ -597,8 +617,11 @@ namespace
     // ❓ Not yet: where the original puts the dialog (it anchors its bottom centre at a point the
     // visit passes in - centred here), a message taller than the screen - 200 px (the original
     // scrolls it), and splitting items over several rows when they are wider than the screen.
-    void showMaterialsDialog( const std::string & titleText, const std::string & message, const std::vector<std::pair<int32_t, int32_t>> & materials,
-                              const std::vector<std::string> & artifacts, const bool preview, const std::function<void()> & updateBackground )
+    // `question`: Okay and Cancel side by side (t_basic_dialog's yes/no, FUN_00559DA0) instead of Okay
+    // alone; returns whether Okay was chosen.
+    bool showMaterialsDialog( const std::string & titleText, const std::string & message, const std::vector<std::pair<int32_t, int32_t>> & materials,
+                              const std::vector<std::string> & artifacts, const bool preview, const std::function<void()> & updateBackground,
+                              const bool question = false, const std::vector<Game::AdventureStat> & stats = {} )
     {
         auto & display = engine4heroes::Display::instance();
         auto & eventHandler = LocalEvent::Get();
@@ -637,6 +660,9 @@ namespace
         // Captioned with the artifact's name (FUN_0055C300, FUN_00430430 mode 0).
         for ( const std::string & artifact : artifacts )
             items.push_back( { findArtifactIcon( artifact ), 44, 44, Game::artifactDisplayName( artifact ) } );
+        // A hero statistic: its 44 px icon over "%+i <caption>" (FUN_0055B850).
+        for ( const Game::AdventureStat & stat : stats )
+            items.push_back( { findStatIcon( stat.icon ), 44, 44, ( stat.amount >= 0 ? "+" : "" ) + std::to_string( stat.amount ) + " " + stat.caption } );
         int32_t cellWidth = 0;
         int32_t iconRowHeight = 0;
         int32_t captionRowHeight = 0;
@@ -667,7 +693,8 @@ namespace
         const int32_t iconsY = scrollY + scrollHeight + gap;
         const int32_t captionsY = count > 0 ? iconsY + iconRowHeight + gap : iconsY;
         const int32_t buttonY = count > 0 ? captionsY + captionRowHeight + gap : iconsY;
-        const int32_t contentWidth = std::max( { banner.width(), scrollWidth, frame.padLeft + rowWidth, frame.padLeft + buttonWidth } );
+        const int32_t buttonsWidth = question ? 2 * buttonWidth + gap : buttonWidth;
+        const int32_t contentWidth = std::max( { banner.width(), scrollWidth, frame.padLeft + rowWidth, frame.padLeft + buttonsWidth } );
         const int32_t dialogWidth = frame.padLeft + contentWidth + frame.padRight;
         const int32_t dialogHeight = frame.padTop + buttonY + buttonHeight + frame.padBottom;
         const int32_t dialogX = ( display.width() - dialogWidth ) / 2;
@@ -676,7 +703,9 @@ namespace
         const auto centred = [&]( const int32_t width ) { return dialogX + frame.padLeft + ( dialogWidth - frame.padLeft - frame.padRight - width ) / 2; };
 
         engine4heroes::Button okayButton{ ImageId::LAYERS_BUTTON_OK, 3, 2 };
-        okayButton.setPosition( centred( buttonWidth ), dialogY + buttonY );
+        okayButton.setPosition( centred( buttonsWidth ), dialogY + buttonY );
+        engine4heroes::Button cancelButton{ ImageId::LAYERS_BUTTON_CANCEL, 3, 2 };
+        cancelButton.setPosition( centred( buttonsWidth ) + buttonWidth + gap, dialogY + buttonY );
         bool mouseWasDown = false;
         auto nextBackgroundFrame = std::chrono::steady_clock::now();
 
@@ -710,14 +739,16 @@ namespace
                 cellX += cellWidth + gap;
             }
             okayButton.draw( display );
+            if ( question )
+                cancelButton.draw( display );
             display.render();
         };
 
         redraw();
         if ( preview ) {
-            engine4heroes::save( display, artifacts.empty() ? "materials-dialog-preview.png" : "artifact-dialog-preview.png" );
+            engine4heroes::save( display, question ? "question-dialog-preview.png" : artifacts.empty() ? "materials-dialog-preview.png" : "artifact-dialog-preview.png" );
             engine4heroes::Copy( menuSnapshot, display );
-            return;
+            return false;
         }
         while ( eventHandler.HandleEvents( true, true ) ) {
             bool changed = false;
@@ -729,20 +760,29 @@ namespace
                 changed = true;
             }
             const bool mouseDown = eventHandler.isMouseLeftButtonPressed();
-            if ( mouseDown && !mouseWasDown && eventHandler.isMouseLeftButtonPressedInArea( okayButton.area() ) )
+            if ( mouseDown && !mouseWasDown
+                 && ( eventHandler.isMouseLeftButtonPressedInArea( okayButton.area() )
+                      || ( question && eventHandler.isMouseLeftButtonPressedInArea( cancelButton.area() ) ) ) )
                 AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
             mouseWasDown = mouseDown;
             changed |= okayButton.setReleaseIndex( eventHandler.isMouseCursorPosInArea( okayButton.area() ) ? 1 : 3 );
+            if ( question )
+                changed |= cancelButton.setReleaseIndex( eventHandler.isMouseCursorPosInArea( cancelButton.area() ) ? 1 : 3 );
             if ( changed )
                 redraw();
             okayButton.drawOnState( eventHandler.isMouseLeftButtonPressedAndHeldInArea( okayButton.area() ) );
-            if ( eventHandler.MouseClickLeft( okayButton.area() ) || eventHandler.isKeyPressed( engine4heroes::Key::KEY_ENTER )
-                 || eventHandler.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) ) {
+            if ( question )
+                cancelButton.drawOnState( eventHandler.isMouseLeftButtonPressedAndHeldInArea( cancelButton.area() ) );
+            const bool okay = eventHandler.MouseClickLeft( okayButton.area() ) || eventHandler.isKeyPressed( engine4heroes::Key::KEY_ENTER )
+                              || ( !question && eventHandler.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) );
+            const bool cancel = question && ( eventHandler.MouseClickLeft( cancelButton.area() ) || eventHandler.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) );
+            if ( okay || cancel ) {
                 engine4heroes::Copy( menuSnapshot, display );
                 display.render();
-                return;
+                return okay;
             }
         }
+        return false;
     }
 
     // Treasure chest choice (FUN_00475400 -> FUN_008C7260). The original dialog resource contains
@@ -1411,9 +1451,10 @@ namespace
                                                                             { "Show Movement Path", state.showMovementPath },
                                                                             { "Show Animations", state.showAnimations } } };
             constexpr std::array<int32_t, 5> toggleY{ 100, 140, 177, 214, 253 };
-            // Quick Combat and Movement Reminder have nothing to act on yet (no combat, no turns): greyed
-            // out, like the reserved resolutions, until they do (UI.md 2b).
-            constexpr std::array<bool, 5> toggleDisabled{ true, false, true, false, false };
+            // Quick Combat has nothing to act on yet (no combat): greyed out, like the reserved
+            // resolutions, until it does (UI.md 2b). Movement Reminder works since End Turn and
+            // movement points (ADVENTURE_MAP.md 49).
+            constexpr std::array<bool, 5> toggleDisabled{ true, false, false, false, false };
             for ( size_t i = 0; i < toggles.size(); ++i ) {
                 drawCheckbox( toggles[i].second && !toggleDisabled[i],
                               !toggleDisabled[i] && eventHandler.isMouseCursorPosInArea( { dialogX + 377, dialogY + toggleY[i], 26, 25 } ), dialogX + 377,
@@ -1523,6 +1564,7 @@ namespace
             };
             toggle( { dialogX + 158, dialogY + 187, 166, 29 }, state.fullscreen );
             toggle( { dialogX + 377, dialogY + 140, 269, 29 }, state.showCoordinates );
+            toggle( { dialogX + 377, dialogY + 177, 269, 29 }, state.movementReminder );
             toggle( { dialogX + 377, dialogY + 214, 269, 29 }, state.showMovementPath );
             toggle( { dialogX + 377, dialogY + 253, 269, 29 }, state.showAnimations );
             toggle( { dialogX + 377, dialogY + 290, 125, 29 }, state.highFps );
@@ -2890,6 +2932,12 @@ namespace Game
         return showSavedGameDialog( SavedGameDialogMode::Save, &state ).has_value();
     }
 
+    bool confirmEndTurnWithMovementLeft( const std::function<void()> & updateBackground )
+    {
+        // strings.text movement_left.misc (heroes4.exe FUN_004B2930 asks it when the reminder is on).
+        return showMessageDialog( "One or more of your armies can still move today.  Are you sure you want to end your turn?", true, false, true, updateBackground );
+    }
+
     bool confirmReturnToMainMenu( const std::function<void()> & updateBackground )
     {
         return showMessageDialog( "Are you sure you want to return to the Main Menu? Your current game will be lost.", true, false, true, updateBackground );
@@ -2908,7 +2956,15 @@ namespace Game
             problem = "no table.artifacts row";
         if ( findArtifactIcon( artifact ).empty() )
             problem += std::string( problem.empty() ? "" : ", " ) + "no icon";
+        if ( const ArtifactText * text = findArtifactText( artifact ); text != nullptr && text->pickUpText.empty() )
+            problem += std::string( problem.empty() ? "" : ", " ) + "no pick-up text";
         return problem;
+    }
+
+    std::string artifactPickUpText( const std::string & artifact )
+    {
+        const ArtifactText * text = findArtifactText( artifact );
+        return text != nullptr ? text->pickUpText : std::string();
     }
 
     std::string artifactDisplayName( const std::string & artifact, const bool withArticle )
@@ -2924,6 +2980,33 @@ namespace Game
             return name;
         const bool vowel = !name.empty() && std::string( "AEIOUaeiou" ).find( name.front() ) != std::string::npos;
         return ( vowel ? "an " : "a " ) + name;
+    }
+
+    void showAdventureStatMessage( const std::string & title, const std::string & message, const std::vector<AdventureStat> & stats,
+                                   const std::function<void()> & updateBackground )
+    {
+        showMaterialsDialog( title, message, {}, {}, false, updateBackground, false, stats );
+    }
+
+    bool askAdventureQuestion( const std::string & title, const std::string & message, const std::vector<std::pair<int32_t, int32_t>> & materials,
+                               const std::function<void()> & updateBackground )
+    {
+        return showMaterialsDialog( title, message, materials, {}, false, updateBackground, true );
+    }
+
+    void previewStatDialog()
+    {
+        showMaterialsDialog( "Arena", "The instructor hands Aine an old, dented shield and nothing else.  An hour later, Aine is a bit battered and bruised, but she has learned a little something about defense.",
+                             {}, {}, true, {}, false,
+                             { { "melee_defense", 3, "Melee Defense" }, { "melee_attack", 3, "damage" }, { "speed", 1, "speed" }, { "experience", 1000, "experience" }, { "spell_points", 6, "spell points" } } );
+    }
+
+    void previewQuestionDialog()
+    {
+        showMaterialsDialog( "Gold Vein",
+                             "This is a large deposit of gold, but without the proper equipment you will not be able to reap the benefits of these resources.  "
+                             "For 15000 gold, 20 wood and 20 ore you could build a Gold Mine here.  Do you wish to build it now?",
+                             {}, {}, true, {}, true );
     }
 
     int32_t showAdventureChoice( const std::string & message, const std::vector<AdventureChoice> & choices, const std::function<void()> & updateBackground )

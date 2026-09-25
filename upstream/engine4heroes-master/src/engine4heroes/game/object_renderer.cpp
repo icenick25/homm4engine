@@ -76,9 +76,12 @@ namespace ObjectRenderer
 
     bool Scene::framesChanged( const uint32_t fromMs, const uint32_t toMs ) const
     {
-        for ( const Entry & entry : entries )
+        for ( const Entry & entry : entries ) {
             if ( entry.model->frameCount() > 1 && entry.model->frameAt( fromMs, entry.phase ) != entry.model->frameAt( toMs, entry.phase ) )
                 return true;
+            if ( entry.flag != nullptr && entry.flag->frameAt( fromMs, entry.flagPhase ) != entry.flag->frameAt( toMs, entry.flagPhase ) )
+                return true;
+        }
         return false;
     }
 
@@ -87,12 +90,22 @@ namespace ObjectRenderer
     {
         for ( const Entry & e : entries ) {
             const AdvObject::Model & m = *e.model;
+            const int32_t originX = TerrainRenderer::tileTopX( camera, mapSize, e.x, e.y ) - camera.viewLeft + e.pixelX;
+            const int32_t originY = TerrainRenderer::tileTopY( camera, mapSize, e.x, e.y ) - camera.viewTop - e.height + e.pixelY;
+            // A waving flag redraws its own rectangle (with the object under it, as a full redraw of
+            // that area does).
+            if ( e.flag != nullptr && e.flag->frameAt( fromMs, e.flagPhase ) != e.flag->frameAt( toMs, e.flagPhase ) ) {
+                const int32_t flagX = originX + m.flagX;
+                const int32_t flagY = originY + m.flagY;
+                const TerrainRaster::ClipRect r{ std::max( flagX + e.flag->boundsLeft, 0 ), std::max( flagY + e.flag->boundsTop, 0 ),
+                                                 std::min( flagX + e.flag->boundsRight, width ), std::min( flagY + e.flag->boundsBottom, height ) };
+                if ( r.left < r.right && r.top < r.bottom )
+                    rects.push_back( r );
+            }
             // An entry whose frame is fixed by its owner (a walking hero) never changes with the
             // clock; whoever set it redraws it.
             if ( e.frame >= 0 || m.frameCount() <= 1 || m.frameAt( fromMs, e.phase ) == m.frameAt( toMs, e.phase ) )
                 continue;
-            const int32_t originX = TerrainRenderer::tileTopX( camera, mapSize, e.x, e.y ) - camera.viewLeft + e.pixelX;
-            const int32_t originY = TerrainRenderer::tileTopY( camera, mapSize, e.x, e.y ) - camera.viewTop - e.height + e.pixelY;
             const TerrainRaster::ClipRect r{ std::max( originX + m.boundsLeft, 0 ), std::max( originY + m.boundsTop, 0 ), std::min( originX + m.boundsRight, width ),
                                              std::min( originY + m.boundsBottom, height ) };
             if ( r.left < r.right && r.top < r.bottom )
@@ -154,7 +167,15 @@ namespace ObjectRenderer
                 continue;
             }
             const int32_t height = anchorHeight( object.row, object.col );
-            scene.entries.push_back( { model, object.row, object.col, height, timeOffset( index, *model ) } );
+            Entry entry{ model, object.row, object.col, height, timeOffset( index, *model ) };
+            // An owned object flies its owner's flag where its model has one (heroes4.exe
+            // FUN_00411A40: none for colour 6, unowned).
+            if ( model->hasFlag && object.owner < 6 ) {
+                entry.flag = AdvActor::flagModel( object.owner );
+                if ( entry.flag != nullptr )
+                    entry.flagPhase = timeOffset( index * 7 + 3, *entry.flag );
+            }
+            scene.entries.push_back( entry );
         }
 
         // Painter's order of the object's ANCHOR cell, the same traversal the terrain uses
@@ -248,6 +269,13 @@ namespace ObjectRenderer
             // The phase spreads the stacks' idle animations, as timeOffset does for objects.
             scene.entries.push_back( { model, x, y, height, timeOffset( map.objects.size() + index, *model ) } );
             scene.entries.back().seeThrough = true;
+            // A player's army carries that player's flag (heroes4.exe FUN_00524610 -> FUN_00403FC0;
+            // colour 6, neutral, gets none).
+            if ( army.player < 6 ) {
+                scene.entries.back().flag = AdvActor::flagModel( army.player );
+                if ( scene.entries.back().flag != nullptr )
+                    scene.entries.back().flagPhase = timeOffset( map.objects.size() + index * 7 + 5, *scene.entries.back().flag );
+            }
             // A neutral stack stands in the white highlight ring (heroes4.exe gives one to every
             // army with no owning player - FUN_00524610 -> FUN_004034B0, ADVENTURE_MAP.md 43o).
             // That includes a neutral hero's army: the rule never looks at the hero, and the
@@ -293,6 +321,8 @@ namespace ObjectRenderer
             int32_t frame;
             int32_t diagonal; // anchor x + y (+ the entry's depthBoost): the base of its sort keys
             bool seeThrough;
+            const AdvObject::Model * flag;
+            int32_t flagFrame;
         };
         std::vector<Visible> visible;
         visible.reserve( 512 );
@@ -300,12 +330,20 @@ namespace ObjectRenderer
             const int32_t originX = TerrainRenderer::tileTopX( camera, scene.mapSize, e.x, e.y ) - camera.viewLeft + e.pixelX;
             const int32_t originY = TerrainRenderer::tileTopY( camera, scene.mapSize, e.x, e.y ) - camera.viewTop - e.height + e.pixelY;
             const AdvObject::Model & m = *e.model;
-            if ( originX + m.boundsRight <= clip.left || originX + m.boundsLeft >= clip.right || originY + m.boundsBottom <= clip.top
-                 || originY + m.boundsTop >= clip.bottom )
+            const auto outside = [&clip]( const int32_t left, const int32_t top, const int32_t right, const int32_t bottom ) {
+                return right <= clip.left || left >= clip.right || bottom <= clip.top || top >= clip.bottom;
+            };
+            // A flag can stick out past its object's own art, so a repaint of just the flag's
+            // rectangle (changedRects) must still find the object that carries it.
+            const bool flagOutside = e.flag == nullptr
+                                     || outside( originX + m.flagX + e.flag->boundsLeft, originY + m.flagY + e.flag->boundsTop, originX + m.flagX + e.flag->boundsRight,
+                                                 originY + m.flagY + e.flag->boundsBottom );
+            if ( outside( originX + m.boundsLeft, originY + m.boundsTop, originX + m.boundsRight, originY + m.boundsBottom ) && flagOutside )
                 return;
             if ( m.frameCount() > 1 )
                 ++stats.animated;
-            visible.push_back( { e.model, originX, originY, e.frame >= 0 ? e.frame : m.frameAt( timeMs, e.phase ), e.x + e.y + e.depthBoost, e.seeThrough } );
+            visible.push_back( { e.model, originX, originY, e.frame >= 0 ? e.frame : m.frameAt( timeMs, e.phase ), e.x + e.y + e.depthBoost, e.seeThrough, e.flag,
+                                 e.flag != nullptr ? e.flag->frameAt( timeMs, e.flagPhase ) : -1 } );
         };
         for ( const Entry & e : scene.entries )
             consider( e );
@@ -319,10 +357,20 @@ namespace ObjectRenderer
             drawImage( surface, area, *image, v.originX + v.model->offsetX + image->left, v.originY + v.model->offsetY + image->top, opacity );
             return true;
         };
-        // The static base image (if any) under the current animation frame's image.
+        // The static base image (if any) under the current animation frame's image, then the owner's
+        // flag: heroes4.exe's FUN_0044B200 puts its frame at the object's anchor + (flagX, flagY) less
+        // the flag's pin, which the flag model's images already hold. The point is NOT shifted by the
+        // model's offsetX / offsetY (a sawmill's (-27, 0) lies on its roof; with the offset it fell
+        // 103 px left of the building).
         const auto drawObject = [&]( const Visible & v, const TerrainRaster::ClipRect & area, const int32_t opacity = 15 ) {
             const bool base = draw( v, v.model->baseFrame, area, opacity );
-            return draw( v, slot( v.model->frameImages, v.frame ), area, opacity ) || base;
+            const bool drawn = draw( v, slot( v.model->frameImages, v.frame ), area, opacity ) || base;
+            if ( v.flag != nullptr ) {
+                if ( const AdvObject::Image * image = v.flag->image( slot( v.flag->frameImages, v.flagFrame ) ) )
+                    drawImage( surface, area, *image, v.originX + v.model->flagX + image->left,
+                               v.originY + v.model->flagY + image->top, opacity );
+            }
+            return drawn;
         };
 
         for ( const Visible & v : visible )

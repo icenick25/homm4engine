@@ -110,6 +110,11 @@ namespace AdvObject
         std::string majorType;
         std::string minorType;
         std::string subType;
+        // Where an owner's flag flies (heroes4.exe's type record +0x24 / +0x14 / +0x18,
+        // ADVENTURE_MAP.md 44): in the same pixel space as the images' left / top.
+        bool hasFlag{ false };
+        int32_t flagX{ 0 };
+        int32_t flagY{ 0 };
         bool isBackground{ false };
         uint8_t deep{ 0 }; // header byte after the type strings (format > 3); meaning not traced
         std::vector<Image> images;

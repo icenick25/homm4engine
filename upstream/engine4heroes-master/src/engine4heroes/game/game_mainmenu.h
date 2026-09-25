@@ -34,15 +34,37 @@ namespace GameSave
 namespace Game
 {
     bool confirmReturnToMainMenu( const std::function<void()> & updateBackground = {} );
+    // The Movement Reminder: "One or more of your armies can still move today..." - true to end the turn.
+    bool confirmEndTurnWithMovementLeft( const std::function<void()> & updateBackground = {} );
     bool confirmRestartGame( const std::function<void()> & updateBackground = {} );
     // An adventure-map message (heroes4.exe's t_basic_dialog) under a title, with what it gave:
     // materials as (material, amount) pairs in H4Map::Material order ids, then artifacts by their
     // "artifacts.<kind>.<Name>" names. Okay closes it.
     void showAdventureMessage( const std::string & title, const std::string & message, const std::vector<std::pair<int32_t, int32_t>> & materials,
                                const std::vector<std::string> & artifacts = {}, const std::function<void()> & updateBackground = {} );
+    // A hero statistic an adventure message shows as an icon: the image's name in
+    // layers.icons.stats.44 ("experience", "melee_defense", "melee_attack", "speed", "spell_points"),
+    // the amount, and the caption after it ("Melee Defense", strings.text "*.dialog").
+    struct AdventureStat
+    {
+        std::string icon;
+        int32_t amount{};
+        std::string caption;
+    };
+    // The adventure message with those statistics under the text (a Learning Stone's +1000
+    // experience, an Arena's +3 Melee Defense).
+    void showAdventureStatMessage( const std::string & title, const std::string & message, const std::vector<AdventureStat> & stats,
+                                   const std::function<void()> & updateBackground = {} );
+    // The same dialog asking a question (a vein's "build a mine here?"): Okay and Cancel, true for Okay.
+    bool askAdventureQuestion( const std::string & title, const std::string & message, const std::vector<std::pair<int32_t, int32_t>> & materials = {},
+                               const std::function<void()> & updateBackground = {} );
+    void previewQuestionDialog();
+    void previewStatDialog();
     // An artifact's name as table.artifacts.h4d spells it ("artifacts.rings.Warlords Ring" ->
     // "Warlord's Ring"), or with its article from the "Name With Article" column ("a Warlord's Ring").
     std::string artifactDisplayName( const std::string & artifact, bool withArticle = false );
+    // Its "Pick Up Text" column: what the message says when a hero picks it up (empty if none).
+    std::string artifactPickUpText( const std::string & artifact );
     // What an adventure message could not find for an artifact - its table.artifacts.h4d row, its
     // icon - or empty when it has both (for --check-random-tables).
     std::string artifactPresentationProblem( const std::string & artifact );

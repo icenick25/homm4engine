@@ -379,8 +379,9 @@ namespace AdvObject
             if ( model.format > 3 )
                 model.deep = in.u8(); // "deep"
             if ( model.format > 4 && in.u8() == 1 ) {
-                in.s32(); // flag x
-                in.s32(); // flag y
+                model.hasFlag = true;
+                model.flagX = in.s32();
+                model.flagY = in.s32();
             }
             model.isBackground = in.u8() != 0;
             const int16_t elevationsFormat = in.s16();

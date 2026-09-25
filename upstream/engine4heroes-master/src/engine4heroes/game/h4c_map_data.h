@@ -153,6 +153,12 @@ namespace H4Map
         bool randomGender{ false };
         uint16_t portrait{};
         std::string name;
+        // H4HeroParser's level and the editor's stat bonuses (bytes after the gender).
+        uint8_t startLevel{ 0 };
+        uint8_t attackBonus{ 0 };
+        uint8_t defenseBonus{ 0 };
+        uint8_t speedBonus{ 0 };
+        uint8_t spellPointsBonus{ 0 };
     };
 
     // A placed army stack: a wandering monster group, or the escort of a hero. Slots keep the
@@ -179,9 +185,22 @@ namespace H4Map
         int32_t row{};
         int32_t col{};
         int32_t level{};
-        // H4Player colour id for the object types that have one (towns). The ids are 0-based -
-        // 0 red, 1 blue, 2 green, 3 orange, 4 purple, 5 teal - and 6 is neutral/unowned.
-        uint8_t owner{};
+        // H4Player colour id for the object types that have one (towns, mines, garrisons, windmills
+        // and the other weekly generators, lighthouses, shipyards, creature dwellings). The ids are
+        // 0-based - 0 red, 1 blue, 2 green, 3 orange, 4 purple, 5 teal - and 6 is neutral/unowned,
+        // which every other object keeps. Changes in play when an object is claimed.
+        uint8_t owner{ 6 };
+        // A sign's or ocean bottle's text (H4MessageObject), or another message object's custom text.
+        std::string message;
+        // A mine's, garrison's or abandoned mine's custom guards (H4GarrisonObject), as (creature id,
+        // count). Empty when the map sets none.
+        std::vector<std::pair<uint16_t, uint16_t>> guards;
+        // A town's garrison has a hero in it (H4CastleInfo's custom garrison); its creatures are in
+        // `guards`. Either one means taking the town is a fight (ADVENTURE_MAP.md 48).
+        bool garrisonHero{ false };
+        // A windmill's or weekly generator's days until it restocks (their +0x6C,
+        // ADVENTURE_MAP.md 44): 0 means the stock in material / materialAmount waits to be taken.
+        int32_t stockDays{ 0 };
         // A town's own name from the map (H4CastleInfo); empty when the map leaves it to the game.
         std::string townName;
 
@@ -362,6 +381,25 @@ namespace H4Map
     // choice can be re-made once the setup screen lets a player pick their alignment. See
     // SKILLS.md 6 for what the original bases it on and what is still missing.
     void resolveRandomObjects( MapData & map );
+
+    // What a mine, vein or weekly generator works with (ADVENTURE_MAP.md 44), from its object name:
+    // its material (MATERIAL_GOLD..MATERIAL_GEMS, -1 when the name is not one of them) and the minor
+    // type its texts are filed under in table.adventure object ("gold_mine", "logging_camp",
+    // "imp_pit", ...).
+    struct MaterialSite
+    {
+        int8_t material{ -1 };
+        const char * textKey{ "" };
+    };
+    MaterialSite mineSite( const std::string & objectName );
+    MaterialSite veinSite( const std::string & objectName );
+    MaterialSite weeklyGeneratorSite( const std::string & objectName );
+    // The mine a vein becomes once paid for ("mine.Vein.Wood Pile R" -> "mine.Sawmill R").
+    std::string mineOfVein( const std::string & veinName );
+    // A windmill's or weekly generator's next stock, as its daily tick re-rolls it (FUN_004787F0 /
+    // FUN_008CCBE0): a windmill 4-6 crystal, sulfur, mercury or gems; a generator its material's
+    // amount from 0x00997FF0, or half the time 500 gold instead of a non-gold material.
+    void rollWeeklyStock( PlacedObject & object, uint32_t seed );
 
     // Every object name resolveRandomObjects() can produce: each artifact, each material pile and
     // each faction's town. The "--check-random-tables" diagnostic loads all of them, so a roll can

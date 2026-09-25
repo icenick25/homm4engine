@@ -341,7 +341,10 @@ int main( int argc, char ** argv )
                                             && map.levels[static_cast<size_t>( object.level )].at( object.row, object.col ).exists;
                     std::cout << object.row + object.col << "  row=" << object.row << " col=" << object.col << " level=" << object.level << " owner=" << static_cast<int>( object.owner )
                               << " height=" << ( vertices != nullptr ? vertices->height( object.row, object.col ) : -1 )
-                              << ( tileExists ? " tile=yes  " : " tile=NO   " ) << object.majorType << " / " << object.name << std::endl;
+                              << ( tileExists ? " tile=yes  " : " tile=NO   " ) << object.majorType << " / " << object.name;
+                    for ( const auto & [creature, count] : object.guards )
+                        std::cout << ( &creature == &object.guards.front().first ? "  guards:" : "," ) << " " << count << " x " << creature;
+                    std::cout << std::endl;
                 }
                 return EXIT_SUCCESS;
             }
@@ -846,7 +849,9 @@ int main( int argc, char ** argv )
                 return EXIT_FAILURE;
             }
             std::cout << "speed " << static_cast<int>( model.animationSpeed ) << " fps, frames " << model.frameCount() << ", cycle " << model.cycleLength()
-                      << " ms, base_frame " << model.baseFrame << ", base_shadow " << model.baseShadow << "\n";
+                      << " ms, base_frame " << model.baseFrame << ", base_shadow " << model.baseShadow << ", background " << model.isBackground << ", bounds "
+                      << model.boundsLeft << "," << model.boundsTop << ".." << model.boundsRight << "," << model.boundsBottom << ", offset " << model.offsetX << ","
+                      << model.offsetY << "\n";
             for ( int32_t f = 0; f < model.frameCount(); ++f )
                 std::cout << "  frame " << f << ": image " << model.frameImages[static_cast<size_t>( f )] << ", shadow "
                           << model.shadowImages[static_cast<size_t>( f )] << "\n";
@@ -854,6 +859,57 @@ int main( int argc, char ** argv )
             for ( uint32_t t = 0; t <= 2000; t += 100 )
                 std::cout << " " << model.frameAt( t, 0 );
             std::cout << std::endl;
+            return EXIT_SUCCESS;
+        }
+        if ( argc == 3 && std::string( argv[1] ) == "--dump-flag" ) {
+            // <colour 0-6>: the owner flag model as the renderer gets it (AdvActor::flagModel) -
+            // its frame table, speed and a checksum per image, to see that it really animates.
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            const AdvObject::Model * flag = AdvActor::flagModel( static_cast<uint8_t>( std::atoi( argv[2] ) ) );
+            if ( flag == nullptr ) {
+                std::cerr << "No flag model." << std::endl;
+                return EXIT_FAILURE;
+            }
+            std::cout << "speed " << static_cast<int>( flag->animationSpeed ) << " fps, frames " << flag->frameCount() << ", cycle " << flag->cycleLength() << " ms, images "
+                      << flag->images.size() << "\n";
+            for ( size_t i = 0; i < flag->images.size(); ++i ) {
+                const AdvObject::Image & image = flag->images[i];
+                uint32_t hash = 2166136261u;
+                for ( const uint16_t c : image.color )
+                    hash = ( hash ^ c ) * 16777619u;
+                std::cout << "  image " << i << ": " << image.width << "x" << image.height << " at " << image.left << "," << image.top << " hash " << std::hex << hash
+                          << std::dec << "\n";
+            }
+            std::cout << "frame at t=0..2000 step 100:";
+            for ( uint32_t t = 0; t <= 2000; t += 100 )
+                std::cout << " " << flag->frameAt( t, 0 );
+            std::cout << std::endl;
+            // The images side by side, 4x, as flag-frames.bmp (magenta where clear).
+            constexpr int32_t zoom = 4;
+            int32_t w = 0, h = 0;
+            for ( const AdvObject::Image & image : flag->images ) {
+                w += ( image.width + 2 ) * zoom;
+                h = std::max( h, image.height * zoom );
+            }
+            engine4heroes::Image strip( w, h );
+            strip.fill( 0xFFFF00FFu );
+            int32_t x0 = 0;
+            for ( const AdvObject::Image & image : flag->images ) {
+                for ( int32_t y = 0; y < image.height * zoom; ++y )
+                    for ( int32_t x = 0; x < image.width * zoom; ++x ) {
+                        const size_t i = static_cast<size_t>( y / zoom ) * static_cast<size_t>( image.width ) + static_cast<size_t>( x / zoom );
+                        if ( image.alpha[i] == 0 )
+                            continue;
+                        const uint16_t c = image.color[i];
+                        const uint32_t r = ( ( c >> 11 ) & 0x1F ) * 255 / 31, g = ( ( c >> 5 ) & 0x3F ) * 255 / 63, b = ( c & 0x1F ) * 255 / 31;
+                        strip.image()[static_cast<size_t>( y ) * static_cast<size_t>( w ) + static_cast<size_t>( x0 + x )] = 0xFF000000u | ( b << 16 ) | ( g << 8 ) | r;
+                    }
+                x0 += ( image.width + 2 ) * zoom;
+            }
+            engine4heroes::save( strip, "flag-frames.bmp" );
             return EXIT_SUCCESS;
         }
         if ( argc == 3 && std::string( argv[1] ) == "--find-placeholder-art" ) {
@@ -2342,7 +2398,7 @@ int main( int argc, char ** argv )
             // did not load), then holds the music as a visit's dialog does and prints its gain.
             AudioManager::PlayMusicAsync( AudioId::TERRAIN_GRASS, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE, 0, 12500 );
             std::this_thread::sleep_for( std::chrono::seconds( 2 ) );
-            for ( int id = AudioId::MISCELLANEOUS_PICK_UP_01; id <= AudioId::DIALOGUE_TREASURE_CHEST; ++id ) {
+            for ( int id = AudioId::MISCELLANEOUS_PICK_UP_01; id <= AudioId::DIALOGUE_EXPERIENCE; ++id ) {
                 std::cout << Assets::getAudioString( id ) << ": channel " << AudioManager::PlaySound( id ) << std::endl;
                 std::this_thread::sleep_for( std::chrono::milliseconds( id >= AudioId::DIALOGUE_TREASURE ? 4000 : 1200 ) );
             }
@@ -2370,6 +2426,16 @@ int main( int argc, char ** argv )
         }
         if ( argc == 2 && std::string( argv[1] ) == "--preview-artifact-dialog" ) {
             Game::previewArtifactDialog();
+            return EXIT_SUCCESS;
+        }
+        if ( argc == 2 && std::string( argv[1] ) == "--preview-stat-dialog" ) {
+            // An adventure message with every hero-statistic icon, saved as materials-dialog-preview.png.
+            Game::previewStatDialog();
+            return EXIT_SUCCESS;
+        }
+        if ( argc == 2 && std::string( argv[1] ) == "--preview-question-dialog" ) {
+            // A vein's build question (Okay / Cancel), saved as question-dialog-preview.png.
+            Game::previewQuestionDialog();
             return EXIT_SUCCESS;
         }
         if ( argc == 2 && std::string( argv[1] ) == "--preview-wagon-dialog" ) {

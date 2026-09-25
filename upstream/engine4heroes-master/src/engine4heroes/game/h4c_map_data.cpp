@@ -396,11 +396,11 @@ namespace
         const uint16_t portrait = readU16( in ); // hero portrait selection
         const uint8_t mainClass = in.get();
         const uint8_t gender = in.get();
-        in.get(); // level
-        in.get(); // attack bonus
-        in.get(); // defense bonus
-        in.get(); // speed bonus
-        in.get(); // spell points bonus
+        const uint8_t level = in.get();
+        const uint8_t attackBonus = in.get();
+        const uint8_t defenseBonus = in.get();
+        const uint8_t speedBonus = in.get();
+        const uint8_t spellPointsBonus = in.get();
         skipString16( in ); // bio
         const std::string name = readString16( in );
         if ( in.get() == 1 ) // has custom skills
@@ -416,6 +416,11 @@ namespace
             outHero->mainClass = mainClass;
             outHero->gender = gender;
             outHero->name = name;
+            outHero->startLevel = level;
+            outHero->attackBonus = attackBonus;
+            outHero->defenseBonus = defenseBonus;
+            outHero->speedBonus = speedBonus;
+            outHero->spellPointsBonus = spellPointsBonus;
         }
     }
 
@@ -469,17 +474,19 @@ namespace
             skipObjectTriggerableEvent( in );
     }
 
-    // H4GarrisonObject: a mine, garrison, or abandoned mine.
-    void skipGarrisonObject( ROStreamBuf & in, const bool isAbandoned )
+    // H4GarrisonObject: a mine, garrison, or abandoned mine - its owner (not stored for an abandoned
+    // mine, which starts unowned) and custom guards.
+    void skipGarrisonObject( ROStreamBuf & in, const bool isAbandoned, uint8_t & owner, H4Map::PlacedObject * out )
     {
         if ( !isAbandoned ) {
             const uint8_t player = in.get();
+            owner = player;
             if ( player != 6 ) // not NEUTRAL
                 in.get(); // can-remove-creatures flag
         }
         skipObjectEventsGarrison( in, 4 ); // Attacked, Captured, Victorious, Entered
         if ( in.get() == 1 ) // has custom garrison
-            parseCombatSlots( in, nullptr );
+            parseCombatSlots( in, nullptr, out != nullptr ? &out->guards : nullptr );
     }
 
     // H4Util.H4LinkageObject: how a castle/random-castle placeholder is linked to a starting
@@ -502,9 +509,9 @@ namespace
     }
 
     // H4CreatureDwelling: a (possibly random-faction) creature dwelling.
-    void skipCreatureDwelling( ROStreamBuf & in, const bool isRandom, H4Map::PlacedObject * out = nullptr )
+    void skipCreatureDwelling( ROStreamBuf & in, const bool isRandom, uint8_t & owner, H4Map::PlacedObject * out = nullptr )
     {
-        in.get(); // owner
+        owner = in.get();
         const uint16_t numTriggerable = readU16( in );
         for ( uint16_t i = 0; i < numTriggerable; ++i )
             skipObjectTriggerableEvent( in );
@@ -513,18 +520,20 @@ namespace
     }
 
     // H4WeeklyMineObject: windmill/lighthouse/shipyard/weekly-material dwelling.
-    void skipWeeklyMineObject( ROStreamBuf & in )
+    void skipWeeklyMineObject( ROStreamBuf & in, uint8_t & owner )
     {
-        in.get(); // owner
+        owner = in.get();
         const uint16_t numTriggerable = readU16( in );
         for ( uint16_t i = 0; i < numTriggerable; ++i )
             skipObjectTriggerableEvent( in );
     }
 
     // H4MessageObject: pandoras_box/gateway/teleporter/sign/etc - just an optional custom text.
-    void skipMessageObject( ROStreamBuf & in )
+    void skipMessageObject( ROStreamBuf & in, H4Map::PlacedObject * out )
     {
-        skipString16( in );
+        std::string message = readString16( in );
+        if ( out != nullptr )
+            out->message = std::move( message );
     }
 
     // H4RandomCreature: a "random_monster" placeholder.
@@ -612,8 +621,12 @@ namespace
         std::string name = readString16( in ); // the town's own name (empty: the game picks one)
         if ( out != nullptr )
             out->townName = std::move( name );
-        if ( in.get() == 1 ) // has custom garrison
-            parseCombatSlots( in, nullptr ); // garrison hero (if any) isn't a free-roaming hero for this slice
+        if ( in.get() == 1 ) { // has custom garrison: its creatures, and whether a hero is in it
+            H4Map::Hero garrisonHero;
+            const bool hasHero = parseCombatSlots( in, &garrisonHero, out != nullptr ? &out->guards : nullptr );
+            if ( out != nullptr )
+                out->garrisonHero = hasHero;
+        }
         if ( in.get() == 1 ) // has custom buildings
             in.skip( 12 ); // 6 bytes constructed mask + 6 bytes banned mask
         else
@@ -742,24 +755,24 @@ namespace
             return;
         }
         if ( majorType == "mine" || majorType == "garrison" ) {
-            skipGarrisonObject( in, false );
+            skipGarrisonObject( in, false, owner, out );
             return;
         }
         if ( majorType == "abandoned_mine" ) {
-            skipGarrisonObject( in, true );
+            skipGarrisonObject( in, true, owner, out );
             return;
         }
         if ( contains( majorType, "weekly_material" ) || majorType == "windmill" || majorType == "lighthouse" || majorType == "shipyard" ) {
-            skipWeeklyMineObject( in );
+            skipWeeklyMineObject( in, owner );
             return;
         }
         if ( majorType == "pandoras_box" || majorType == "gateway" || contains( majorType, "teleporter" ) || majorType == "deletion_marker"
              || majorType == "event_trigger" || majorType == "ocean_bottle" || majorType == "sign" ) {
-            skipMessageObject( in );
+            skipMessageObject( in, out );
             return;
         }
         if ( contains( majorType, "creature_dwelling" ) ) {
-            skipCreatureDwelling( in, contains( majorType, "random" ), out );
+            skipCreatureDwelling( in, contains( majorType, "random" ), owner, out );
             return;
         }
         if ( majorType == "seers_hut" || majorType == "quest_gate" || majorType == "quest_guard" ) {
@@ -840,7 +853,7 @@ namespace
                 const NameProperties nameProps = readNameProperties( in );
                 if ( parseTrace() )
                     std::cerr << "  " << nameProps.majorType << " / " << nameProps.name << std::endl;
-                uint8_t owner = 0;
+                uint8_t owner = 6;
                 H4Map::PlacedObject object{};
                 object.row = props.row;
                 object.col = props.col;
@@ -1845,7 +1858,117 @@ namespace H4Map
             for ( int32_t level = 1; level <= 5; ++level )
                 names.emplace_back( std::string( "shrines." ) + alignmentName( school ) + " " + std::to_string( level ) );
         }
+        // What a random weekly generator becomes, and the mine every vein turns into.
+        for ( const char * generator : { "woodcutters_cottage", "Miner's Guilds", "Crystal Pool", "Imp Pit", "Apprentice's Lab", "Leprechaun" } )
+            names.emplace_back( std::string( "mine.Weekly." ) + generator );
+        for ( const char * vein : { "Gold", "Wood Pile", "Ore", "Crystal", "Sulfur", "Cinnabar", "Gem" } ) {
+            names.emplace_back( mineOfVein( std::string( "mine.Vein." ) + vein ) );
+            names.emplace_back( mineOfVein( std::string( "mine.Vein." ) + vein + " R" ) );
+        }
         return names;
+    }
+
+    MaterialSite mineSite( const std::string & objectName )
+    {
+        const std::string name = toLower( objectName );
+        if ( name.rfind( "mine.", 0 ) != 0 || name.find( "vein" ) != std::string::npos || name.find( "weekly" ) != std::string::npos )
+            return {};
+        static const std::array<std::pair<const char *, MaterialSite>, 7> sites{ { { "gold", { MATERIAL_GOLD, "gold_mine" } },
+                                                                                  { "sawmill", { MATERIAL_WOOD, "sawmill" } },
+                                                                                  { "ore pit", { MATERIAL_ORE, "ore_pit" } },
+                                                                                  { "crystal", { MATERIAL_CRYSTAL, "crystal_mine" } },
+                                                                                  { "sulfur", { MATERIAL_SULFUR, "sulfur_mine" } },
+                                                                                  { "alchemist", { MATERIAL_MERCURY, "alchemists_lab" } },
+                                                                                  { "gem", { MATERIAL_GEMS, "gem_mine" } } } };
+        for ( const auto & [key, site] : sites )
+            if ( name.find( key ) != std::string::npos )
+                return site;
+        return {};
+    }
+
+    MaterialSite veinSite( const std::string & objectName )
+    {
+        const std::string name = toLower( objectName );
+        static const std::array<std::pair<const char *, MaterialSite>, 7> sites{ { { "gold", { MATERIAL_GOLD, "gold_vein" } },
+                                                                                  { "wood pile", { MATERIAL_WOOD, "logging_camp" } },
+                                                                                  { "ore", { MATERIAL_ORE, "ore_deposit" } },
+                                                                                  { "crystal", { MATERIAL_CRYSTAL, "crystal_vein" } },
+                                                                                  { "sulfur", { MATERIAL_SULFUR, "sulfur_vein" } },
+                                                                                  { "cinnabar", { MATERIAL_MERCURY, "cinnabar_deposit" } },
+                                                                                  { "gem", { MATERIAL_GEMS, "gem_vein" } } } };
+        const size_t at = name.find( "vein." );
+        if ( at == std::string::npos )
+            return {};
+        const std::string kind = name.substr( at + 5 );
+        for ( const auto & [key, site] : sites )
+            if ( kind.rfind( key, 0 ) == 0 )
+                return site;
+        return {};
+    }
+
+    MaterialSite weeklyGeneratorSite( const std::string & objectName )
+    {
+        const std::string name = toLower( objectName );
+        static const std::array<std::pair<const char *, MaterialSite>, 7> sites{ { { "water wheel", { MATERIAL_GOLD, "water_wheel" } },
+                                                                                  { "woodcutter", { MATERIAL_WOOD, "woodcutters_cottage" } },
+                                                                                  { "miner", { MATERIAL_ORE, "miners_guild" } },
+                                                                                  { "crystal pool", { MATERIAL_CRYSTAL, "crystal_garden" } },
+                                                                                  { "imp pit", { MATERIAL_SULFUR, "imp_pit" } },
+                                                                                  { "apprentice", { MATERIAL_MERCURY, "apprentices_lab" } },
+                                                                                  { "leprechaun", { MATERIAL_GEMS, "leprechaun" } } } };
+        if ( name.find( "weekly" ) == std::string::npos )
+            return {};
+        for ( const auto & [key, site] : sites )
+            if ( name.find( key ) != std::string::npos )
+                return site;
+        return {};
+    }
+
+    std::string mineOfVein( const std::string & veinName )
+    {
+        // The vein's own name after "Vein.", mapped to the mine models' names; the R (mirrored)
+        // variant stays.
+        const std::string lower = toLower( veinName );
+        const bool mirrored = lower.size() > 2 && lower.compare( lower.size() - 2, 2, " r" ) == 0;
+        static const std::array<std::pair<const char *, const char *>, 7> mines{ { { "gold", "Gold" },
+                                                                                  { "wood pile", "Sawmill" },
+                                                                                  { "ore", "Ore Pit" },
+                                                                                  { "crystal", "Crystal" },
+                                                                                  { "sulfur", "Sulfur" },
+                                                                                  { "cinnabar", "Alchemists Lab" },
+                                                                                  { "gem", "Gem" } } };
+        const size_t at = lower.find( "vein." );
+        if ( at == std::string::npos )
+            return {};
+        const std::string kind = lower.substr( at + 5 );
+        for ( const auto & [key, mine] : mines )
+            if ( kind.rfind( key, 0 ) == 0 )
+                return std::string( "mine." ) + mine + ( mirrored ? " R" : "" );
+        return {};
+    }
+
+    void rollWeeklyStock( PlacedObject & object, const uint32_t seed )
+    {
+        const uint32_t first = ( seed >> 16 ) & 0x7FFFu;
+        const uint32_t second = ( mixSeed( seed ) >> 16 ) & 0x7FFFu;
+        if ( object.majorType == "windmill" ) {
+            // FUN_00477CD0 / FUN_004787F0: r & 3 -> crystal, sulfur, mercury, gems; then r % 3 + 4.
+            object.material = static_cast<int8_t>( MATERIAL_CRYSTAL + static_cast<int32_t>( first & 3u ) );
+            object.materialAmount = static_cast<int32_t>( second % 3u + 4u );
+            return;
+        }
+        // FUN_008CBD10 / FUN_008CCBE0: the type's material in the table at 0x00997FF0; a non-gold one
+        // becomes 500 gold when r & 1 == 0.
+        static constexpr std::array<int32_t, MATERIAL_COUNT> weeklyAmount{ 1000, 10, 10, 5, 5, 5, 5 };
+        const MaterialSite site = weeklyGeneratorSite( object.name );
+        if ( site.material < 0 )
+            return;
+        object.material = site.material;
+        object.materialAmount = weeklyAmount[static_cast<size_t>( site.material )];
+        if ( site.material != MATERIAL_GOLD && ( first & 1u ) == 0 ) {
+            object.material = MATERIAL_GOLD;
+            object.materialAmount = 500;
+        }
     }
 
     void resolveRandomObjects( MapData & map )
@@ -2347,6 +2470,44 @@ namespace H4Map
             default:
                 object.contents[MATERIAL_GOLD] = 1000;
                 break;
+            }
+        }
+
+        // Random weekly generators (t_random_weekly_generator, FUN_008CD090): one draw, r % 6 + 1 -
+        // wood..gems, never the water wheel's gold - picks the generator from the names at
+        // 0x00A874FC. Then every windmill and weekly generator gets its first stock, taken by the
+        // first visitor, and flotsam its contents (FUN_0071AFE0: wood r % 6 + 5, gold
+        // (10 - wood) x 100). ADVENTURE_MAP.md 44.
+        static constexpr std::array<std::pair<const char *, const char *>, 6> randomGenerators{ { { "mine.Weekly.woodcutters_cottage", "woodcutters_cottage" },
+                                                                                               { "mine.Weekly.Miner's Guilds", "miners_guild" },
+                                                                                               { "mine.Weekly.Crystal Pool", "crystal_garden" },
+                                                                                               { "mine.Weekly.Imp Pit", "imp_pit" },
+                                                                                               { "mine.Weekly.Apprentice's Lab", "apprentices_lab" },
+                                                                                               { "mine.Weekly.Leprechaun", "leprechaun" } } };
+        for ( PlacedObject & object : map.objects ) {
+            const uint32_t seed = mixSeed( map.gameSeed + static_cast<uint32_t>( object.row ) * 7919u + static_cast<uint32_t>( object.col ) * 23u );
+            if ( object.majorType == "random_weekly_material_generator" ) {
+                const auto & [name, minor] = randomGenerators[( ( seed >> 16 ) & 0x7FFFu ) % randomGenerators.size()];
+                object.name = name;
+                object.majorType = "weekly_material_generator";
+                object.minorType = minor;
+                object.resolvedFromRandom = true;
+            }
+            if ( object.majorType == "windmill" || object.majorType == "weekly_material_generator" ) {
+                rollWeeklyStock( object, mixSeed( seed ) );
+                object.stockDays = 0;
+            }
+            else if ( object.majorType == "tree_of_knowledge" ) {
+                // FUN_00476DF0: one draw, r & 1 - 0 asks 2500 gold, 1 asks 5 gems (ADVENTURE_MAP.md 45).
+                const bool gems = ( ( seed >> 16 ) & 1u ) != 0;
+                object.material = static_cast<int8_t>( gems ? MATERIAL_GEMS : MATERIAL_GOLD );
+                object.materialAmount = gems ? 5 : 2500;
+            }
+            else if ( object.majorType == "flotsam" ) {
+                const int32_t wood = static_cast<int32_t>( ( ( seed >> 16 ) & 0x7FFFu ) % 6u + 5u );
+                object.contents = {};
+                object.contents[MATERIAL_WOOD] = wood;
+                object.contents[MATERIAL_GOLD] = ( 10 - wood ) * 100;
             }
         }
 

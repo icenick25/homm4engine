@@ -68,6 +68,7 @@
 #include <limits>
 #include <string>
 #include <map>
+#include <set>
 #include <iomanip>
 #include <iostream>
 #include <ostream>
@@ -265,9 +266,54 @@ namespace
     //   zig-zagged through the gaps of tree bands.
     // - among equally cheap paths the one with the fewest changes of direction wins, which keeps
     //   runs straight. That needs the direction a tile was entered in as part of the search state.
-    constexpr int64_t straightStepCost = 100;
-    constexpr int64_t diagonalStepCost = 150;
     constexpr int64_t turnScale = 1024; // step costs dominate; one unit per turn only breaks ties
+
+    // The movement points one step costs a land army (heroes4.exe's path finder FUN_004FF180,
+    // ADVENTURE_MAP.md 43w / 49): the terrain of the tile it enters (FUN_00651260: 100, rough / lava /
+    // cursed ground / scorched earth / field of glory 125, sand / water and ice rivers 150, snow 175,
+    // swamp 200); on a road - both tiles have one - 75, or 100 for road type 2 (tile word bits 6-7 =
+    // 0x80); then half as much again for a diagonal (screen N / E / S / W) step.
+    // ❓ Not yet: creatures' own terrain costs (the army's is the max over its creatures',
+    // FUN_0063FE30) and skills that lower them.
+    int32_t stepCost( const H4Map::MapData & map, const int32_t level, const TileCoord & from, const TileCoord & to )
+    {
+        const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( level )];
+        const H4Map::Tile & fromTile = grid.at( from.row, from.col );
+        const H4Map::Tile & toTile = grid.at( to.row, to.col );
+        int32_t cost = 100;
+        const int32_t fromRoad = fromTile.roadCode & 3;
+        const int32_t toRoad = toTile.roadCode & 3;
+        if ( fromRoad != 0 && toRoad != 0 ) {
+            cost = toRoad == 2 ? 100 : 75;
+        }
+        else {
+            switch ( toTile.terrainCode & 0x1F ) {
+            case 2: // rough
+            case 4: // lava
+            case 15: // cursed ground
+            case 16: // scorched earth
+            case 18: // field of glory
+                cost = 125;
+                break;
+            case 6: // sand
+            case 9: // water river
+            case 11: // ice river
+                cost = 150;
+                break;
+            case 5: // snow
+                cost = 175;
+                break;
+            case 3: // swamp
+                cost = 200;
+                break;
+            default:
+                break;
+            }
+        }
+        if ( to.row != from.row && to.col != from.col )
+            cost += cost / 2;
+        return cost;
+    }
 
     std::vector<TileCoord> findPath( const H4Map::MapData & map, const int32_t level, const TileCoord & start, const TileCoord & target,
                                       const std::unordered_set<TileCoord, TileCoordHash> & occupied,
@@ -321,7 +367,7 @@ namespace
                      && ( objectBlocked.count( TileCoord{ current.row + dRow, current.col } ) != 0
                           || objectBlocked.count( TileCoord{ current.row, current.col + dCol } ) != 0 ) )
                     continue;
-                const int64_t step = diagonal ? diagonalStepCost : straightStepCost;
+                const int64_t step = stepCost( map, level, current, to );
                 const int64_t turn = ( direction != noDirection && direction != next ) ? 1 : 0;
                 const int64_t nextCost = currentCost + step * turnScale + turn;
                 const size_t nextState = stateOf( to, next );
@@ -347,7 +393,7 @@ namespace
 
     // What findPath() would charge for walking `path` from `start`: its steps, then one unit per
     // change of direction. Picks the cheapest of several ways into an object, one per entrance.
-    int64_t pathCost( const TileCoord & start, const std::vector<TileCoord> & path )
+    int64_t pathCost( const H4Map::MapData & map, const int32_t level, const TileCoord & start, const std::vector<TileCoord> & path )
     {
         int64_t cost = 0;
         TileCoord previous = start;
@@ -355,7 +401,7 @@ namespace
         for ( const TileCoord & tile : path ) {
             const int32_t dRow = tile.row - previous.row;
             const int32_t dCol = tile.col - previous.col;
-            cost += ( dRow != 0 && dCol != 0 ? diagonalStepCost : straightStepCost ) * turnScale;
+            cost += static_cast<int64_t>( stepCost( map, level, previous, tile ) ) * turnScale;
             const int32_t direction = ( dRow + 1 ) * 3 + ( dCol + 1 );
             if ( lastDirection >= 0 && direction != lastDirection )
                 ++cost;
@@ -388,6 +434,17 @@ namespace
         // Where each material's amount is written (its "<material>_number" marker), in
         // H4Map::Material order; empty when the layout has none.
         std::array<engine4heroes::Rect, H4Map::MATERIAL_COUNT> materialValues{};
+        // The End Turn button's and the date scroll's markers ("end_turn", "day_scroll"); empty when
+        // the layout has none.
+        engine4heroes::Rect endTurn{ 0, 0, 0, 0 };
+        engine4heroes::Rect dayScroll{ 0, 0, 0, 0 };
+        // The army list's column ("Hero_List"): heroes4.exe's t_army_list_window stacks its rings
+        // down it. Empty when the layout has none.
+        engine4heroes::Rect heroList{ 0, 0, 0, 0 };
+        // Every layout layer by its lower-cased name, markers included: the army info area's
+        // pieces (its icons are art hidden under the panel backdrop until an army is shown) and
+        // the rectangles its texts go in.
+        std::map<std::string, engine4heroes::Sprite> named;
     };
     std::vector<engine4heroes::Sprite> loadLayers( const std::string & resource, std::vector<std::string> * names = nullptr )
     {
@@ -691,6 +748,13 @@ namespace
                 if ( lower == markerNames[material] )
                     frame.materialValues[material] = { frame.pieces[i].x(), frame.pieces[i].y(), frame.pieces[i].width(), frame.pieces[i].height() };
             }
+            if ( lower == "end_turn" )
+                frame.endTurn = { frame.pieces[i].x(), frame.pieces[i].y(), frame.pieces[i].width(), frame.pieces[i].height() };
+            if ( lower == "day_scroll" )
+                frame.dayScroll = { frame.pieces[i].x(), frame.pieces[i].y(), frame.pieces[i].width(), frame.pieces[i].height() };
+            if ( lower == "hero_list" )
+                frame.heroList = { frame.pieces[i].x(), frame.pieces[i].y(), frame.pieces[i].width(), frame.pieces[i].height() };
+            frame.named.emplace( lower, frame.pieces[i] );
         }
 
         // Only the five covered resource icons need to move in front of the panel backdrop.
@@ -1022,9 +1086,34 @@ namespace
     struct Kingdom
     {
         std::array<Materials, 6> materials{};
-        // The played hero's experience, by colour: the engine plays one hero per player and heroes have no
-        // experience of their own yet - a treasure chest's donated gold is counted here until they do.
-        std::array<int32_t, 6> heroExperience{};
+        // Days since the scenario began: 0 is Month 1, Week 1, Day 1 (the day scroll,
+        // heroes4.exe FUN_00658A10). End Turn moves it on.
+        int32_t day{ 0 };
+        // The played hero of each colour (the engine plays one hero per player): what the map's
+        // objects have given it, in heroes4.exe's t_hero fields (ADVENTURE_MAP.md 45).
+        struct HeroState
+        {
+            int32_t experience{ 0 }; // +0x630
+            int32_t damage{ 0 }; // +0x18: Training Grounds +3, Ruby of Offense +6
+            int32_t defense{ 0 }; // +0x20: Arena +3, Sapphire of Defense +6
+            int32_t speed{ 0 }; // +0x28: Mercenary Camp +1, Emerald of Speed +2
+            int32_t spellPoints{ 0 }; // +0x2C, the maximum: Opal of Magic +6
+            int32_t dreamTeacherVisits{ 0 }; // +0x7A0: the next Dream Teacher gives (visits + 1) x 500
+            // What the hero carries, as "artifacts.<kind>.<Name>" names, in the order it got them.
+            // ❓ Not yet: equipping them into slots and their effects.
+            std::vector<std::string> artifacts;
+            // The objects this hero has used, where each hero may use one only once (their
+            // map.objects index): heroes4.exe's per-hero visited set, FUN_0072C480 / FUN_0072C4E0.
+            std::set<size_t> visited;
+            bool started{ false }; // set from the map's hero once (its level and bonuses)
+            // Movement points left today. Every land army gets 1500 a day: a hero's
+            // FUN_00731A60 = 1500 x (the table at 0x0098912C for its movement skill level: 100 without
+            // it, 125 / 150 / 200 / 250 / 300) + its artifacts' percentage, and each creature's
+            // FUN_00651170 = 1500 on land; the army goes as far as its slowest member
+            // (ADVENTURE_MAP.md 49). ❓ Not yet: the skill and artifact bonuses, boats.
+            int32_t movement{ 1500 };
+        };
+        std::array<HeroState, 6> heroes{};
     };
 
     // The starting materials, heroes4.exe 0x0098E9E8: `FUN_007E1030(computer, difficulty)` copies
@@ -1048,6 +1137,207 @@ namespace
     // minor type (empty to match any) and keyword - e.g. "campfire" / "" / "Initial". Layout as table.heroes.h4d: u32 rows, per row u16
     // cells, each a u16-length string; columns Major Type, Minor Type, Subtype, Keyword, Text. Empty
     // when there is no such row.
+    // A creature's name from table.creatures.h4d (its Name or Plural Name column), found by the
+    // keyword the engine files it under; the keyword itself when the table has no row.
+    std::string creatureName( const int32_t creatureId, const bool plural )
+    {
+        static const std::map<std::string, std::pair<std::string, std::string>> names = []() {
+            std::map<std::string, std::pair<std::string, std::string>> result;
+            const std::vector<uint8_t> data = Assets::getRawResource( "table.creatures.h4d" );
+            if ( data.size() < 4 )
+                return result;
+            ROStreamBuf stream( data );
+            const uint32_t count = stream.getLE32();
+            for ( uint32_t row = 0; row < count && !stream.fail(); ++row ) {
+                const uint16_t cellCount = stream.getLE16();
+                std::vector<std::string> cells;
+                for ( uint16_t cell = 0; cell < cellCount && !stream.fail(); ++cell ) {
+                    const uint16_t length = stream.getLE16();
+                    cells.push_back( length == 0 ? std::string() : stream.getString( length ) );
+                }
+                // Keyword, Name, Name with article, Plural Name, ...
+                if ( cells.size() >= 4 && !cells[0].empty() ) {
+                    std::string key = cells[0];
+                    std::transform( key.begin(), key.end(), key.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    result[key] = { cells[1], cells[3] };
+                }
+            }
+            return result;
+        }();
+        std::string keyword = AdvActor::creatureKeyword( creatureId );
+        std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+        const auto found = names.find( keyword );
+        if ( found == names.end() )
+            return keyword;
+        return plural ? found->second.second : found->second.first;
+    }
+
+    // A creature's whole row of table.creatures.h4d, by the keyword the engine files it under; null
+    // when the table has none. Columns: Keyword, Name, Name with article, Plural Name, Plural with
+    // article, Level, Alignment, Hit Points, (Dmg) Low, High, Attack, Defense, Move, Speed, Shots,
+    // Spell Points, Spell Power, Weekly Growth, (Cost) Gold .. Gems, Experience, Short Help Text,
+    // Long Help Text.
+    const std::vector<std::string> * creatureRow( const int32_t creatureId )
+    {
+        static const std::map<std::string, std::vector<std::string>> rows = []() {
+            std::map<std::string, std::vector<std::string>> result;
+            const std::vector<uint8_t> data = Assets::getRawResource( "table.creatures.h4d" );
+            if ( data.size() < 4 )
+                return result;
+            ROStreamBuf stream( data );
+            const uint32_t count = stream.getLE32();
+            for ( uint32_t row = 0; row < count && !stream.fail(); ++row ) {
+                const uint16_t cellCount = stream.getLE16();
+                std::vector<std::string> cells;
+                for ( uint16_t cell = 0; cell < cellCount && !stream.fail(); ++cell ) {
+                    const uint16_t length = stream.getLE16();
+                    cells.push_back( length == 0 ? std::string() : stream.getString( length ) );
+                }
+                if ( row >= 2 && cells.size() >= 26 && !cells[0].empty() ) {
+                    std::string key = cells[0];
+                    std::transform( key.begin(), key.end(), key.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    result[key] = std::move( cells );
+                }
+            }
+            return result;
+        }();
+        std::string keyword = AdvActor::creatureKeyword( creatureId );
+        std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+        const auto found = rows.find( keyword );
+        return found == rows.end() ? nullptr : &found->second;
+    }
+
+    // Names joined the way the original's lists read: "A", "A and B", "A, B and C".
+    std::string joinList( const std::vector<std::string> & items )
+    {
+        std::string text;
+        for ( size_t i = 0; i < items.size(); ++i ) {
+            text += items[i];
+            if ( i + 2 < items.size() )
+                text += ", ";
+            else if ( i + 1 < items.size() )
+                text += " and ";
+        }
+        return text;
+    }
+
+    // table.heroes.h4d (text.h4r): keyword -> Name, and the keywords of every allowed hero by
+    // "<class>/<sex>", in table order.
+    struct HeroTable
+    {
+        std::map<std::string, std::string> names;
+        std::map<std::string, std::vector<std::string>> byClass;
+    };
+    const HeroTable & heroTable()
+    {
+        static const HeroTable table = []() {
+            HeroTable result;
+            const std::vector<uint8_t> data = Assets::getRawResource( "table.heroes.h4d" );
+            if ( data.size() < 4 )
+                return result;
+            ROStreamBuf stream( data );
+            const uint32_t count = stream.getLE32();
+            for ( uint32_t row = 0; row < count && !stream.fail(); ++row ) {
+                const uint16_t cellCount = stream.getLE16();
+                std::vector<std::string> cells;
+                for ( uint16_t cell = 0; cell < cellCount && !stream.fail(); ++cell ) {
+                    const uint16_t length = stream.getLE16();
+                    cells.push_back( length == 0 ? std::string() : stream.getString( length ) );
+                }
+                // Keyword, Name, Sex, Class, Biography, Allowed By Default, ...
+                if ( cells.size() >= 2 && !cells[0].empty() ) {
+                    std::string key = cells[0];
+                    std::transform( key.begin(), key.end(), key.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    result.names[key] = cells[1];
+                    if ( cells.size() >= 6 && cells[5] == "X" && !cells[1].empty() ) {
+                        std::string group = cells[3] + "/" + cells[2];
+                        std::transform( group.begin(), group.end(), group.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                        result.byClass[group].push_back( key );
+                    }
+                }
+            }
+            return result;
+        }();
+        return table;
+    }
+
+    // The table keyword of the hero a placed hero is: its portrait's, or for a random hero (no
+    // portrait) one of its class's and sex's heroes, by the game seed. Lower case; empty if none.
+    // 🟡 The original's choice of a random hero's identity is not traced.
+    std::string heroKeyword( const H4Map::Hero & hero, const uint32_t gameSeed )
+    {
+        const HeroTable & table = heroTable();
+        std::string keyword = AdvActor::portraitKeyword( hero.portrait );
+        std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+        const auto found = table.names.find( keyword );
+        if ( found != table.names.end() && !found->second.empty() )
+            return keyword;
+        static constexpr std::array<const char *, 11> classNames{ "knight", "priest", "lord", "mage", "death_knight", "necromancer",
+                                                                  "thief", "sorcerer", "archer", "druid", "barbarian" };
+        if ( hero.mainClass < classNames.size() ) {
+            const auto group = table.byClass.find( std::string( classNames[hero.mainClass] ) + ( hero.gender == 1 ? "/male" : "/female" ) );
+            if ( group != table.byClass.end() && !group->second.empty() )
+                return group->second[( gameSeed ^ ( static_cast<uint32_t>( hero.row ) * 7919u + static_cast<uint32_t>( hero.col ) ) ) % group->second.size()];
+        }
+        return {};
+    }
+
+    // A hero's name for the texts: the map's own, else the Name column of table.heroes.h4d for the
+    // hero it is (heroKeyword - the table is keyed by the same keywords as the portraits). 🟡 That
+    // the original names an unnamed placed hero after its portrait is assumed.
+    std::string heroDisplayName( const H4Map::Hero & hero, const uint32_t gameSeed )
+    {
+        if ( !hero.name.empty() )
+            return hero.name;
+        const auto found = heroTable().names.find( heroKeyword( hero, gameSeed ) );
+        return found != heroTable().names.end() && !found->second.empty() ? found->second : "Your hero";
+    }
+
+    // A hero's 52 px portrait: the layer named after its keyword in one of the per-alignment files
+    // "layers.portraits.<alignment>.52.h4d" (the size heroes4.exe's army list asks for,
+    // FUN_00541830 -> vtable +0x48 with 0x34). Empty if no file has it.
+    engine4heroes::Sprite heroPortrait52( const std::string & keyword )
+    {
+        for ( const char * alignment : { "life", "order", "death", "chaos", "nature", "might" } ) {
+            std::vector<std::string> names;
+            std::vector<engine4heroes::Sprite> images = loadLayers( std::string( "layers.portraits." ) + alignment + ".52.h4d", &names );
+            for ( size_t i = 0; i < images.size() && i < names.size(); ++i ) {
+                std::string name = names[i];
+                std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                if ( name == keyword )
+                    return std::move( images[i] );
+            }
+        }
+        return {};
+    }
+
+    // The experience a hero needs for `level` (heroes4.exe FUN_0072B4E0, ADVENTURE_MAP.md 45): 0 for
+    // level 1, 1000, 2000, then each step is the previous one less trunc(step x -0.012) hundreds
+    // (the double at 0x00989428) - 3200, 4600, 6200, 8100, 10300 ... Levels above 70 count as 70.
+    int32_t experienceForLevel( int32_t level )
+    {
+        static const std::vector<int64_t> table = []() {
+            std::vector<int64_t> result{ 0, 1000, 2000 };
+            while ( result.size() < 70 ) {
+                const int64_t step = result.back() - result[result.size() - 2];
+                result.push_back( result.back() - static_cast<int64_t>( static_cast<double>( step ) * -0.012 ) * 100 );
+            }
+            return result;
+        }();
+        if ( level < 2 )
+            return 0;
+        level = std::min( level, 70 );
+        return static_cast<int32_t>( std::min<int64_t>( table[static_cast<size_t>( level - 1 )], std::numeric_limits<int32_t>::max() ) );
+    }
+
+    int32_t levelOfExperience( const int32_t experience )
+    {
+        int32_t level = 1;
+        while ( level < 70 && experience >= experienceForLevel( level + 1 ) )
+            ++level;
+        return level;
+    }
+
     std::string adventureObjectText( const std::string & majorType, const std::string & minorType, const std::string & keyword )
     {
         const auto lower = []( std::string text ) {
@@ -1116,6 +1406,49 @@ namespace Game
                 for ( const int i : layers ) out << terrainPatches.blocks()[i].x << ' ' << terrainPatches.blocks()[i].y << ' ';
             }
             out << '\n';
+        }
+    }
+
+    // One day passes (End Turn): heroes4.exe's daily ticks for the resource objects, ADVENTURE_MAP.md
+    // 44 - a mine pays its owner its production (FUN_0079C7A0, the table at 0x0098CBB8); a windmill's
+    // or weekly generator's counter runs down and, at 0, an owned one pays its stock, rolls the next
+    // and waits 7 days again (FUN_004787F0 / FUN_008CCBE0). Every player's kingdom is paid, not only
+    // the one being played.
+    // ❓ Not yet: towns' income, creature growth, the new week's and month's messages.
+    constexpr int32_t dailyLandMovement = 1500;
+
+    void startNewDay( H4Map::MapData & map, Kingdom & kingdom )
+    {
+        ++kingdom.day;
+        for ( Kingdom::HeroState & hero : kingdom.heroes )
+            hero.movement = dailyLandMovement;
+        static constexpr std::array<int32_t, H4Map::MATERIAL_COUNT> perDay{ 1000, 2, 2, 1, 1, 1, 1 };
+        for ( H4Map::PlacedObject & object : map.objects ) {
+            if ( object.level < 0 )
+                continue;
+            const bool owned = object.owner < kingdom.materials.size();
+            if ( object.majorType == "mine" ) {
+                const H4Map::MaterialSite site = H4Map::mineSite( object.name );
+                if ( owned && site.material >= 0 )
+                    kingdom.materials[object.owner][static_cast<size_t>( site.material )] += perDay[static_cast<size_t>( site.material )];
+                continue;
+            }
+            if ( object.majorType != "windmill" && object.majorType != "weekly_material_generator" )
+                continue;
+            if ( object.stockDays > 0 )
+                --object.stockDays;
+            if ( object.stockDays != 0 || !owned )
+                continue;
+            if ( object.material >= 0 )
+                kingdom.materials[object.owner][static_cast<size_t>( object.material )] += object.materialAmount;
+            uint32_t seed = map.gameSeed ^ ( static_cast<uint32_t>( kingdom.day ) * 0x9E3779B9u ) ^ ( static_cast<uint32_t>( object.row ) * 7919u + static_cast<uint32_t>( object.col ) * 23u );
+            seed ^= seed >> 16;
+            seed *= 0x7FEB352Du;
+            seed ^= seed >> 15;
+            seed *= 0x846CA68Bu;
+            seed ^= seed >> 16;
+            H4Map::rollWeeklyStock( object, seed );
+            object.stockDays = 7;
         }
     }
 
@@ -1433,6 +1766,69 @@ namespace Game
                     display.render( area );
             }
         };
+        // The date on the panel's day scroll ("day_scroll" marker): strings.text's
+        // "date.adventure_frame", "Day %day of Week %week" over "Month %month", where day = d % 7 + 1,
+        // week = d / 7 % 4 + 1 and month = d / 28 + 1 (heroes4.exe FUN_00658A10).
+        // 🟡 The font and placement inside the scroll are the engine's own.
+        const auto drawDate = [&]( const bool present ) {
+            const engine4heroes::Rect & area = adventureFrame.dayScroll;
+            if ( area.width <= 0 || area.height <= 0 )
+                return;
+            for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
+                const int32_t left = std::max( piece.x(), area.x );
+                const int32_t top = std::max( piece.y(), area.y );
+                const int32_t right = std::min( piece.x() + piece.width(), area.x + area.width );
+                const int32_t bottom = std::min( piece.y() + piece.height(), area.y + area.height );
+                if ( left < right && top < bottom )
+                    engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
+            }
+            const int32_t day = kingdom.day;
+            const std::array<std::string, 2> lines{ "Day " + std::to_string( day % 7 + 1 ) + " of Week " + std::to_string( day / 7 % 4 + 1 ),
+                                                    "Month " + std::to_string( day / 28 + 1 ) };
+            const engine4heroes::FontType font{ engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY };
+            int32_t lineHeight = 0;
+            for ( const std::string & line : lines )
+                lineHeight = std::max( lineHeight, engine4heroes::Text{ line, font }.height() );
+            const int32_t top = area.y + ( area.height - lineHeight * 2 ) / 2;
+            for ( size_t i = 0; i < lines.size(); ++i )
+                engine4heroes::Text{ lines[i], font }.draw( area.x, top + static_cast<int32_t>( i ) * lineHeight, area.width, display );
+            if ( present )
+                display.render( area );
+        };
+        // The End Turn button ("end_turn" marker). layers.button.end_turn has three layers, named
+        // Disabled, Highlighted and Released (the hourglass grey, glowing, gold): Released at rest,
+        // Highlighted under the pointer and while pressed.
+        MenuButtonArt endTurnButton{};
+        bool endTurnButtonLoaded = false;
+        if ( adventureFrame.endTurn.width > 0 ) {
+            std::vector<engine4heroes::Sprite> states = loadLayers( "layers.button.end_turn.h4d" );
+            if ( states.size() >= 3 ) {
+                for ( engine4heroes::Sprite & state : states )
+                    state.setPosition( adventureFrame.endTurn.x + state.x(), adventureFrame.endTurn.y + state.y() );
+                endTurnButton = { states[2], states[1], states[1], adventureFrame.endTurn, false };
+                endTurnButtonLoaded = true;
+            }
+        }
+        int endTurnButtonState = 0; // 0 resting, 1 hover, 2 pressed
+        const auto drawEndTurnButton = [&]( const bool present ) {
+            if ( !endTurnButtonLoaded )
+                return;
+            const engine4heroes::Sprite & image = endTurnButtonState == 2 ? endTurnButton.pressed : endTurnButtonState == 1 ? endTurnButton.glow : endTurnButton.normal;
+            const engine4heroes::Rect area{ std::min( image.x(), endTurnButton.hit.x ), std::min( image.y(), endTurnButton.hit.y ),
+                                            std::max( image.x() + image.width(), endTurnButton.hit.x + endTurnButton.hit.width ) - std::min( image.x(), endTurnButton.hit.x ),
+                                            std::max( image.y() + image.height(), endTurnButton.hit.y + endTurnButton.hit.height ) - std::min( image.y(), endTurnButton.hit.y ) };
+            for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
+                const int32_t left = std::max( piece.x(), area.x );
+                const int32_t top = std::max( piece.y(), area.y );
+                const int32_t right = std::min( piece.x() + piece.width(), area.x + area.width );
+                const int32_t bottom = std::min( piece.y() + piece.height(), area.y + area.height );
+                if ( left < right && top < bottom )
+                    engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
+            }
+            engine4heroes::Blit( image, display, image.x(), image.y() );
+            if ( present )
+                display.render( area );
+        };
         const auto drawFrame = [&]() {
             // The frame art has transparent gaps, so clear first - otherwise whatever the previous
             // screen (the main menu) left behind shows through them.
@@ -1440,6 +1836,8 @@ namespace Game
             for ( const engine4heroes::Sprite & piece : adventureFrame.pieces )
                 engine4heroes::Blit( piece, display, piece.x(), piece.y() );
             drawMaterials( false );
+            drawDate( false );
+            drawEndTurnButton( false );
         };
         // The map is drawn UNDER the ornate bands, so after presenting any part of it the pieces
         // that touch that part are blitted back on top. `area` is in display coordinates.
@@ -1501,7 +1899,7 @@ namespace Game
                     // one straight on and one with a diagonal - the first found used to win, and the
                     // hero zig-zagged to the other gate (A Tale of Two Enemies, red's start).
                     const TileCoord from{ heroRow, heroCol };
-                    if ( path.empty() || pathCost( from, way ) < pathCost( from, path ) )
+                    if ( path.empty() || pathCost( map, heroLevel, from, way ) < pathCost( map, heroLevel, from, path ) )
                         path = std::move( way );
                 }
             }
@@ -1516,6 +1914,413 @@ namespace Game
         // click that commits to it.
         TileCoord shownDestination{ -1, -1 };
         std::deque<TileCoord> shownPath;
+
+        // The army list (heroes4.exe t_army_list_window: FUN_005400D0 builds it, FUN_00540540 one
+        // ring, FUN_00541830 fills them - UI.md "The army list"). Rings go down the layout's
+        // "Hero_List" column one ring height less 4 apart (77 px), as many as fit (3). The art is
+        // layers.adventure.army_rings.h4d, placed by its layers' own offsets inside a ring:
+        //   portrait (marker, 52x52 at 19,11) - the army leader's 52 px portrait;
+        //   move_bar - the green arc on the left, filled from the bottom by movement left;
+        //   mana_bar - the purple arc on the right, which shows the army's STRENGTH (its help text
+        //     is "army_ring_strength"), not mana;
+        //   army_frame, or army_frame_highlight for the selected army, over them;
+        //   empty_background (with army_frame) on a ring with no army.
+        // The engine plays one hero, so the first ring is its army and the others are empty.
+        // ❓ Not yet: the scrollbar ("Army_Scrollbar"), right-click help, the town list.
+        struct ArmyRingArt
+        {
+            engine4heroes::Sprite frame;
+            engine4heroes::Sprite highlight;
+            engine4heroes::Sprite empty;
+            engine4heroes::Sprite moveBar;
+            engine4heroes::Sprite strengthBar;
+            engine4heroes::Rect portrait{ 19, 11, 52, 52 };
+        };
+        const ArmyRingArt ringArt = []() {
+            ArmyRingArt art;
+            std::vector<std::string> names;
+            std::vector<engine4heroes::Sprite> images = loadLayers( "layers.adventure.army_rings.h4d", &names );
+            for ( size_t i = 0; i < images.size() && i < names.size(); ++i ) {
+                std::string name = names[i];
+                std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                if ( name == "army_frame" )
+                    art.frame = images[i];
+                else if ( name == "army_frame_highlight" )
+                    art.highlight = images[i];
+                else if ( name == "empty_background" )
+                    art.empty = images[i];
+                else if ( name == "move_bar" )
+                    art.moveBar = images[i];
+                else if ( name == "mana_bar" )
+                    art.strengthBar = images[i];
+                else if ( name == "portrait" )
+                    art.portrait = { images[i].x(), images[i].y(), images[i].width(), images[i].height() };
+            }
+            return art;
+        }();
+        const engine4heroes::Sprite heroPortrait = heroPortrait52( heroKeyword( startingHero, map.gameSeed ) );
+        // The hero's own army record (its escort), for the strength.
+        const H4Map::ArmyStack * heroArmy = nullptr;
+        for ( const H4Map::ArmyStack & army : map.armies )
+            if ( army.hasHero && army.level == heroLevel && army.row == startingHero.row && army.col == startingHero.col )
+                heroArmy = &army;
+        // The ring's movement: what is left today, but 0 when the next step of the army's path costs
+        // more than that (FUN_00541830 against FUN_00523220) - the army cannot go on today.
+        const auto ringMovement = [&]() {
+            const int32_t left = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].movement : 0;
+            const std::deque<TileCoord> & path = !pendingPath.empty() ? pendingPath : shownPath;
+            if ( !path.empty() && stepCost( map, heroLevel, TileCoord{ heroRow, heroCol }, path.front() ) > left )
+                return 0;
+            return left;
+        };
+        // The army's strength (FUN_006411D0): the sum over its seven slots of each one's value - a
+        // creature stack's is count x the creature table's Experience column (FUN_0063D920, record
+        // +0x74), a hero's is (level + 1) x 100 (FUN_00730890, t_hero +0x6A0).
+        const auto armyStrength = [&]() {
+            int64_t strength = 0;
+            if ( heroPlayer < kingdom.heroes.size() )
+                strength += static_cast<int64_t>( levelOfExperience( kingdom.heroes[heroPlayer].experience ) + 1 ) * 100;
+            if ( heroArmy != nullptr )
+                for ( const auto & [creature, count] : heroArmy->creatures )
+                    strength += static_cast<int64_t>( count ) * AdvActor::creatureStrength( creature );
+            return static_cast<int32_t>( std::min<int64_t>( strength, std::numeric_limits<int32_t>::max() ) );
+        };
+        // How many pixels of each bar show, from the bottom. Movement: height x left / 1500, at most
+        // the height. Strength, on a log scale from 100 (empty) to 18000 (full): height x
+        // trunc((ln s - ln 100) x 1000) / trunc((ln 18000 - ln 100) x 1000) - the doubles at
+        // 0x0097B318 / 0x0097B308 / 0x0097B310.
+        const auto moveFill = [&ringArt]( const int32_t movement ) {
+            const int32_t height = ringArt.moveBar.height();
+            return std::clamp( height * movement / 1500, 0, height );
+        };
+        const auto strengthFill = [&ringArt]( const int32_t strength ) {
+            const int32_t height = ringArt.strengthBar.height();
+            if ( strength <= 0 )
+                return 0;
+            const int32_t value = static_cast<int32_t>( ( std::log( static_cast<double>( strength ) ) - std::log( 100.0 ) ) * 1000.0 );
+            const int32_t full = static_cast<int32_t>( ( std::log( 18000.0 ) - std::log( 100.0 ) ) * 1000.0 );
+            return std::clamp( height * value / full, 0, height );
+        };
+        // The rings' screen rectangles, top to bottom.
+        const auto ringRects = [&]() {
+            std::vector<engine4heroes::Rect> rects;
+            const engine4heroes::Rect & column = adventureFrame.heroList;
+            const int32_t step = ringArt.frame.height() - 4;
+            if ( column.width <= 0 || step <= 0 )
+                return rects;
+            for ( int32_t offset = 0; offset + step <= column.height; offset += step )
+                rects.push_back( { column.x, column.y + offset, ringArt.frame.width(), ringArt.frame.height() } );
+            return rects;
+        };
+        std::pair<int32_t, int32_t> shownRingFill{ -1, -1 };
+        const auto drawArmyList = [&]( const bool present ) {
+            const std::vector<engine4heroes::Rect> rings = ringRects();
+            if ( rings.empty() || ringArt.frame.width() == 0 )
+                return;
+            engine4heroes::Rect area = rings.front();
+            area.height = rings.back().y + rings.back().height - area.y;
+            // The panel art under the rings first.
+            for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
+                const int32_t left = std::max( piece.x(), area.x );
+                const int32_t top = std::max( piece.y(), area.y );
+                const int32_t right = std::min( piece.x() + piece.width(), area.x + area.width );
+                const int32_t bottom = std::min( piece.y() + piece.height(), area.y + area.height );
+                if ( left < right && top < bottom )
+                    engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
+            }
+            const auto blitAt = [&display]( const engine4heroes::Sprite & image, const engine4heroes::Rect & ring ) {
+                if ( !image.empty() )
+                    engine4heroes::Blit( image, display, ring.x + image.x(), ring.y + image.y() );
+            };
+            // A bar shows its bottom `fill` rows.
+            const auto blitBar = [&display]( const engine4heroes::Sprite & bar, const engine4heroes::Rect & ring, const int32_t fill ) {
+                if ( bar.empty() || fill <= 0 )
+                    return;
+                const int32_t skip = bar.height() - fill;
+                engine4heroes::Blit( bar, 0, skip, display, ring.x + bar.x(), ring.y + bar.y() + skip, bar.width(), fill );
+            };
+            shownRingFill = { moveFill( ringMovement() ), strengthFill( armyStrength() ) };
+            for ( size_t i = 0; i < rings.size(); ++i ) {
+                const engine4heroes::Rect & ring = rings[i];
+                if ( i == 0 ) {
+                    // The hero's army, which is always the selected one.
+                    if ( !heroPortrait.empty() )
+                        engine4heroes::Blit( heroPortrait, display, ring.x + ringArt.portrait.x, ring.y + ringArt.portrait.y );
+                    blitBar( ringArt.moveBar, ring, shownRingFill.first );
+                    blitBar( ringArt.strengthBar, ring, shownRingFill.second );
+                    blitAt( ringArt.highlight.empty() ? ringArt.frame : ringArt.highlight, ring );
+                }
+                else {
+                    blitAt( ringArt.empty, ring );
+                    blitAt( ringArt.frame, ring );
+                }
+            }
+            if ( present )
+                display.render( area );
+        };
+
+        // The army info area under the list (UI.md "The army info area"). heroes4.exe's adventure
+        // frame FUN_004ACBB0 builds it from the layout's own layers:
+        //   - a creature info window (FUN_0064C470) that FUN_0064CC00 fills for one army slot: the
+        //     name ("Creature_Name"), the class line ("hero_class"), the Health / Damage / Move /
+        //     Mana icons (art hidden under the panel backdrop until an army is shown) with their
+        //     values in "Creature_Health" / "_Damage" / "_Move" / "_Mana", morale and luck, and
+        //     the eight skill holders ("Creature Icon Holders", "creature_skill_1".."8");
+        //   - a creature array window (FUN_006439C0, style 3) in the "army" region: the army's
+        //     seven slots as creature rings, two staggered rows.
+        // The engine's army is its hero in slot 0 and its escort after it. 🟡 Where the original
+        // puts the hero among the seven slots is not traced.
+        // ❓ Not yet: skills and creature abilities in the holders, the creatures' class line, the
+        // Damage box's bonus (FUN_00725860), help texts, dragging creatures between slots.
+        struct ArmySlotInfo
+        {
+            bool hero{ false };
+            int32_t creature{ -1 };
+            int32_t count{ 0 };
+        };
+        const auto armySlots = [&]() {
+            std::vector<ArmySlotInfo> slots;
+            slots.push_back( { true, -1, 1 } );
+            if ( heroArmy != nullptr )
+                for ( const auto & [creature, count] : heroArmy->creatures )
+                    if ( slots.size() < 7 && count > 0 )
+                        slots.push_back( { false, creature, count } );
+            return slots;
+        };
+        int32_t selectedArmySlot = 0;
+        // The creature rings (layers.icons.creature_rings.h4d): each slot is one of nine ring
+        // pieces - top_left, top, top_right, left, middle, right, bottom_left, bottom,
+        // bottom_right, with _Highlight (selected) and _Disabled forms - whose art starts at the
+        // slot's point; the portrait (52x52 marker at 15,15) and the count's inset follow the
+        // piece's own origin. Style 3 (the table at 0x00984B50 + 3 x 0x38, as (row, column)
+        // pairs): top_left, bottom_left, top, bottom, top, bottom_right, right. A top piece moves
+        // the next point down by its height; a bottom or middle one moves it back up and right by
+        // the previous piece's width. 🟡 That the adventure panel reads layers.icons.creature_rings
+        // rather than the identical layers.creature_rings is not traced.
+        struct CreatureRingArt
+        {
+            std::map<std::string, engine4heroes::Sprite> pieces; // lower-cased names
+            engine4heroes::Rect portrait{ 15, 15, 52, 52 };
+        };
+        const CreatureRingArt creatureRingArt = []() {
+            CreatureRingArt art;
+            std::vector<std::string> names;
+            std::vector<engine4heroes::Sprite> images = loadLayers( "layers.icons.creature_rings.h4d", &names );
+            for ( size_t i = 0; i < images.size() && i < names.size(); ++i ) {
+                std::string name = names[i];
+                std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                if ( name == "portrait" )
+                    art.portrait = { images[i].x(), images[i].y(), images[i].width(), images[i].height() };
+                art.pieces[name] = std::move( images[i] );
+            }
+            return art;
+        }();
+        const auto layerByName = []( const std::string & resource ) {
+            std::map<std::string, engine4heroes::Sprite> result;
+            std::vector<std::string> names;
+            std::vector<engine4heroes::Sprite> images = loadLayers( resource, &names );
+            for ( size_t i = 0; i < images.size() && i < names.size(); ++i ) {
+                std::string name = names[i];
+                std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                result[name] = std::move( images[i] );
+            }
+            return result;
+        };
+        // "<n> Morale" / "<n> Luck", n = -10..10 (FUN_007A30A0 / FUN_0075D4F0 clamp and name them).
+        const std::map<std::string, engine4heroes::Sprite> moraleIcons = layerByName( "layers.icons.morale.34.h4d" );
+        const std::map<std::string, engine4heroes::Sprite> creatureIcons = layerByName( "layers.icons.creatures.52.h4d" );
+        const auto creatureIcon = [&]( const int32_t creature ) -> const engine4heroes::Sprite * {
+            std::string keyword = AdvActor::creatureKeyword( creature );
+            std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+            auto found = creatureIcons.find( keyword );
+            if ( found == creatureIcons.end() ) {
+                std::string name = creatureName( creature, false );
+                std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                found = creatureIcons.find( name );
+            }
+            return found == creatureIcons.end() ? nullptr : &found->second;
+        };
+        // Each slot's piece and point, relative to the "army" region.
+        struct CreatureRingPlace
+        {
+            const engine4heroes::Sprite * piece{ nullptr };
+            const engine4heroes::Sprite * highlight{ nullptr };
+            int32_t x{ 0 };
+            int32_t y{ 0 };
+        };
+        const std::vector<CreatureRingPlace> creatureRingPlaces = [&creatureRingArt]() {
+            std::vector<CreatureRingPlace> places;
+            static constexpr std::array<std::pair<int32_t, int32_t>, 7> style3{ { { 0, 0 }, { 2, 0 }, { 0, 1 }, { 2, 1 }, { 0, 1 }, { 2, 2 }, { 1, 2 } } };
+            static constexpr std::array<const char *, 9> names{ "top_left", "top", "top_right", "left", "middle", "right", "bottom_left", "bottom", "bottom_right" };
+            const auto find = [&creatureRingArt]( const std::string & name ) -> const engine4heroes::Sprite * {
+                const auto found = creatureRingArt.pieces.find( name );
+                return found == creatureRingArt.pieces.end() ? nullptr : &found->second;
+            };
+            const engine4heroes::Sprite * topLeft = find( "top_left" );
+            int32_t x = 0, y = 0;
+            const engine4heroes::Sprite * previous = nullptr;
+            for ( const auto & [row, column] : style3 ) {
+                const std::string name = names[static_cast<size_t>( row * 3 + column )];
+                const engine4heroes::Sprite * piece = find( name );
+                if ( piece == nullptr || topLeft == nullptr )
+                    return std::vector<CreatureRingPlace>{};
+                places.push_back( { piece, find( name + "_highlight" ), x, y } );
+                if ( row == 0 ) {
+                    y += piece->height();
+                }
+                else {
+                    // FUN_006439C0: x += the previous slot's width, y -= top_left's height.
+                    x += previous != nullptr ? previous->width() : 0;
+                    y -= topLeft->height();
+                }
+                previous = piece;
+            }
+            return places;
+        }();
+        const auto namedPiece = [&]( const char * name ) -> const engine4heroes::Sprite * {
+            const auto found = adventureFrame.named.find( name );
+            return found == adventureFrame.named.end() ? nullptr : &found->second;
+        };
+        const auto pieceRect = []( const engine4heroes::Sprite & piece ) { return engine4heroes::Rect{ piece.x(), piece.y(), piece.width(), piece.height() }; };
+        // The screen area the info covers: its layers and the rings (which reach past "army").
+        const engine4heroes::Rect armyInfoArea = [&]() {
+            int32_t left = std::numeric_limits<int32_t>::max(), top = left, right = std::numeric_limits<int32_t>::min(), bottom = right;
+            const auto add = [&]( const engine4heroes::Rect & r ) {
+                left = std::min( left, r.x );
+                top = std::min( top, r.y );
+                right = std::max( right, r.x + r.width );
+                bottom = std::max( bottom, r.y + r.height );
+            };
+            for ( const char * name : { "creature_name", "hero_class", "health_icon", "damage_icon", "move_icon", "mana_icon", "creature_health", "creature_damage",
+                                        "creature_move", "creature_mana", "luck", "morale", "creature icon holders", "army" } )
+                if ( const engine4heroes::Sprite * piece = namedPiece( name ) )
+                    add( pieceRect( *piece ) );
+            if ( const engine4heroes::Sprite * army = namedPiece( "army" ) )
+                for ( const CreatureRingPlace & place : creatureRingPlaces )
+                    add( { army->x() + place.x, army->y() + place.y, place.piece->width(), place.piece->height() } );
+            return left <= right ? engine4heroes::Rect{ left, top, right - left, bottom - top } : engine4heroes::Rect{ 0, 0, 0, 0 };
+        }();
+        // The screen rectangles of the seven army slots' portraits, for clicks.
+        const auto armySlotRects = [&]() {
+            std::vector<engine4heroes::Rect> rects;
+            const engine4heroes::Sprite * army = namedPiece( "army" );
+            if ( army == nullptr )
+                return rects;
+            for ( const CreatureRingPlace & place : creatureRingPlaces )
+                rects.push_back( { army->x() + place.x - place.piece->x() + creatureRingArt.portrait.x, army->y() + place.y - place.piece->y() + creatureRingArt.portrait.y,
+                                   creatureRingArt.portrait.width, creatureRingArt.portrait.height } );
+            return rects;
+        };
+        // The hero's class name: strings.text row "<class keyword>" (FUN_0072B460 -> FUN_00737750).
+        static constexpr std::array<const char *, 11> heroClassNames{ "Knight", "Priest", "Lord", "Mage", "Death Knight", "Necromancer",
+                                                                      "Thief", "Sorcerer", "Archer", "Druid", "Barbarian" };
+        std::tuple<int32_t, int32_t, int32_t> shownArmyInfo{ -1, -1, -1 };
+        const auto drawArmyInfo = [&]( const bool present ) {
+            const engine4heroes::Rect & area = armyInfoArea;
+            if ( area.width <= 0 )
+                return;
+            for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
+                const int32_t left = std::max( piece.x(), area.x );
+                const int32_t top = std::max( piece.y(), area.y );
+                const int32_t right = std::min( piece.x() + piece.width(), area.x + area.width );
+                const int32_t bottom = std::min( piece.y() + piece.height(), area.y + area.height );
+                if ( left < right && top < bottom )
+                    engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
+            }
+            const std::vector<ArmySlotInfo> slots = armySlots();
+            if ( selectedArmySlot < 0 || selectedArmySlot >= static_cast<int32_t>( slots.size() ) )
+                selectedArmySlot = 0;
+            const ArmySlotInfo & slot = slots[static_cast<size_t>( selectedArmySlot )];
+            const Kingdom::HeroState * hero = heroPlayer < kingdom.heroes.size() ? &kingdom.heroes[heroPlayer] : nullptr;
+            const int32_t movement = hero != nullptr ? hero->movement : 0;
+            shownArmyInfo = { selectedArmySlot, movement, hero != nullptr ? hero->experience : 0 };
+
+            // The hidden art, shown now there is an army.
+            for ( const char * name : { "creature icon holders", "health_icon", "damage_icon", "move_icon", "mana_icon" } )
+                if ( const engine4heroes::Sprite * piece = namedPiece( name ) )
+                    engine4heroes::Blit( *piece, display, piece->x(), piece->y() );
+
+            const auto write = [&]( const char * marker, const std::string & text, const engine4heroes::FontSize size ) {
+                const engine4heroes::Sprite * piece = namedPiece( marker );
+                if ( piece == nullptr || text.empty() )
+                    return;
+                // One line, centred; a name too long for the normal font drops to the small one.
+                engine4heroes::Text line{ text, { size, engine4heroes::FontColor::GRAY } };
+                if ( line.width() > piece->width() && size != engine4heroes::FontSize::SMALL )
+                    line = engine4heroes::Text{ text, { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
+                line.draw( piece->x() + ( piece->width() - line.width() ) / 2, piece->y() + ( piece->height() - line.height() ) / 2 + 1, display );
+            };
+            // FUN_0064CC00. A hero: its name, "Level %level %class_name" (strings.text
+            // hero_level.dialog), and its stats from its level L (t_hero +0x6A0):
+            //   hit points  (100 + artifact %) x ((100 L - 100) / 10 + 100) / 100  (FUN_0072A1F0);
+            //   damage      16 + (16 L - 16) / 10  to  24 + (24 L - 24) / 10  (FUN_0072A090 / FUN_0072A130);
+            //   mana        "%i / %i": current (+0x798) of 10 + 10 per magic skill level step + the
+            //               hero's spell point bonus (+0x2C) (FUN_00729FF0).
+            // A creature: "<count> <name>" and its table.creatures row. Move is "%i / %i", the
+            // army's movement left and its day's movement, in hundreds.
+            std::string name, classLine, health, damage, mana;
+            if ( slot.hero ) {
+                const int32_t level = hero != nullptr ? levelOfExperience( hero->experience ) : 1;
+                name = heroDisplayName( startingHero, map.gameSeed );
+                classLine = "Level " + std::to_string( level )
+                            + ( startingHero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[startingHero.mainClass] : std::string() );
+                health = std::to_string( ( 100 * ( ( 100 * level - 100 ) / 10 + 100 ) ) / 100 );
+                damage = std::to_string( 16 + ( 16 * level - 16 ) / 10 ) + "-" + std::to_string( 24 + ( 24 * level - 24 ) / 10 );
+                const int32_t spellPoints = 10 + ( hero != nullptr ? hero->spellPoints : 0 );
+                mana = std::to_string( spellPoints ) + " / " + std::to_string( spellPoints );
+            }
+            else {
+                name = std::to_string( slot.count ) + " " + creatureName( slot.creature, slot.count != 1 );
+                if ( const std::vector<std::string> * row = creatureRow( slot.creature ) ) {
+                    health = ( *row )[7];
+                    damage = ( *row )[8] + "-" + ( *row )[9];
+                    mana = ( *row )[15] + " / " + ( *row )[15];
+                }
+            }
+            write( "creature_name", name, engine4heroes::FontSize::NORMAL );
+            write( "hero_class", classLine, engine4heroes::FontSize::SMALL );
+            write( "creature_health", health, engine4heroes::FontSize::SMALL );
+            write( "creature_damage", damage, engine4heroes::FontSize::SMALL );
+            write( "creature_move", std::to_string( movement / 100 ) + " / " + std::to_string( dailyLandMovement / 100 ), engine4heroes::FontSize::SMALL );
+            write( "creature_mana", mana, engine4heroes::FontSize::SMALL );
+            // Morale and luck: 0 with nothing to change them. ❓ Not yet: what changes them.
+            for ( const auto & [marker, icon] : { std::pair<const char *, const char *>{ "morale", "0 morale" }, { "luck", "0 luck" } } ) {
+                const engine4heroes::Sprite * piece = namedPiece( marker );
+                const auto found = moraleIcons.find( icon );
+                if ( piece != nullptr && found != moraleIcons.end() )
+                    engine4heroes::Blit( found->second, display, piece->x() + ( piece->width() - found->second.width() ) / 2,
+                                         piece->y() + ( piece->height() - found->second.height() ) / 2 );
+            }
+
+            // The army's slots.
+            if ( const engine4heroes::Sprite * army = namedPiece( "army" ) ) {
+                const auto inset = creatureRingArt.pieces.find( "inset" );
+                const auto insetText = creatureRingArt.pieces.find( "inset_text" );
+                for ( size_t i = 0; i < creatureRingPlaces.size(); ++i ) {
+                    const CreatureRingPlace & place = creatureRingPlaces[i];
+                    const int32_t x = army->x() + place.x, y = army->y() + place.y;
+                    // The piece's origin: its own point less its offset in the layer.
+                    const int32_t originX = x - place.piece->x(), originY = y - place.piece->y();
+                    if ( i < slots.size() ) {
+                        const engine4heroes::Sprite * portrait = slots[i].hero ? &heroPortrait : creatureIcon( slots[i].creature );
+                        if ( portrait != nullptr && !portrait->empty() )
+                            engine4heroes::Blit( *portrait, display, originX + creatureRingArt.portrait.x, originY + creatureRingArt.portrait.y );
+                    }
+                    const engine4heroes::Sprite & ring
+                        = static_cast<int32_t>( i ) == selectedArmySlot && place.highlight != nullptr ? *place.highlight : *place.piece;
+                    engine4heroes::Blit( ring, display, originX + ring.x(), originY + ring.y() );
+                    if ( i < slots.size() && !slots[i].hero && inset != creatureRingArt.pieces.end() && insetText != creatureRingArt.pieces.end() ) {
+                        engine4heroes::Blit( inset->second, display, originX + inset->second.x(), originY + inset->second.y() );
+                        // 🟡 The original's text colour is not traced ((200,200,200) is its second colour).
+                        const engine4heroes::Text count{ std::to_string( slots[i].count ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
+                        count.draw( originX + insetText->second.x() + ( insetText->second.width() - count.width() ) / 2,
+                                    originY + insetText->second.y() + ( insetText->second.height() - count.height() ) / 2 + 1, display );
+                    }
+                }
+            }
+            if ( present )
+                display.render( area );
+        };
         // A click while the hero is walking: it stops at the end of the step it is on, and the
         // rest of the path stays on screen as the shown path, so clicking its destination again
         // carries on (as the original does).
@@ -2124,13 +2929,12 @@ namespace Game
 
         // The movement arrows the game lays along the path the hero would take (ADVENTURE_MAP.md
         // 43g): "adv_object.internal.<green|red>_arrow.<shape>.<facing>.h4d", plus a ".dest" cross
-        // on the last tile. Green is "reachable this turn", red is beyond the hero's movement -
-        // movement points are not implemented yet, so everything is green for now.
+        // on the last tile. Green is "reachable this turn", red is beyond the hero's movement.
         // The facing in the name is the direction the path ARRIVES in, and the shape says what it
         // does next: straight on, or one step counter-clockwise (left) or clockwise (right).
-        const auto arrowModel = []( const char * shape, const int32_t facing ) -> const AdvObject::Model * {
+        const auto arrowModel = []( const char * shape, const int32_t facing, const bool beyondToday = false ) -> const AdvObject::Model * {
             static constexpr std::array<const char *, AdvActor::FacingCount> dirName{ "ne", "e", "se", "s", "sw", "w", "nw", "n" };
-            std::string name = std::string( "adv_object.internal.green_arrow." ) + shape;
+            std::string name = std::string( beyondToday ? "adv_object.internal.red_arrow." : "adv_object.internal.green_arrow." ) + shape;
             if ( facing >= 0 )
                 name += std::string( "." ) + dirName[static_cast<size_t>( facing )];
             return AdvObject::model( name + ".h4d" );
@@ -2160,12 +2964,21 @@ namespace Game
             // heroes4.exe (FUN_004D8250) gives every path tile the arrow of its step in and its step
             // out, and the last tile the X - into a town too: the X sits on the gate cell and the
             // town's art covers part of it, as in the original (ADVENTURE_MAP.md 43v).
+            // An arrow is red where the path's cost from the hero so far is more than the movement
+            // it has left today (FUN_004D8250: colour 2 when the node's total cost exceeds it).
+            // ❓ Not yet: the yellow arrows (colour 1, a per-tile flag not traced).
             TileCoord previous{ heroRow, heroCol };
+            int64_t spent = 0;
+            const int32_t available = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].movement : dailyLandMovement;
             for ( size_t i = 0; i < path.size(); ++i ) {
                 const int32_t arriving = facingOf( path[i].row - previous.row, path[i].col - previous.col );
+                spent += stepCost( map, heroLevel, previous, path[i] );
+                // Red exactly where the walk stops (outOfMovement): the first step past what is
+                // left, except a first step from a full day's movement, which is always taken.
+                const bool beyondToday = spent > available && !( i == 0 && available >= dailyLandMovement );
                 const AdvObject::Model * model = nullptr;
                 if ( i + 1 == path.size() ) {
-                    model = arrowModel( "dest", -1 );
+                    model = arrowModel( "dest", -1, beyondToday );
                 }
                 else {
                     const int32_t leaving = facingOf( path[i + 1].row - path[i].row, path[i + 1].col - path[i].col );
@@ -2173,7 +2986,7 @@ namespace Game
                     int32_t turn = ( ( leaving - arriving ) % 8 + 8 ) % 8;
                     if ( turn > 4 )
                         turn -= 8;
-                    model = arrowModel( turn == 0 ? "straight" : ( turn < 0 ? "left" : "right" ), arriving );
+                    model = arrowModel( turn == 0 ? "straight" : ( turn < 0 ? "left" : "right" ), arriving, beyondToday );
                 }
                 // ObjectRenderer entries are zero-based game coordinates; paths are TileGrid (+1).
                 const int32_t x = path[i].row - 1, y = path[i].col - 1;
@@ -2241,7 +3054,17 @@ namespace Game
             // stands between the two does not cut through it.
             entry.depthBoost = std::max( 0, ( heroStepTo.row + heroStepTo.col ) - ( heroRow + heroCol ) );
             entry.seeThrough = true; // shows through whatever stands in front of it (43u)
+            // The player's flag over the hero, like every owned army's (ADVENTURE_MAP.md 47).
+            entry.flag = heroPlayer < 6 ? AdvActor::flagModel( heroPlayer ) : nullptr;
             entries.push_back( entry );
+            // The selected army's golden ring: the map object "adv_object.internal.selected.army"
+            // (type selection_ring - an animated flat decal, 8 frames at 6 fps), which heroes4.exe
+            // places on the army's tile like any object (FUN_004D8520 -> FUN_0083CF50, vtable +0x70),
+            // takes away when the army sets off (FUN_004D84E0, from the move command FUN_004B41E0) and
+            // puts back where it stops (FUN_005085E0). So: under the hero while it stands.
+            const AdvObject::Model * selectionRing = AdvObject::model( "adv_object.internal.selected.army.h4d" );
+            if ( selectionRing != nullptr && heroPhase == HeroPhase::Stand && pendingPath.empty() )
+                entries.push_back( { selectionRing, heroRow - 1, heroCol - 1, heroHeight(), 0 } );
             return entries;
         };
         // Only for a hero without actor art: the coloured marker, drawn over the finished view.
@@ -2406,7 +3229,439 @@ namespace Game
         // (0x1C) for a treasure chest. The music is held while the dialog is open.
         int visitDialogSound = AudioId::NONE;
         std::minstd_rand pickUpSoundRandom( static_cast<uint32_t>( std::chrono::steady_clock::now().time_since_epoch().count() ) );
+        // After a visit changed the map (an object claimed, built or taken away): the scene, the
+        // materials panel and what can be heard.
+        const auto refreshAfterVisit = [&]() {
+            baseScene = ObjectRenderer::prepare( map, viewLevel );
+            ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel ? startingHero.row : -1, viewLevel == heroLevel ? startingHero.col : -1 );
+            buildArrowScene( pendingPath );
+            drawMaterials( true );
+            sceneChanged = true;
+            updateAmbientSounds();
+        };
+        // An object that leaves the map once visited (an ocean bottle, flotsam): off every level for
+        // the rest of the game, and out of this screen's blocking and drawing now.
+        const auto takeOffMap = [&]( const Visitable & visited ) {
+            map.objects[visited.object].level = -1;
+            for ( const TileCoord & cell : visited.cells ) {
+                visitableAt.erase( cell );
+                occupied.erase( cell );
+                objectBlocked.erase( cell );
+            }
+        };
+        constexpr std::array<const char *, H4Map::MATERIAL_COUNT> materialWords{ "gold", "wood", "ore", "crystal", "sulfur", "mercury", "gems" };
+        // "%i %s" - an amount and its material ("1000 gold", "5 gems"), FUN_0079CF30 / FUN_007503E0.
+        const auto materialAmountText = [&]( const int32_t material, const int32_t amount ) {
+            return std::to_string( amount ) + " " + materialWords[static_cast<size_t>( material )];
+        };
+        const auto replaceToken = []( std::string text, const std::string & token, const std::string & value ) {
+            for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
+                text.replace( at, token.size(), value );
+            return text;
+        };
+        // The resource and ownership objects (ADVENTURE_MAP.md 44): mines, veins, windmills and weekly
+        // generators, signs, ocean bottles and flotsam. False for any other object.
+        const auto visitResourceSite = [&]( const size_t visitableIndex ) -> bool {
+            const Visitable & visited = visitables[visitableIndex];
+            H4Map::PlacedObject & object = map.objects[visited.object];
+            if ( object.level < 0 || heroPlayer >= kingdom.materials.size() )
+                return false;
+            const std::string & type = object.majorType;
+            const std::string where = " at " + std::to_string( object.row + 1 ) + "," + std::to_string( object.col + 1 );
+            const uint8_t player = heroPlayer;
+
+            if ( type == "mine" ) {
+                // heroes4.exe FUN_0079C7F0: a mine of the visitor's own is only its garrison (not in
+                // the engine yet). Guards must be beaten first (FUN_0080EB70); otherwise
+                // FUN_0079CF30 claims it, with miscellaneous.flag_mine, and says what it gives per day.
+                const H4Map::MaterialSite site = H4Map::mineSite( object.name );
+                if ( site.material < 0 || object.owner == player )
+                    return true;
+                static constexpr std::array<int32_t, H4Map::MATERIAL_COUNT> perDay{ 1000, 2, 2, 1, 1, 1, 1 }; // 0x0098CBB8
+                const int32_t amount = perDay[static_cast<size_t>( site.material )];
+                const std::string name = adventureObjectText( "mine", site.textKey, "name" );
+                if ( !object.guards.empty() ) {
+                    std::vector<std::string> stacks;
+                    for ( const auto & [creature, count] : object.guards )
+                        stacks.push_back( std::to_string( count ) + " " + creatureName( creature, count != 1 ) );
+                    const std::string text
+                        = replaceToken( replaceToken( adventureObjectText( "mine", "", "initial_guarded" ), "%object_name", name ), "%creatures", joinList( stacks ) );
+                    std::cout << name << where << " (guarded): " << text << std::endl;
+                    visitDialogSound = AudioId::NONE;
+                    visitDialog = [name, text]() {
+                        // ❓ Not yet: combat. Accepting the fight changes nothing until it exists.
+                        if ( Game::askAdventureQuestion( name, text ) )
+                            std::cout << "The fight for the " << name << " needs combat, which the engine does not have yet." << std::endl;
+                    };
+                    return true;
+                }
+                object.owner = player;
+                std::string text = adventureObjectText( "mine", site.textKey, "initial" );
+                if ( text.empty() )
+                    text = adventureObjectText( "mine", "", "initial" );
+                text = replaceToken( replaceToken( text, "%object_name", name ), "%material", materialAmountText( site.material, amount ) );
+                std::cout << name << where << ": " << text << std::endl;
+                const int32_t material = site.material;
+                visitDialogSound = AudioId::NONE;
+                visitDialog = [name, text, material, amount]() {
+                    AudioManager::PlaySound( AudioId::MISCELLANEOUS_FLAG_MINE );
+                    Game::showAdventureMessage( name, text, { { material, amount } } );
+                };
+                refreshAfterVisit();
+                return true;
+            }
+
+            if ( type == "vein" ) {
+                // heroes4.exe FUN_0079DCA0: the vein's "Initial" question; on Okay the cost (set by its
+                // constructor FUN_0079DA70 from the vein's material) is paid and the vein becomes that
+                // mine, owned by the visitor ("paid"), or the "insufficient.materials" text lists
+                // what is missing.
+                const H4Map::MaterialSite site = H4Map::veinSite( object.name );
+                const std::string mineName = H4Map::mineOfVein( object.name );
+                if ( site.material < 0 || mineName.empty() )
+                    return true;
+                Materials cost{};
+                switch ( site.material ) {
+                case H4Map::MATERIAL_GOLD:
+                    cost = { 15000, 20, 20, 0, 0, 0, 0 };
+                    break;
+                case H4Map::MATERIAL_WOOD:
+                case H4Map::MATERIAL_ORE:
+                    cost = { 2500, 0, 0, 0, 0, 0, 0 };
+                    break;
+                case H4Map::MATERIAL_MERCURY:
+                    cost = { 5000, 0, 0, 0, 0, 0, 0 };
+                    break;
+                default:
+                    cost = { 4000, 10, 0, 0, 0, 0, 0 };
+                    break;
+                }
+                const std::string name = adventureObjectText( "vein", site.textKey, "name" );
+                const std::string question = adventureObjectText( "vein", site.textKey, "Initial" );
+                std::cout << name << where << ": " << question << std::endl;
+                const size_t objectIndex = visited.object;
+                const char * textKey = site.textKey;
+                visitDialogSound = AudioId::NONE;
+                visitDialog = [&map, &kingdom, &refreshAfterVisit, name, question, cost, mineName, objectIndex, textKey, player]() {
+                    if ( !Game::askAdventureQuestion( name, question ) )
+                        return;
+                    Materials & owned = kingdom.materials[player];
+                    std::vector<std::pair<int32_t, int32_t>> missing;
+                    std::vector<std::string> missingText;
+                    for ( size_t material = 0; material < owned.size(); ++material ) {
+                        if ( owned[material] >= cost[material] )
+                            continue;
+                        const int32_t short_ = cost[material] - owned[material];
+                        missing.emplace_back( static_cast<int32_t>( material ), short_ );
+                        missingText.push_back( std::to_string( short_ ) + " " + std::array<const char *, 7>{ "gold", "wood", "ore", "crystal", "sulfur", "mercury", "gems" }[material] );
+                    }
+                    if ( !missing.empty() ) {
+                        std::string text = adventureObjectText( "vein", textKey, "insufficient.materials" );
+                        const size_t at = text.find( "%material_list" );
+                        if ( at != std::string::npos )
+                            text.replace( at, std::string( "%material_list" ).size(), joinList( missingText ) );
+                        Game::showAdventureMessage( name, text, missing );
+                        return;
+                    }
+                    for ( size_t material = 0; material < owned.size(); ++material )
+                        owned[material] -= cost[material];
+                    H4Map::PlacedObject & vein = map.objects[objectIndex];
+                    vein.name = mineName;
+                    vein.majorType = "mine";
+                    vein.minorType = H4Map::mineSite( mineName ).textKey;
+                    vein.owner = player;
+                    refreshAfterVisit();
+                    std::cout << name << " became " << mineName << std::endl;
+                    Game::showAdventureMessage( name, adventureObjectText( "vein", textKey, "paid" ), {} );
+                };
+                return true;
+            }
+
+            if ( type == "windmill" || type == "weekly_material_generator" ) {
+                // heroes4.exe FUN_00477F70 (windmill) / FUN_008CC130 (weekly generator): the visitor
+                // becomes the owner; a waiting stock (days counter 0) is handed over with the
+                // "Initial" text and the counter set to 7, otherwise the "empty" text. The windmill
+                // plays dialogue.treasure; the generators play nothing.
+                const bool windmill = type == "windmill";
+                const H4Map::MaterialSite site = windmill ? H4Map::MaterialSite{ object.material, "" } : H4Map::weeklyGeneratorSite( object.name );
+                const char * textType = windmill ? "Windmill" : "weekly_material_generator";
+                const std::string name = windmill ? adventureObjectText( "Windmill", "", "name" ) : adventureObjectText( textType, site.textKey, "name" );
+                object.owner = player;
+                std::string text;
+                std::vector<std::pair<int32_t, int32_t>> given;
+                if ( object.stockDays == 0 && object.material >= 0 && object.materialAmount > 0 ) {
+                    kingdom.materials[player][static_cast<size_t>( object.material )] += object.materialAmount;
+                    given.emplace_back( object.material, object.materialAmount );
+                    text = replaceToken( adventureObjectText( textType, site.textKey, "Initial" ), "%material", materialAmountText( object.material, object.materialAmount ) );
+                    object.stockDays = 7;
+                }
+                else {
+                    text = replaceToken( adventureObjectText( textType, site.textKey, "empty" ), "%material_name",
+                                         site.material >= 0 ? materialWords[static_cast<size_t>( site.material )] : "gold" );
+                    text = replaceToken( text, "%material", site.material >= 0 ? materialWords[static_cast<size_t>( site.material )] : "gold" );
+                }
+                std::cout << name << where << ": " << text << std::endl;
+                visitDialogSound = windmill ? AudioId::DIALOGUE_TREASURE : AudioId::NONE;
+                visitDialog = [name, text, given]() { Game::showAdventureMessage( name, text, given ); };
+                refreshAfterVisit();
+                return true;
+            }
+
+            if ( type == "sign" || type == "ocean_bottle" ) {
+                // heroes4.exe FUN_0046DB80: the map's own text for it, with dialogue.sign; an ocean
+                // bottle (FUN_004677E0) then leaves the map.
+                const std::string name = adventureObjectText( type, "", "name" );
+                const std::string text = object.message;
+                std::cout << name << where << ": " << text << std::endl;
+                visitDialogSound = AudioId::DIALOGUE_SIGN;
+                visitDialog = [name, text]() { Game::showAdventureMessage( name, text, {} ); };
+                if ( type == "ocean_bottle" ) {
+                    takeOffMap( visited );
+                    refreshAfterVisit();
+                }
+                return true;
+            }
+
+            if ( type == "flotsam" ) {
+                // heroes4.exe FUN_0071B1E0: its gold and wood go to the visitor, the "Initial" text
+                // lists them over their icons, dialogue.treasure plays, and the flotsam leaves.
+                std::vector<std::pair<int32_t, int32_t>> given;
+                std::vector<std::string> list;
+                for ( int32_t material = H4Map::MATERIAL_GEMS; material >= H4Map::MATERIAL_GOLD; --material ) {
+                    const int32_t amount = object.contents[static_cast<size_t>( material )];
+                    if ( amount <= 0 )
+                        continue;
+                    kingdom.materials[player][static_cast<size_t>( material )] += amount;
+                    given.insert( given.begin(), std::make_pair( material, amount ) );
+                    list.push_back( materialAmountText( material, amount ) );
+                }
+                const std::string name = adventureObjectText( "flotsam", "", "name" );
+                const std::string text = list.empty() ? adventureObjectText( "flotsam", "", "Initial.nothing" )
+                                                      : replaceToken( adventureObjectText( "flotsam", "", "Initial" ), "%material_list", joinList( list ) );
+                std::cout << name << where << ": " << text << std::endl;
+                visitDialogSound = AudioId::DIALOGUE_TREASURE;
+                visitDialog = [name, text, given]() { Game::showAdventureMessage( name, text, given ); };
+                takeOffMap( visited );
+                refreshAfterVisit();
+                return true;
+            }
+            return false;
+        };
+        // The played hero's record starts from what the map gives it: its level's experience and the
+        // editor's bonuses. 🟡 The bonuses are taken as t_hero's +0x18 / +0x20 / +0x28 / +0x2C.
+        if ( heroPlayer < kingdom.heroes.size() && !kingdom.heroes[heroPlayer].started ) {
+            Kingdom::HeroState & hero = kingdom.heroes[heroPlayer];
+            hero.started = true;
+            hero.experience = std::max( hero.experience, experienceForLevel( startingHero.startLevel ) );
+            hero.damage += startingHero.attackBonus;
+            hero.defense += startingHero.defenseBonus;
+            hero.speed += startingHero.speedBonus;
+            hero.spellPoints += startingHero.spellPointsBonus;
+        }
+        // The hero boosters (ADVENTURE_MAP.md 45): Learning Stone, Arena, Training Grounds, Mercenary
+        // Camp, Dream Teacher, the magic gems and the Tree of Knowledge. False for any other object.
+        const auto visitHeroBooster = [&]( const size_t visitableIndex ) -> bool {
+            const Visitable & visited = visitables[visitableIndex];
+            H4Map::PlacedObject & object = map.objects[visited.object];
+            if ( object.level < 0 || heroPlayer >= kingdom.heroes.size() )
+                return false;
+            const std::string & type = object.majorType;
+            const std::string where = " at " + std::to_string( object.row + 1 ) + "," + std::to_string( object.col + 1 );
+            const uint8_t player = heroPlayer;
+            Kingdom::HeroState & hero = kingdom.heroes[player];
+            // The hero's name and pronouns in a text (%hero_name, %he, %his, %him, %himself).
+            // H4HeroGender: 0 female, 1 male.
+            const bool female = startingHero.gender == 0;
+            const auto heroText = [&]( std::string text ) {
+                const std::string name = heroDisplayName( startingHero, map.gameSeed );
+                for ( const auto & [token, value] : std::vector<std::pair<std::string, std::string>>{ { "%hero_names", name },
+                                                                                                     { "%Hero_names", name },
+                                                                                                     { "%hero_name", name },
+                                                                                                     { "%Hero_name", name },
+                                                                                                     { "%himself", female ? "herself" : "himself" },
+                                                                                                     { "%him", female ? "her" : "him" },
+                                                                                                     { "%His", female ? "Her" : "His" },
+                                                                                                     { "%his", female ? "her" : "his" },
+                                                                                                     { "%he", female ? "she" : "he" } } )
+                    text = replaceToken( text, token, value );
+                return text;
+            };
+            const int32_t maxExperience = experienceForLevel( 70 );
+
+            // heroes4.exe FUN_00849520, shared by these four and the Dream Teacher: every hero in the
+            // army who has not used this object gets its effect (vtable +0xBC) and is marked; the
+            // message is "one_hero" / "several_heroes", else "visited", or "heroes_full" when the
+            // object gives experience and every hero is at the top (+0xB8, FUN_0072C3A0). No sound.
+            struct Booster
+            {
+                const char * type;
+                const char * icon;
+                const char * caption; // strings.text "<stat>.dialog"
+                bool experience;
+            };
+            static constexpr std::array<Booster, 5> boosters{ { { "academy", "experience", "experience", true },
+                                                                { "arena", "melee_defense", "Melee Defense", false },
+                                                                { "training_grounds", "melee_attack", "damage", false },
+                                                                { "mercenary_camp", "speed", "speed", false },
+                                                                { "sphinx", "experience", "experience", true } } };
+            for ( const Booster & booster : boosters ) {
+                if ( type != booster.type )
+                    continue;
+                const std::string name = adventureObjectText( type, "", "name" );
+                std::string text;
+                std::vector<Game::AdventureStat> stats;
+                if ( hero.visited.count( visited.object ) != 0 ) {
+                    text = adventureObjectText( type, "", "visited" );
+                }
+                else if ( booster.experience && hero.experience >= maxExperience ) {
+                    text = adventureObjectText( type, "", "heroes_full" );
+                }
+                else {
+                    int32_t amount = 0;
+                    if ( type == "academy" ) {
+                        amount = 1000; // FUN_0041A4F0
+                        hero.experience += amount;
+                    }
+                    else if ( type == "arena" ) {
+                        amount = 3; // FUN_0042F150
+                        hero.defense += amount;
+                    }
+                    else if ( type == "training_grounds" ) {
+                        amount = 3; // FUN_00474760
+                        hero.damage += amount;
+                    }
+                    else if ( type == "mercenary_camp" ) {
+                        amount = 1; // FUN_004482D0
+                        hero.speed += amount;
+                    }
+                    else {
+                        // FUN_0046E470: each Dream Teacher gives more than the one before.
+                        ++hero.dreamTeacherVisits;
+                        amount = hero.dreamTeacherVisits * 500;
+                        hero.experience += amount;
+                    }
+                    hero.visited.insert( visited.object );
+                    text = heroText( adventureObjectText( type, "", "one_hero" ) );
+                    stats.push_back( { booster.icon, amount, booster.caption } );
+                }
+                std::cout << name << where << ": " << text << " (experience " << hero.experience << ", level " << levelOfExperience( hero.experience ) << ", damage +"
+                          << hero.damage << ", defense +" << hero.defense << ", speed +" << hero.speed << ")" << std::endl;
+                visitDialogSound = AudioId::NONE;
+                visitDialog = [name, text, stats]() { Game::showAdventureStatMessage( name, text, stats ); };
+                return true;
+            }
+
+            if ( type == "magic_gem" ) {
+                // heroes4.exe FUN_004453D0: a human picks the hero who takes it (t_dialog_magic_gem; the
+                // engine has one hero), dialogue.power_up plays, FUN_006BFFE0 gives the boost and
+                // the gem leaves the map. The Ruby's message shows +3 damage although it gives +6
+                // (FUN_0055BBD0(3)) - reproduced.
+                std::string lowerName = object.name;
+                std::transform( lowerName.begin(), lowerName.end(), lowerName.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                const char * key = nullptr;
+                Game::AdventureStat stat;
+                if ( lowerName.find( "opal" ) != std::string::npos ) {
+                    key = "opal_of_magic";
+                    hero.spellPoints += 6;
+                    stat = { "spell_points", 6, "spell points" };
+                }
+                else if ( lowerName.find( "sapphire" ) != std::string::npos ) {
+                    key = "sapphire_of_health";
+                    hero.defense += 6;
+                    stat = { "melee_defense", 6, "Melee Defense" };
+                }
+                else if ( lowerName.find( "ruby" ) != std::string::npos ) {
+                    key = "ruby_of_offense";
+                    hero.damage += 6;
+                    stat = { "melee_attack", 3, "damage" };
+                }
+                else if ( lowerName.find( "emerald" ) != std::string::npos ) {
+                    key = "emerald_of_speed";
+                    hero.speed += 2;
+                    stat = { "speed", 2, "speed" };
+                }
+                if ( key == nullptr )
+                    return true;
+                const std::string name = adventureObjectText( "magic_gem", key, "name" );
+                const std::string text = heroText( adventureObjectText( "magic_gem", key, "Initial" ) );
+                std::cout << name << where << ": " << text << " (damage +" << hero.damage << ", defense +" << hero.defense << ", speed +" << hero.speed
+                          << ", spell points +" << hero.spellPoints << ")" << std::endl;
+                visitDialogSound = AudioId::DIALOGUE_POWER_UP;
+                visitDialog = [name, text, stat]() { Game::showAdventureStatMessage( name, text, { stat } ); };
+                takeOffMap( visited );
+                refreshAfterVisit();
+                return true;
+            }
+
+            if ( type == "tree_of_knowledge" ) {
+                // heroes4.exe FUN_00475BD0: dialogue.experience plays; a hero who has not used this
+                // tree and can still rise is offered one level for its price (+0x4C, one draw at game
+                // start: 2500 gold or 5 gems, FUN_00476DF0), else the "Empty" text. Paying buries the
+                // price and the hero reaches the next level ("Paid"). ❓ Not yet: the level-up's
+                // skill choice.
+                const std::string name = adventureObjectText( "tree_of_knowledge", "", "name" );
+                visitDialogSound = AudioId::DIALOGUE_EXPERIENCE;
+                const int32_t level = levelOfExperience( hero.experience );
+                if ( hero.visited.count( visited.object ) != 0 || level >= 70 ) {
+                    const std::string text = adventureObjectText( "tree_of_knowledge", "", level >= 70 ? "heroes_full" : "Empty" );
+                    std::cout << name << where << ": " << text << std::endl;
+                    visitDialog = [name, text]() { Game::showAdventureMessage( name, text, {} ); };
+                    return true;
+                }
+                const int32_t material = object.material >= 0 ? object.material : H4Map::MATERIAL_GOLD;
+                const int32_t price = object.materialAmount > 0 ? object.materialAmount : 2500;
+                const std::string priceText = materialAmountText( material, price );
+                const std::string question = replaceToken( adventureObjectText( "tree_of_knowledge", "", "Initial" ), "%material", priceText );
+                std::cout << name << where << ": " << question << std::endl;
+                const size_t objectIndex = visited.object;
+                visitDialog = [&kingdom, &drawMaterials, name, question, priceText, material, price, player, objectIndex, level]() {
+                    if ( !Game::askAdventureQuestion( name, question, { { material, price } } ) )
+                        return;
+                    Kingdom::HeroState & buyer = kingdom.heroes[player];
+                    int32_t & owned = kingdom.materials[player][static_cast<size_t>( material )];
+                    if ( owned < price ) {
+                        std::cout << "Tree of Knowledge: " << priceText << " needed, " << owned << " owned" << std::endl;
+                        return;
+                    }
+                    owned -= price;
+                    const int32_t gained = experienceForLevel( level + 1 ) - buyer.experience;
+                    buyer.experience += gained;
+                    buyer.visited.insert( objectIndex );
+                    drawMaterials( true );
+                    std::string paid = adventureObjectText( "tree_of_knowledge", "", "Paid" );
+                    const size_t at = paid.find( "%material" );
+                    if ( at != std::string::npos )
+                        paid.replace( at, std::string( "%material" ).size(), priceText );
+                    std::cout << "Tree of Knowledge: level " << level + 1 << ", experience " << buyer.experience << std::endl;
+                    Game::showAdventureStatMessage( name, paid, { { "experience", gained, "experience" } } );
+                };
+                return true;
+            }
+            return false;
+        };
+        // An artifact lying on the map (t_adv_artifact / t_adv_spell_artifact, heroes4.exe FUN_00430070,
+        // ADVENTURE_MAP.md 46): it leaves the map, a human sees its "Pick Up Text" under its name with
+        // its icon and dialogue.treasure, and it goes to the army (FUN_0051DBF0) - here the hero.
+        const auto visitArtifact = [&]( const size_t visitableIndex ) -> bool {
+            const Visitable & visited = visitables[visitableIndex];
+            H4Map::PlacedObject & object = map.objects[visited.object];
+            if ( object.level < 0 || object.majorType != "artifact" || heroPlayer >= kingdom.heroes.size() )
+                return false;
+            const std::string artifact = object.name;
+            kingdom.heroes[heroPlayer].artifacts.push_back( artifact );
+            const std::string title = Game::artifactDisplayName( artifact );
+            const std::string text = Game::artifactPickUpText( artifact );
+            std::cout << title << " at " << object.row + 1 << "," << object.col + 1 << ": " << text << " (" << kingdom.heroes[heroPlayer].artifacts.size()
+                      << " artifacts carried)" << std::endl;
+            visitDialogSound = AudioId::DIALOGUE_TREASURE;
+            visitDialog = [title, text, artifact]() { Game::showAdventureMessage( title, text, {}, { artifact } ); };
+            takeOffMap( visited );
+            refreshAfterVisit();
+            return true;
+        };
         const auto pickUpMaterial = [&]( const size_t visitableIndex ) {
+            if ( visitArtifact( visitableIndex ) || visitResourceSite( visitableIndex ) || visitHeroBooster( visitableIndex ) )
+                return;
             const Visitable & visited = visitables[visitableIndex];
             H4Map::PlacedObject & object = map.objects[visited.object];
             const bool campfire = object.majorType == "campfire";
@@ -2435,6 +3690,11 @@ namespace Game
                 return text;
             };
             Materials & owned = kingdom.materials[heroPlayer];
+            // What a treasure object held goes to the hero (FUN_0051DBF0).
+            const auto giveArtifacts = [&]( const std::vector<std::string> & given ) {
+                std::vector<std::string> & carried = kingdom.heroes[heroPlayer].artifacts;
+                carried.insert( carried.end(), given.begin(), given.end() );
+            };
             visitDialogSound = chest ? AudioId::DIALOGUE_TREASURE_CHEST : AudioId::DIALOGUE_TREASURE;
             constexpr std::array<const char *, H4Map::MATERIAL_COUNT> materialNames{ "gold", "wood", "ore", "crystal", "sulfur", "mercury", "gems" };
             if ( campfire ) {
@@ -2460,8 +3720,7 @@ namespace Game
             else if ( artifactHolder.first != nullptr ) {
                 // heroes4.exe FUN_00443E20: the object leaves the map and a human sees its "Initial" text,
                 // %artifact_name the artifact's name and %an_artifact its name with article, above the
-                // artifact, with sound 0x1B. ❓ Not yet: heroes have no backpack, so the artifact is
-                // only named.
+                // artifact, with sound 0x1B; the artifact goes to the hero.
                 const std::string artifact = object.contentArtifacts.empty() ? std::string() : object.contentArtifacts.front();
                 const std::string title = adventureObjectText( artifactHolder.first, artifactHolder.second, "name" );
                 const std::string text = replace( replace( adventureObjectText( artifactHolder.first, artifactHolder.second, "Initial" ), "%artifact_name",
@@ -2471,13 +3730,13 @@ namespace Game
                 std::vector<std::string> artifacts;
                 if ( !artifact.empty() )
                     artifacts.push_back( artifact );
+                giveArtifacts( artifacts );
                 visitDialog = [title, text, artifacts]() { Game::showAdventureMessage( title, text, {}, artifacts ); };
             }
             else if ( wagon ) {
                 // heroes4.exe FUN_00446B30: the potions go to the hero, the wagon leaves the map, and a human
                 // sees its "Initial" text with %artifact_list = the names, "A, B and C", above the potions.
-                // Sound 0x1B. ❓ Not yet: the "empty" text (the wagon's list is never empty here);
-                // the potions are only named.
+                // Sound 0x1B. ❓ Not yet: the "empty" text (the wagon's list is never empty here).
                 std::string list;
                 for ( size_t i = 0; i < object.contentArtifacts.size(); ++i ) {
                     list += Game::artifactDisplayName( object.contentArtifacts[i] );
@@ -2490,6 +3749,7 @@ namespace Game
                 const std::string text = replace( adventureObjectText( "medicine_wagon", "", "Initial" ), "%artifact_list", list );
                 std::cout << title << " at " << object.row + 1 << "," << object.col + 1 << ": " << text << std::endl;
                 const std::vector<std::string> potions = object.contentArtifacts;
+                giveArtifacts( potions );
                 visitDialog = [title, text, potions]() { Game::showAdventureMessage( title, text, {}, potions ); };
             }
             else if ( seaChest ) {
@@ -2513,15 +3773,15 @@ namespace Game
                     std::vector<std::string> artifacts;
                     if ( !artifact.empty() )
                         artifacts.push_back( artifact );
+                    giveArtifacts( artifacts );
                     visitDialog = [title, text, artifacts]() { Game::showAdventureMessage( title, text, {}, artifacts ); };
                 }
             }
             else if ( chest ) {
                 // heroes4.exe FUN_00475400. Gold: a human hero chooses (FUN_008C7260) - keep it, or
                 // donate it for gold - 500 experience (FUN_00641310). No gold: the chest held an
-                // artifact (FUN_00474A70). Both play sound 0x1C. ❓ Not yet: a hero's experience and
-                // backpack do not exist yet, so donated experience is only counted
-                // (Kingdom::heroExperience) and the artifact is only named.
+                // artifact (FUN_00474A70). Both play sound 0x1C. The donated experience goes to the
+                // hero's record (Kingdom::HeroState), and so does the artifact.
                 const int32_t gold = object.contents[H4Map::MATERIAL_GOLD];
                 if ( gold > 0 ) {
                     const int32_t experience = gold - 500;
@@ -2544,7 +3804,7 @@ namespace Game
                             showFloatingText( "+" + std::to_string( gold ) + " gold", at );
                         }
                         else {
-                            kingdom.heroExperience[player] += experience;
+                            kingdom.heroes[player].experience += experience;
                             showFloatingText( "+" + std::to_string( experience ) + " experience", at );
                         }
                         drawMaterials( true );
@@ -2560,6 +3820,7 @@ namespace Game
                     std::vector<std::string> artifacts;
                     if ( !artifact.empty() )
                         artifacts.push_back( artifact );
+                    giveArtifacts( artifacts );
                     visitDialog = [title, text, artifacts]() { Game::showAdventureMessage( title, text, {}, artifacts ); };
                 }
             }
@@ -2591,6 +3852,54 @@ namespace Game
             updateAmbientSounds();
         };
 
+        // A town the hero walks into (heroes4.exe t_town, vtable 0x00995F4C, visit FUN_00897230,
+        // ADVENTURE_MAP.md 48): its own player's opens (FUN_00897170). Anyone else's - another
+        // player's or a neutral one - is attacked (FUN_00896480): with an empty garrison
+        // (FUN_0063FCB0) there is no fight and FUN_00896830 takes it at once, "You have captured
+        // %town_name." (strings.text town_captured_town.misc), and it opens as the hero's own. False
+        // when it does not open.
+        const auto enterTown = [&]( const size_t visitableIndex ) -> bool {
+            H4Map::PlacedObject & object = map.objects[visitables[visitableIndex].object];
+            if ( object.owner == heroPlayer )
+                return true;
+            const int32_t townIndex = visitables[visitableIndex].town;
+            const std::string townName = townIndex >= 0 && !towns[static_cast<size_t>( townIndex )].name.empty() ? towns[static_cast<size_t>( townIndex )].name
+                                                                                                                  : std::string( "the town" );
+            if ( !object.guards.empty() || object.garrisonHero ) {
+                // ❓ Not yet: combat. A garrisoned town cannot be taken until it exists.
+                std::cout << townName << " at " << object.row + 1 << "," << object.col + 1 << " is defended by its garrison (" << object.guards.size()
+                          << " stacks" << ( object.garrisonHero ? ", a hero" : "" ) << "); taking it needs combat, which the engine does not have yet." << std::endl;
+                return false;
+            }
+            const uint8_t previous = object.owner;
+            object.owner = heroPlayer;
+            for ( MinimapMarker & marker : minimapMarkers )
+                if ( marker.radius == 3 && marker.at.x == tileOnMinimap( object.row, object.col ).x && marker.at.y == tileOnMinimap( object.row, object.col ).y )
+                    marker.colour = minimapPlayerColour( heroPlayer );
+            refreshAfterVisit();
+            const std::string text = "You have captured " + townName + ".";
+            std::cout << text << " (from player " << static_cast<int>( previous ) << ")" << std::endl;
+            // The message first, then the town opens as the hero's own.
+            visitDialogSound = AudioId::NONE;
+            visitDialog = [&townToOpen, text, townIndex]() {
+                Game::showAdventureMessage( "", text, {} );
+                townToOpen = townIndex;
+            };
+            return false;
+        };
+        // Out of movement also means the next step costs more than is left today: the hero stops
+        // on the last green arrow instead of spending the remainder on a red one. A hero with a
+        // full day's movement may always take a step, so no single step can strand it.
+        const auto outOfMovement = [&]() {
+            if ( heroPlayer >= kingdom.heroes.size() )
+                return false;
+            const int32_t left = kingdom.heroes[heroPlayer].movement;
+            if ( left <= 0 )
+                return true;
+            if ( pendingPath.empty() || left >= dailyLandMovement )
+                return false;
+            return stepCost( map, heroLevel, TileCoord{ heroRow, heroCol }, pendingPath.front() ) > left;
+        };
         const auto stepHero = [&]( const uint32_t nowMs ) -> bool {
             // The camera glides after the hero (followHero) rather than jumping a tile at a time.
             const auto centerCameraOnHero = [&]() {
@@ -2605,6 +3914,14 @@ namespace Game
 
             // The hero's tile, and the camera if it is following it, after a step lands.
             const auto finishStep = [&]() {
+                // The step's cost comes off today's movement (FUN_004FF180: cost < left ? left - cost
+                // : the day is over). Deliberate difference: outOfMovement stops the hero before a
+                // step it cannot pay in full, so the clamp to 0 only hits a full-day first step.
+                if ( heroPlayer < kingdom.heroes.size() ) {
+                    int32_t & left = kingdom.heroes[heroPlayer].movement;
+                    const int32_t cost = stepCost( map, heroLevel, TileCoord{ heroRow, heroCol }, heroStepTo );
+                    left = cost < left ? left - cost : 0;
+                }
                 occupied.erase( TileCoord{ heroRow, heroCol } );
                 heroRow = heroStepTo.row;
                 heroCol = heroStepTo.col;
@@ -2632,6 +3949,8 @@ namespace Game
                     return false;
                 heroFacing = facingOf( pendingPath.front().row - heroRow, pendingPath.front().col - heroCol );
                 townToOpen = visitables[visitable->second].town;
+                if ( townToOpen >= 0 && !enterTown( visitable->second ) )
+                    townToOpen = -1;
                 pendingPath.clear();
                 buildArrowScene( pendingPath );
                 pickUpMaterial( visitable->second );
@@ -2641,9 +3960,9 @@ namespace Game
             // No actor art for this hero (a random hero the map never resolved): the coloured
             // marker just hops from tile to tile.
             if ( heroModel == nullptr ) {
-                if ( enterObjectIfNext() )
+                if ( !outOfMovement() && enterObjectIfNext() )
                     return true;
-                if ( stopRequested ) {
+                if ( stopRequested || outOfMovement() ) {
                     stopRequested = false;
                     if ( !pendingPath.empty() ) {
                         shownPath = pendingPath;
@@ -2676,7 +3995,8 @@ namespace Game
             // Honours a stop request: what is left of the walk becomes the shown path, arrows and
             // all, waiting for the click on its destination that sends the hero on.
             const auto haltIfRequested = [&]() {
-                if ( !stopRequested )
+                // Out of movement stops the hero like a click: the rest of the path stays on screen.
+                if ( !stopRequested && !outOfMovement() )
                     return;
                 stopRequested = false;
                 if ( pendingPath.empty() )
@@ -2708,7 +4028,7 @@ namespace Game
 
             switch ( heroPhase ) {
             case HeroPhase::Stand: {
-                if ( stopRequested && !pendingPath.empty() ) {
+                if ( ( stopRequested || outOfMovement() ) && !pendingPath.empty() ) {
                     haltIfRequested();
                     return true;
                 }
@@ -2909,9 +4229,15 @@ namespace Game
                 return;
             dirty.clear();
             objectScene.changedRects( camera, frameSurface.width, frameSurface.height, fromMs, toMs, dirty );
+            const std::vector<ObjectRenderer::Entry> hero = heroEntries();
+            // The hero is not in objectScene, so its flag (and a standing hero's idle frames) are
+            // checked on their own - otherwise the flag over a standing hero never waved.
+            ObjectRenderer::Scene heroOnly;
+            heroOnly.mapSize = map.dimension;
+            heroOnly.entries = hero;
+            heroOnly.changedRects( camera, frameSurface.width, frameSurface.height, fromMs, toMs, dirty );
             if ( dirty.empty() )
                 return;
-            const std::vector<ObjectRenderer::Entry> hero = heroEntries();
             TerrainRaster::ClipRect united = dirty.front();
             for ( const TerrainRaster::ClipRect & r : dirty ) {
                 for ( int32_t y = r.top; y < r.bottom; ++y ) {
@@ -3017,6 +4343,7 @@ namespace Game
         constexpr int32_t cursorMove = -3;
         constexpr int32_t cursorActivate = -4; // the rearing horse: the path ends by visiting an object
         int32_t shownCursor = -2;
+        int32_t shownCursorTurns = 1;
         const auto updateCursor = [&]( const engine4heroes::Point & step ) {
             const bool overBorder = SDL_GetMouseFocus() != nullptr && inScrollBand( events.getMouseCursorPos() );
             int32_t wanted = cursorPointer;
@@ -3026,14 +4353,32 @@ namespace Game
                 wanted = cursorActivate;
             else if ( moveCursor.valid() && !hoverPath.empty() )
                 wanted = cursorMove;
-            if ( wanted == shownCursor )
+            // The horse carries the number of turns the journey takes (no number for this one, then
+            // 2, 3, 4+): the path walked day by day with today's movement left and 1500 each day
+            // after, every step paid in full or ending the day (ADVENTURE_MAP.md 49).
+            int32_t turns = 1;
+            if ( wanted == cursorMove || wanted == cursorActivate ) {
+                int32_t left = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].movement : dailyLandMovement;
+                TileCoord previous{ heroRow, heroCol };
+                for ( const TileCoord & tile : hoverPath ) {
+                    const int32_t cost = stepCost( map, heroLevel, previous, tile );
+                    // A step that costs more than is left waits for tomorrow (see outOfMovement).
+                    if ( left <= 0 || ( cost > left && left < dailyLandMovement ) ) {
+                        ++turns;
+                        left = dailyLandMovement;
+                    }
+                    left = cost < left ? left - cost : 0;
+                    previous = tile;
+                }
+                turns = std::min( turns, 4 );
+            }
+            if ( wanted == shownCursor && turns == shownCursorTurns )
                 return;
             shownCursor = wanted;
+            shownCursorTurns = turns;
             if ( wanted == cursorMove || wanted == cursorActivate ) {
-                // ❓ Movement points are not implemented, so every journey is "this turn" and the
-                // horse never carries a turn count yet.
                 const MoveCursor & cursor = wanted == cursorMove ? moveCursor : activateCursor;
-                const engine4heroes::Sprite * horse = cursor.forTurns( 1 );
+                const engine4heroes::Sprite * horse = cursor.forTurns( turns );
                 if ( horse != nullptr ) {
                     Cursor::Get().setCustomImage( *horse, { cursor.hotspot.x - horse->x(), cursor.hotspot.y - horse->y() } );
                     return;
@@ -3049,6 +4394,8 @@ namespace Game
         };
 
         drawFrame(); // static: later redraws only touch the viewport
+        drawArmyList( false );
+        drawArmyInfo( false );
         int hoveredMenuButton = -1;
         int pressedMenuButton = -1;
         drawMenuButtons( hoveredMenuButton, pressedMenuButton );
@@ -3105,10 +4452,27 @@ namespace Game
                         break;
                 }
                 std::cout << "walk to " << target.row << "," << target.col << " (" << path.size() << " tiles), click at " << clickAt << " ms: stopped on "
-                          << heroRow << "," << heroCol << " at " << t << " ms, " << shownPath.size() << " tiles left, destination "
+                          << heroRow << "," << heroCol << " at " << t << " ms, movement left " << ( heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].movement : -1 )
+                          << ", " << shownPath.size() << " tiles left, destination "
                           << shownDestination.row << "," << shownDestination.col << ", " << arrowScene.entries.size() << " arrows, army speed "
                           << Configuration::instance().armySpeedPercent() << "% (position " << Configuration::instance().getArmySpeed() << ") = " << heroFrameMs << " ms a frame, " << tileWalkMs << " ms a tile" << std::endl;
                 viewCenter = tileTopPixel( heroRow, heroCol );
+                // "walk:<row>,<col>:<ms>:<days>": then End Turn that many times and report the
+                // kingdom's materials and the date - the daily income without a mouse.
+                const char * daysSpec = msSpec != nullptr ? std::strchr( msSpec + 1, ':' ) : nullptr;
+                if ( daysSpec != nullptr && heroPlayer < kingdom.materials.size() ) {
+                    const Materials before = kingdom.materials[heroPlayer];
+                    for ( int32_t day = std::atoi( daysSpec + 1 ); day > 0; --day )
+                        startNewDay( map, kingdom );
+                    const Materials & after = kingdom.materials[heroPlayer];
+                    std::cout << "after " << std::atoi( daysSpec + 1 ) << " days (day " << kingdom.day % 7 + 1 << " of week " << kingdom.day / 7 % 4 + 1 << ", month "
+                              << kingdom.day / 28 + 1 << "): gained";
+                    for ( size_t material = 0; material < after.size(); ++material )
+                        std::cout << " " << after[material] - before[material];
+                    std::cout << " (gold wood ore crystal sulfur mercury gems)" << std::endl;
+                    baseScene = ObjectRenderer::prepare( map, viewLevel );
+                    ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel ? startingHero.row : -1, viewLevel == heroLevel ? startingHero.col : -1 );
+                }
             }
             else if ( name == "tile" && colon != std::string::npos ) {
                 const char * spec = captureCorner.c_str() + colon + 1;
@@ -3131,6 +4495,8 @@ namespace Game
             // did - reopening a map in the same process caught a different frame).
             renderTerrain();
             lastAnimationTime = 0;
+            drawArmyList( false ); // after a "walk:", with the movement it left
+            drawArmyInfo( false );
             compose( 0 );
             const uint32_t captureTime = static_cast<uint32_t>( captureTicks ) * 20;
             for ( int32_t i = 0; i < captureTicks; ++i )
@@ -3210,6 +4576,8 @@ namespace Game
         auto lastFrame = std::chrono::steady_clock::now();
         auto nextFrame = lastFrame + frameInterval;
         auto lastRateCheck = lastFrame;
+        std::optional<AudioManager::MusicPause> endTurnMusicHold;
+        int endTurnChannel = -1;
         while ( events.HandleEvents( true, true ) ) {
             if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) )
                 return -1;
@@ -3422,6 +4790,14 @@ namespace Game
                 }
                 lastAnimationTime = now;
 
+                // The army ring's bars follow the hero's movement and the path's next step.
+                if ( shownRingFill != std::make_pair( moveFill( ringMovement() ), strengthFill( armyStrength() ) ) )
+                    drawArmyList( true );
+                // ... and the info area its movement and the hero's level.
+                if ( heroPlayer < kingdom.heroes.size()
+                     && shownArmyInfo != std::make_tuple( selectedArmySlot, kingdom.heroes[heroPlayer].movement, kingdom.heroes[heroPlayer].experience ) )
+                    drawArmyInfo( true );
+
                 if ( fpsVisible ) {
                     const auto tickEnd = std::chrono::steady_clock::now();
                     ++fpsFrames;
@@ -3457,6 +4833,8 @@ namespace Game
                     hoverTile = TileCoord{ -1, -1 };
                     hoverPath.clear();
                     drawFrame();
+                    drawArmyList( false );
+                    drawArmyInfo( false );
                     drawMenuButtons( hoveredMenuButton, pressedMenuButton );
                     redraw();
                     lastFrame = std::chrono::steady_clock::now();
@@ -3497,6 +4875,47 @@ namespace Game
                 continue;
             }
 
+            // The End Turn sting holds the music until it has played (heroes4.exe FUN_004B2930 plays it
+            // in the music's place and restores the music afterwards).
+            if ( endTurnMusicHold && ( endTurnChannel < 0 || !Mixer::isPlaying( endTurnChannel ) ) )
+                endTurnMusicHold.reset();
+
+            // End Turn: its button or E (strings.text "end_turn.hot_keys"). A day passes for every
+            // kingdom (startNewDay) and the date moves on. ❓ Not yet: the other players' turns and
+            // the reminder about heroes that can still move (FUN_007C9160).
+            if ( endTurnButtonLoaded ) {
+                int nextState = 0;
+                if ( SDL_GetMouseFocus() != nullptr && ( endTurnButton.hit & events.getMouseCursorPos() ) )
+                    nextState = events.isMouseLeftButtonPressedAndHeldInArea( endTurnButton.hit ) ? 2 : 1;
+                if ( nextState != endTurnButtonState ) {
+                    endTurnButtonState = nextState;
+                    drawEndTurnButton( true );
+                }
+            }
+            if ( !heroWalking && !visitDialog
+                 && ( ( endTurnButtonLoaded && events.MouseClickLeft( endTurnButton.hit ) ) || events.isKeyPressed( engine4heroes::Key::KEY_E ) ) ) {
+                // The Movement Reminder (heroes4.exe FUN_004B2930 / FUN_007C9160): while an army can
+                // still move, ask first.
+                if ( Configuration::instance().isMovementReminderEnabled() && heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].movement > 0 ) {
+                    const bool endTurn = Game::confirmEndTurnWithMovementLeft( updateMenuBackground );
+                    redraw();
+                    if ( !endTurn )
+                        continue;
+                }
+                startNewDay( map, kingdom );
+                // A fresh day's movement: the path on screen turns green again and the horse's count drops.
+                buildArrowScene( shownPath );
+                sceneChanged = true;
+                shownCursor = -2;
+                endTurnMusicHold.emplace();
+                endTurnChannel = AudioManager::PlaySound( AudioId::END_TURN );
+                drawMaterials( true );
+                drawDate( true );
+                const int32_t day = kingdom.day;
+                std::cout << "End turn: day " << day % 7 + 1 << " of week " << day / 7 % 4 + 1 << ", month " << day / 28 + 1 << std::endl;
+                continue;
+            }
+
             // Handle panel buttons before map clicks. The level button preserves the
             // camera and hero coordinates while a fresh level view is built.
             bool menuClick = false;
@@ -3515,7 +4934,7 @@ namespace Game
                             Game::showLoadGameDialog();
                         if ( i == 0 && selection == 3 ) {
                             GameSave::State state;
-                            state.turn = 1;
+                            state.turn = static_cast<uint32_t>( kingdom.day ) + 1;
                             state.activePlayer = heroPlayer;
                             state.scenarioId = h4cPath.string();
                             const auto append32 = [&state]( const uint32_t value ) {
@@ -3563,6 +4982,44 @@ namespace Game
             if ( minimapBox.width > 0 && events.MouseClickLeft( minimapBox ) ) {
                 dragMoved = false;
                 continue;
+            }
+
+            // A click on the hero's ring in the army list selects it - the only army, so it just
+            // brings the view to it. The empty rings do nothing. ❓ Not yet: the second click that
+            // opens the army screen.
+            {
+                const std::vector<engine4heroes::Rect> rings = ringRects();
+                bool ringClick = false;
+                for ( size_t i = 0; i < rings.size(); ++i ) {
+                    if ( !events.MouseClickLeft( rings[i] ) )
+                        continue;
+                    ringClick = true;
+                    if ( i == 0 && viewLevel == heroLevel ) {
+                        viewCenter = tileTopPixel( heroRow, heroCol );
+                        clampView();
+                        redraw();
+                    }
+                    else if ( i == 0 ) {
+                        savedViewCenter = tileTopPixel( heroRow, heroCol );
+                        return heroLevel; // the hero is on the other level: show that one
+                    }
+                }
+                if ( ringClick )
+                    continue;
+                // A click on an occupied slot of the army strip shows that slot in the info area.
+                const std::vector<engine4heroes::Rect> slotRects = armySlotRects();
+                const size_t filledSlots = armySlots().size();
+                for ( size_t i = 0; i < slotRects.size(); ++i ) {
+                    if ( !events.MouseClickLeft( slotRects[i] ) )
+                        continue;
+                    ringClick = true;
+                    if ( i < filledSlots &&static_cast<int32_t>( i ) != selectedArmySlot ) {
+                        selectedArmySlot = static_cast<int32_t>( i );
+                        drawArmyInfo( true );
+                    }
+                }
+                if ( ringClick )
+                    continue;
             }
 
             if ( events.MouseClickLeft() ) {

@@ -176,6 +176,11 @@ namespace
         { AudioId::MISCELLANEOUS_PICK_UP_06, "sound.miscellaneous.pick_up.06.h4d" },
         { AudioId::DIALOGUE_TREASURE, "sound.dialogue.treasure.h4d" },
         { AudioId::DIALOGUE_TREASURE_CHEST, "sound.dialogue.treasure_chest.h4d" },
+        { AudioId::DIALOGUE_SIGN, "sound.dialogue.sign.h4d" },
+        { AudioId::MISCELLANEOUS_FLAG_MINE, "sound.miscellaneous.flag_mine.h4d" },
+        { AudioId::END_TURN, "sound.end_turn.h4d" },
+        { AudioId::DIALOGUE_POWER_UP, "sound.dialogue.power_up.h4d" },
+        { AudioId::DIALOGUE_EXPERIENCE, "sound.dialogue.experience.h4d" },
     } };
     static_assert( isIndexedById( imageNames ), "imageNames must be ordered by ImageId - see isIndexedById" );
     static_assert( isIndexedById( audioNames ), "audioNames must be ordered by AudioId - see isIndexedById" );

@@ -78,6 +78,10 @@ namespace ObjectRenderer
         // it shows through at 8/15 opacity, as heroes4.exe's see-through pass draws it
         // (FUN_0077FD10, ADVENTURE_MAP.md 43u).
         bool seeThrough{ false };
+        // The owner's flag (adv_actor_model.h flagModel), drawn with the object at the model's
+        // (flagX, flagY) - ADVENTURE_MAP.md 44. Null for an unowned or flagless object.
+        const AdvObject::Model * flag{ nullptr };
+        uint32_t flagPhase{ 0 };
     };
 
     // Every drawable object of one level, in painter's order. Independent of the camera, so it is

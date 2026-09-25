@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <array>
 #include <map>
 #include <limits>
 #include <memory>
@@ -308,8 +309,9 @@ namespace
     std::map<std::string, std::unique_ptr<AdvActor::Model>> modelCache;
     std::map<std::string, std::unique_ptr<AdvActor::Sequence>> sequenceCache;
     std::map<std::string, std::unique_ptr<AdvObject::Model>> objectModelCache;
-    std::unique_ptr<AdvObject::Model> ringModel;
-    bool ringTried = false;
+    // The "animation.*" models (the neutral ring, the owner flags) by resource name; null once one
+    // failed to load.
+    std::map<std::string, std::unique_ptr<AdvObject::Model>> animationModels;
 
     // A few keywords are spelled differently in the archive than in the creature table.
     std::string actorNameFixup( const std::string & keyword )
@@ -511,6 +513,20 @@ namespace AdvActor
                     built->boundsRight = std::max( built->boundsRight, image.left + image.width );
                     built->boundsBottom = std::max( built->boundsBottom, image.top + image.height );
                 }
+                // An owned army flies its player's flag at the actor file's second point (+0x4C0 /
+                // +0x4C4): heroes4.exe FUN_00403FC0 builds the flag (FUN_0044B030) at that point, and
+                // the army's draw (FUN_004033B0) puts it at the army's point P + that point - the
+                // flag's pin, the same for every facing (ADVENTURE_MAP.md 47). The bounds take the
+                // flag in, so culling and the hero's repaint cover it.
+                built->hasFlag = true;
+                built->flagX = actor->secondPointX;
+                built->flagY = actor->secondPointY;
+                if ( const AdvObject::Model * flag = flagModel( 0 ) ) {
+                    built->boundsLeft = std::min( built->boundsLeft, built->flagX + flag->boundsLeft );
+                    built->boundsTop = std::min( built->boundsTop, built->flagY + flag->boundsTop );
+                    built->boundsRight = std::max( built->boundsRight, built->flagX + flag->boundsRight );
+                    built->boundsBottom = std::max( built->boundsBottom, built->flagY + flag->boundsBottom );
+                }
                 // Actors carry no per-column depths: each column sorts as a 1x1 object does.
                 AdvObject::buildColumns( *built );
             }
@@ -523,8 +539,7 @@ namespace AdvActor
         objectModelCache.clear();
         sequenceCache.clear();
         modelCache.clear();
-        ringModel.reset();
-        ringTried = false;
+        animationModels.clear();
     }
 
     const AdvObject::Model * neutralRingModel()
@@ -539,12 +554,27 @@ namespace AdvActor
         // So the pin sits 16 px below the actor origin (the tile's top vertex here): the tile
         // centre. Creatures reach it through their files' draw offsets (adv_actor trailer,
         // ADVENTURE_MAP.md 43p), not through the ring.
-        std::unique_ptr<AdvObject::Model> & built = ringModel;
-        if ( ringTried )
-            return built.get();
-        ringTried = true;
+        return animationModel( "animation.highlight_ring.h4d", "neutral_ring", 16, true );
+    }
 
-        const std::string resource = "animation.highlight_ring.h4d";
+    const AdvObject::Model * flagModel( const uint8_t colour )
+    {
+        // animation.flags.<colour> (ADVENTURE_MAP.md 44): the owner's banner, 32x14, the same format
+        // as the ring. heroes4.exe's t_adv_object_flag (FUN_0044B030 / FUN_0044B200) pins it by
+        // the same trailer origin, with no extra offset.
+        static constexpr std::array<const char *, 7> colours{ "red", "blue", "green", "orange", "purple", "teal", "gray" };
+        if ( colour >= colours.size() )
+            return nullptr;
+        return animationModel( std::string( "animation.flags." ) + colours[colour] + ".h4d", "flag", 0, false );
+    }
+
+    const AdvObject::Model * animationModel( const std::string & resource, const char * majorType, const int32_t pinOffsetY, const bool background )
+    {
+        const auto cached = animationModels.find( resource );
+        if ( cached != animationModels.end() )
+            return cached->second.get();
+        std::unique_ptr<AdvObject::Model> & built = animationModels[resource];
+
         const std::vector<uint8_t> data = Assets::getRawResource( resource );
         const std::vector<engine4heroes::Sprite> frames = File::getImages( resource, data );
         if ( frames.empty() || data.size() < 18 )
@@ -573,8 +603,8 @@ namespace AdvActor
                 order.push_back( i );
 
         built = std::make_unique<AdvObject::Model>();
-        built->majorType = "neutral_ring";
-        built->isBackground = true; // flat on the ground, under every standing object
+        built->majorType = majorType;
+        built->isBackground = background; // the ring lies flat on the ground, under every standing object
         built->animationSpeed = static_cast<uint8_t>( std::clamp( ( 1000 + frameMs / 2 ) / std::max( 1, frameMs ), 1, 255 ) );
         built->boundsLeft = built->boundsTop = std::numeric_limits<int32_t>::max();
         built->boundsRight = built->boundsBottom = std::numeric_limits<int32_t>::min();
@@ -584,7 +614,7 @@ namespace AdvActor
             const int32_t pinX = hasOriginX ? originX : frame.width() / 2;
             const int32_t pinY = hasOriginY ? originY : frame.height() / 2;
             image.left = frame.x() - pinX;
-            image.top = frame.y() - pinY + 16; // FUN_00402940's fixed (0, 16)
+            image.top = frame.y() - pinY + pinOffsetY; // the ring's FUN_00402940 adds a fixed (0, 16)
             image.width = frame.width();
             image.height = frame.height();
             const size_t count = static_cast<size_t>( image.width ) * static_cast<size_t>( image.height );
