@@ -1,9 +1,10 @@
 # HoMM IV Open Engine Workspace
 
-This workspace is the starting point for an open-source engine capable of running
-Heroes of Might and Magic IV data files. It is based on the GPLv3
-[`engine4heroes`](https://github.com/ihhub/engine4heroes) project rather than an
-attempt to turn decompiler output into source code.
+This workspace holds an open-source engine that runs Heroes of Might and Magic IV
+data files. It is a fork of the GPLv3
+[`engine4heroes`](https://github.com/ihhub/engine4heroes) project, extended with
+behavior verified against the original `heroes4.exe` through reverse engineering.
+Decompiler output is used as research evidence only, never as source.
 
 ## Goals
 
@@ -15,30 +16,82 @@ attempt to turn decompiler output into source code.
    versioned data definitions.
 5. Add new creatures and improved AI without breaking original campaigns or saves.
 
-## Current state
+## Current state (version 0.1.5, 2026-09-25)
 
-- The prior reverse-engineering pass identified 46,052 functions in `heroes4.exe`.
-  That output is research evidence, not compilable source.
-- H4R v5 archives with GZIP payloads can be extracted and repacked losslessly.
-- The existing resolution module and its resource naming hooks have been mapped.
-- A Windows x64 SDL2 build of `engine4heroes` is available locally and confirms the
-  project uses the desired external-asset model.
-- Upstream source import is pending because GitHub downloads currently fail in the
-  host's Windows TLS credential layer.
-- CMake and a C/C++ compiler are not currently available on PATH.
+The engine builds, starts, and runs a single-hero adventure map on original
+scenarios. It is **not yet a playable game**: combat, the rules around a turn
+(income, growth, levelling), AI opponents, and full save restoration are missing.
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for milestones and
-[docs/CLEAN_ROOM.md](docs/CLEAN_ROOM.md) for the source/asset boundary.
+### Working
+
+- **Build and runtime.** MSVC 2022 x64 Release/Debug builds of the fork
+  (`homm4engine.exe`); the startup crashes from the upstream 0.0.1 build are fixed.
+- **Assets.** H4R archives, H4D layers/images/animations, tables, `.h4c` scenario
+  maps, terrain rasterisation with patches and vertex lighting, roads, object and
+  actor (hero) models including expansion heroes.
+- **Menus.** Main menu, the New Scenario list with column filters, the scenario
+  setup screen, the Options dialog, and the Load/Save game dialogs.
+- **Adventure map.** Scrolling and smooth panning, follow camera, pathfinding with
+  path arrows, movement points (daily allowance, red arrows, stopping on the last
+  affordable step), day/turn end with the day scroll and hourglass, player flags,
+  the selected-army ring, the army list and army info panel.
+- **Map objects.** Resource pickups, mines and generators, chests, campfires,
+  artifacts, hero boosters, town capture, message dialogs, pickup sounds.
+- **Town screen.** Opened from the map: faction backdrops and menus. Building and
+  recruiting do not work yet.
+- **Audio.** Terrain music with crossfades and ambient sounds.
+- **Saves.** The `.h4s` envelope (see [docs/H4S_SAVE_FORMAT.md](docs/H4S_SAVE_FORMAT.md)),
+  autosave rotation, and manual slots. Engine saves store only the map, seed, turn,
+  and hero position. Original saves are validated but cannot be restored yet.
+- **Diagnostics.** Command-line tools for inspecting resources and maps and for
+  headless rendering (`--list-resources`, `--dump-layers`, `--dump-table`,
+  `--dump-animation`, `--parse-map`, `--render-terrain16`, `--shot-map`, and others;
+  see `main()` in `src/engine4heroes/game/engine4heroes.cpp`).
+
+### Not started
+
+- Combat (the tactical battle screen and rules).
+- Town economy: building, recruiting, weekly creature growth, daily income.
+- Hero progression: experience, levels, skill effects, spells, artifact bonuses.
+- Multiple players, AI opponents, map scripting/events, victory and loss conditions.
+- Campaigns and multiplayer.
+- Resolution-independent layout (roadmap M2). The UI still uses the original
+  800x600, 1024x768, and 1280x1024 layouts.
+- Automated tests beyond the built-in self-tests (`--save-self-test`,
+  `--terrain-raster-self-test`).
+
+## Building
+
+Requirements: Visual Studio 2022 Build Tools (MSVC v143) and the SDL2 dependency
+bundle that the upstream project downloads into `VisualStudio/packages`.
+
+```text
+tools\build-upstream-release.cmd   -> upstream\engine4heroes-master\build\x64\Release-SDL2\homm4engine.exe
+tools\build-upstream-debug.cmd     -> Debug build
+```
+
+The runtime folder is `local/patched-runtime/`. Its `DATA` and `MAPS` entries are
+links to the sibling `original game files` directory. Copy each new build there
+(the previous exe is kept as `homm4engine-<version>-<label>.exe`) and launch it
+from that folder.
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) for milestones,
+[docs/LAUNCH_BASELINE.md](docs/LAUNCH_BASELINE.md) for the verified runtime state,
+and [docs/CLEAN_ROOM.md](docs/CLEAN_ROOM.md) for the source/asset boundary.
 
 ## Directory contract
 
 ```text
-upstream/       engine4heroes source (GPLv3; to be imported)
+upstream/       engine4heroes fork (GPLv3) - the engine source
 docs/           specifications and verified behavior notes
-tools/          independently authored archive/inspection tools
-local/          ignored local configuration and links to owned game data
+tools/          build scripts and independently authored inspection tools
+local/          ignored: runtime, reverse-engineering notes, Ghidra project, dumps
 build/          ignored build output
 ```
+
+Reverse-engineering findings about the original game are kept in
+`local/h4-modding-reference/` (ADVENTURE_MAP, UI, TOWN_SCREEN, SKILLS,
+MAP_SCRIPTING, COMBAT, AI). They are not committed.
 
 Do not copy `heroes4.exe`, H4R/H4D archives, maps, music, video, or extracted artwork
 into commits. Developers configure a local game path and the engine reads assets at
@@ -52,8 +105,10 @@ homm4engine/
 └── original game files/ user-owned Data and maps directories
 ```
 
-## Next runnable milestone
+## Next milestones
 
-Import upstream, install a Windows C++ toolchain with CMake, build the unmodified
-engine, and launch it against a read-only copy of the owned game data. Record a
-compatibility baseline before changing gameplay.
+1. One complete turn loop: daily resource income, weekly creature growth, and
+   building and recruiting in towns.
+2. A minimal combat slice: the battle screen, creature stacks, movement, melee and
+   ranged attacks, and results written back to the adventure map.
+3. Save/load that restores the full engine game state.
