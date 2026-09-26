@@ -184,6 +184,10 @@ namespace Game::Town
     // Creatures a dwelling has ready (population / 700; FUN_008943A0).
     int32_t available( const H4Map::PlacedObject & town, int32_t building );
 
+    // A dwelling's weekly growth in whole creatures, as the castle window shows it (FUN_00898310 / 700,
+    // at least 1; TOWN_SCREEN.md 4g).
+    int32_t dwellingWeeklyGrowth( const H4Map::PlacedObject & town, int32_t building );
+
     // A creature's row of table.creatures.h4d, found by keyword (case-insensitive); null if none.
     struct CreatureInfo
     {

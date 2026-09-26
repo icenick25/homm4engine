@@ -3525,6 +3525,7 @@ namespace Game
 
                 if ( hoveredTown >= 0 && eventHandler.MouseClickLeft( townTestButtonArea( static_cast<size_t>( hoveredTown ), display.width() ) ) ) {
                     AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
+                    const AudioManager::MusicRestorer restoreMusic;
                     Game::showTownScreen( Game::townFactions[static_cast<size_t>( hoveredTown )] );
 
                     engine4heroes::Copy( background, display );

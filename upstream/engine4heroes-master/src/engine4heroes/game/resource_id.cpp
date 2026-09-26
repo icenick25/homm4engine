@@ -181,6 +181,12 @@ namespace
         { AudioId::END_TURN, "sound.end_turn.h4d" },
         { AudioId::DIALOGUE_POWER_UP, "sound.dialogue.power_up.h4d" },
         { AudioId::DIALOGUE_EXPERIENCE, "sound.dialogue.experience.h4d" },
+        { AudioId::TOWN_LIFE, "sound.town.life.h4d" },
+        { AudioId::TOWN_ORDER, "sound.town.order.h4d" },
+        { AudioId::TOWN_DEATH, "sound.town.death.h4d" },
+        { AudioId::TOWN_CHAOS, "sound.town.chaos.h4d" },
+        { AudioId::TOWN_NATURE, "sound.town.nature.h4d" },
+        { AudioId::TOWN_MIGHT, "sound.town.might.h4d" },
     } };
     static_assert( isIndexedById( imageNames ), "imageNames must be ordered by ImageId - see isIndexedById" );
     static_assert( isIndexedById( audioNames ), "audioNames must be ordered by AudioId - see isIndexedById" );

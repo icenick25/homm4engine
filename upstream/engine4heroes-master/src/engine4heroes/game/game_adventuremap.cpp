@@ -132,10 +132,10 @@ namespace
         lastTrack = track;
         // A track left earlier resumes where it was (the original keeps its streams, FUN_007A4390).
         // Deliberately gentler than the original (user decision, 2026-09-25): a change of terrain
-        // crossfades the two tracks over 12.5 seconds at an even loudness, instead of a hard cut. The
+        // crossfades the two tracks over 15 seconds (12.5 until 2026-09-27) at an even loudness, instead of a hard cut. The
         // first track (a scenario starting) plays at the set volume straight away.
         constexpr int terrainMusicFadeInMs = 0;
-        constexpr int terrainMusicCrossfadeMs = 12500;
+        constexpr int terrainMusicCrossfadeMs = 15000;
         AudioManager::PlayMusicAsync( track, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE, terrainMusicFadeInMs, terrainMusicCrossfadeMs );
     }
 
@@ -7868,6 +7868,8 @@ namespace Game
         // one, as heroes4.exe's list does. A town picked when the map has to be rebuilt first (-6 / -7)
         // is opened by the rebuilt screen (kingdom.reopenTown).
         const auto openTowns = [&]( const Town & first, const bool playedAtGate ) -> std::optional<int32_t> {
+            // The town screens play their own music; the map's track resumes after.
+            const AudioManager::MusicRestorer restoreMusic;
             const Town * current = &first;
             bool atGate = playedAtGate;
             while ( true ) {

@@ -196,6 +196,13 @@ namespace AudioId
         // FUN_005022A0's 0x0F (a magic gem) and 0x03 (a Tree of Knowledge), ADVENTURE_MAP.md 45.
         DIALOGUE_POWER_UP,
         DIALOGUE_EXPERIENCE,
+        // The town screen's music, one track per faction in Game::Town::factionIndex order ("sound.town.<faction>").
+        TOWN_LIFE,
+        TOWN_ORDER,
+        TOWN_DEATH,
+        TOWN_CHAOS,
+        TOWN_NATURE,
+        TOWN_MIGHT,
 
         // WARNING!!!
         // Put all entries above this line.

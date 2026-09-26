@@ -783,6 +783,11 @@ namespace Game::Town
         return keyword != nullptr && *keyword != '\0' ? creatureInfo( keyword ) : nullptr;
     }
 
+    int32_t dwellingWeeklyGrowth( const H4Map::PlacedObject & town, const int32_t building )
+    {
+        return std::max( 1, weeklyGrowthUnits( town, factionIndex( Game::townFaction( town.name ) ), building ) / 700 );
+    }
+
     std::vector<int32_t> builtDwellings( const H4Map::PlacedObject & town )
     {
         std::vector<int32_t> dwellings;

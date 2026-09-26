@@ -34,6 +34,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "audio.h"
+#include "audio_manager.h"
 #include "game_assets.h"
 #include "game_mainmenu.h"
 #include "game_scrollmenu.h"
@@ -230,14 +232,17 @@ namespace
     // A button a layout only marks (no art of its own) is drawn from its stand-alone resource,
     // "layers.button.<kind>.h4d" (Released / Highlighted / Pressed at 0,0), centred on the marker:
     // heroes4.exe's dialogs load them by name ("button.buy", "button.max", ...).
-    // 🟡 The castle window's Purchase All has no button resource; the Buy one stands in.
+    // The castle window's Purchase All is "button.max" (gold with two up arrows) and its close button
+    // "button.ok" (the check mark), as heroes4.exe shows them; prepareDialog renames that close button
+    // "castle_close_button" so the other dialogs keep their "button.close" cross.
     const Piece * findPiece( const std::vector<Piece> & pieces, const std::string & name );
 
     const std::vector<Piece> * standAloneButton( const std::string & name )
     {
         static std::map<std::string, std::vector<Piece>> cache;
         static const std::map<std::string, std::string> kinds{ { "buy_button", "buy" },     { "cancel_button", "cancel" }, { "close_button", "close" },
-                                                               { "ok_button", "ok" },       { "purchase_all_button", "buy" }, { "max_button", "max" } };
+                                                               { "ok_button", "ok" },       { "purchase_all_button", "max" }, { "max_button", "max" },
+                                                               { "castle_close_button", "ok" } };
         const auto kind = kinds.find( name );
         if ( kind == kinds.end() )
             return nullptr;
@@ -449,6 +454,10 @@ namespace
             bottom = std::max( bottom, piece.sprite.y() + piece.sprite.height() );
         }
         view.layout = makeLayout( std::move( pieces ), skippedPieces( dialog ) );
+        if ( dialog == "castle_screen" )
+            for ( Button & b : view.layout.buttons )
+                if ( b.name == "close_button" )
+                    b.name = "castle_close_button";
         view.offsetX = ( screenWidth - ( right - left ) ) / 2 - left;
         view.offsetY = ( screenHeight - ( bottom - top ) ) / 2 - top;
         return true;
@@ -518,13 +527,73 @@ namespace
     // building and its "<keyword> shadow", already placed in the 1280x825 town view, named after
     // the building's keyword (matched case-insensitively, heroes4.exe FUN_008AE890).
     // A building's animation (TOWN_SCREEN.md 5c): "animation.town.<faction>.<keyword>.h4d" - image 1
-    // the whole building as the layout has it, then overlay frames placed in the same canvas, and
-    // the trailer's frame order and time. Placed so its image 1 covers the building's layout image.
+    // the building without its moving parts (empty in a few files), then overlay frames placed in
+    // the same canvas, and the trailer's frame order and time. The layout image is the building
+    // with one frame already painted in, and trimmed differently from file to file, so the canvas
+    // is placed where image 1 matches the layout image (registerAnimation).
     struct BuildingAnimation
     {
         File::Animation animation;
         engine4heroes::Point origin; // the canvas's top left on the town view
+        bool hasBase{ false }; // image 1 is drawn in place of the layout image (no baked-in frame)
     };
+
+    // Mean colour difference of `image`'s opaque pixels placed at (dx, dy) on `layout` (a pixel off
+    // the layout, or over a transparent one, counts 255); every `step`-th pixel.
+    double placementError( const engine4heroes::Sprite & image, const engine4heroes::Sprite & layout, const int32_t dx, const int32_t dy, const int32_t step )
+    {
+        double sum = 0;
+        int64_t count = 0;
+        for ( int32_t y = 0; y < image.height(); y += step ) {
+            for ( int32_t x = 0; x < image.width(); x += step ) {
+                const uint32_t pixel = image.image()[static_cast<size_t>( y ) * static_cast<size_t>( image.width() ) + static_cast<size_t>( x )];
+                if ( ( pixel >> 24 ) < 250 )
+                    continue;
+                ++count;
+                const int32_t lx = x + dx;
+                const int32_t ly = y + dy;
+                if ( lx < 0 || ly < 0 || lx >= layout.width() || ly >= layout.height() ) {
+                    sum += 255;
+                    continue;
+                }
+                const uint32_t under = layout.image()[static_cast<size_t>( ly ) * static_cast<size_t>( layout.width() ) + static_cast<size_t>( lx )];
+                if ( ( under >> 24 ) < 250 ) {
+                    sum += 255;
+                    continue;
+                }
+                int32_t channels = 0;
+                for ( uint32_t shift = 0; shift < 24; shift += 8 )
+                    channels += std::abs( static_cast<int32_t>( ( pixel >> shift ) & 0xFFu ) - static_cast<int32_t>( ( under >> shift ) & 0xFFu ) );
+                sum += channels / 3.0;
+            }
+        }
+        return count == 0 ? 255.0 : sum / static_cast<double>( count );
+    }
+
+    // Where image 1 sits on the layout image (its top left, in the layout image's coordinates): the
+    // best match within the size difference (+-8), or, when image 1 is not what the layout shows
+    // (chaos mana vortex), the canvas's top left on the layout's (true for the files whose image 1
+    // is empty). Checked on all 90 animated buildings: the match is within 0-15 (mean colour step)
+    // where the layout holds image 1.
+    engine4heroes::Point registerAnimation( const engine4heroes::Sprite & base, const engine4heroes::Sprite & layout )
+    {
+        const engine4heroes::Point fallback{ base.x(), base.y() };
+        if ( base.empty() )
+            return fallback;
+        const int32_t spanX = layout.width() - base.width();
+        const int32_t spanY = layout.height() - base.height();
+        double best = placementError( base, layout, fallback.x, fallback.y, 3 );
+        engine4heroes::Point at = fallback;
+        for ( int32_t dy = std::min( 0, spanY ) - 8; dy <= std::max( 0, spanY ) + 8; ++dy )
+            for ( int32_t dx = std::min( 0, spanX ) - 8; dx <= std::max( 0, spanX ) + 8; ++dx ) {
+                const double error = placementError( base, layout, dx, dy, 3 );
+                if ( error < best ) {
+                    best = error;
+                    at = { dx, dy };
+                }
+            }
+        return best <= 30.0 ? at : fallback;
+    }
 
     struct TownArt
     {
@@ -563,7 +632,9 @@ namespace
                 continue;
             const engine4heroes::Sprite & base = loaded.animation.images[1];
             const engine4heroes::Sprite & building = art.pieces[static_cast<size_t>( index )].sprite;
-            loaded.origin = { building.x() - base.x(), building.y() - base.y() };
+            const engine4heroes::Point at = registerAnimation( base, building );
+            loaded.origin = { building.x() + at.x - base.x(), building.y() + at.y - base.y() };
+            loaded.hasBase = !base.empty();
             loaded.animation.frameMs = std::max( 20, loaded.animation.frameMs );
             art.animation[static_cast<size_t>( b )] = std::move( loaded );
         }
@@ -616,11 +687,20 @@ namespace
                     continue;
                 const bool lit = layer == &art.building && b == hovered;
                 const engine4heroes::Sprite & still = art.pieces[static_cast<size_t>( index )].sprite;
-                const engine4heroes::Sprite & sprite = lit ? brightened( still ) : still;
-                engine4heroes::Blit( sprite, output, still.x(), still.y() );
-                if ( layer != &art.building || !art.animation[static_cast<size_t>( b )] )
+                const std::optional<BuildingAnimation> & animated = art.animation[static_cast<size_t>( b )];
+                if ( layer != &art.building || !animated ) {
+                    engine4heroes::Blit( lit ? brightened( still ) : still, output, still.x(), still.y() );
                     continue;
-                const BuildingAnimation & animation = *art.animation[static_cast<size_t>( b )];
+                }
+                const BuildingAnimation & animation = *animated;
+                // The layout image has one frame painted in; under the moving frames the building
+                // is image 1, so that frame does not stay behind them.
+                if ( animation.hasBase ) {
+                    const engine4heroes::Sprite & base = animation.animation.images[1];
+                    engine4heroes::Blit( lit ? brightened( base ) : base, output, animation.origin.x + base.x(), animation.origin.y + base.y() );
+                }
+                else
+                    engine4heroes::Blit( lit ? brightened( still ) : still, output, still.x(), still.y() );
                 const int32_t image = animation.animation.frames[animationFrame( animation, elapsedMs )];
                 if ( image >= 0 && static_cast<size_t>( image ) < animation.animation.images.size() ) {
                     const engine4heroes::Sprite & overlay = animation.animation.images[static_cast<size_t>( image )];
@@ -1194,38 +1274,49 @@ namespace
         return hired;
     }
 
-    // The castle window (heroes4.exe t_castle_window, FUN_005C1A90; TOWN_SCREEN.md 4g): one card per
-    // dwelling built - the creature, its name with the number ready, its weekly growth, statistics
-    // and cost - three on top and two or three below (monster_4_of_5 / _of_6 ...). A card opens that
-    // creature's recruit dialog; Purchase All hires as many as possible of each, the highest level
-    // first (FUN_005C6D00).
+    // The castle window (heroes4.exe t_castle_window, FUN_005C1A90; TOWN_SCREEN.md 4g). Every card
+    // place is filled: the dwellings built, in building order, on monster_1, _2, _3 and then
+    // monster_4 / _5 "_of_5" (or "_of_6" with the creature portal built), and "blank_background"
+    // (the empty card with its greyed icons) on the places left up to the fifth. The creature
+    // portal's card is monster_6_of_6. A creature's card opens its recruit dialog; Purchase All hires
+    // as many as possible of each, the highest level first (FUN_005C6D00).
     struct CastleCard
     {
-        int32_t building{ -1 };
+        int32_t building{ -1 }; // -1: a blank card
         engine4heroes::Point offset; // from the template card, "monster_1"
     };
 
-    std::vector<CastleCard> castleCards( const DialogView & view, const std::vector<int32_t> & dwellings )
+    std::vector<CastleCard> castleCards( const DialogView & view, const H4Map::PlacedObject & town )
     {
         std::vector<CastleCard> cards;
         const Piece * first = findPiece( view.layout.pieces, "monster_1" );
         if ( first == nullptr )
             return cards;
-        const size_t count = std::min<size_t>( dwellings.size(), 6 );
-        for ( size_t i = 0; i < count; ++i ) {
+        const bool portal = ( town.townBuilt & Game::Town::bit( Game::Town::CREATURE_PORTAL ) ) != 0;
+        const auto place = [&]( const std::string & name, const int32_t building ) {
+            if ( const Piece * at = findPiece( view.layout.pieces, name ) )
+                cards.push_back( { building, { at->sprite.x() - first->sprite.x(), at->sprite.y() - first->sprite.y() } } );
+        };
+        const auto nameOf = [portal]( const size_t i ) {
             std::string name = "monster_" + std::to_string( i + 1 );
             if ( i >= 3 )
-                name += count <= 5 ? "_of_5" : "_of_6";
-            const Piece * place = findPiece( view.layout.pieces, name );
-            if ( place == nullptr )
-                continue;
-            cards.push_back( { dwellings[i], { place->sprite.x() - first->sprite.x(), place->sprite.y() - first->sprite.y() } } );
-        }
+                name += portal ? "_of_6" : "_of_5";
+            return name;
+        };
+        const std::vector<int32_t> dwellings = Game::Town::builtDwellings( town );
+        size_t i = 0;
+        for ( ; i < dwellings.size() && i < 5; ++i )
+            place( nameOf( i ), dwellings[i] );
+        for ( ; i < 5; ++i )
+            place( nameOf( i ), -1 );
+        // 🟡 The portal's creature (t_town +0x154) is not kept yet: its card stays blank.
+        if ( portal )
+            place( "monster_6_of_6", -1 );
         return cards;
     }
 
     // A card's art: the pieces lying inside the template card ("monster_1"), which the layout holds
-    // only once.
+    // only once - the creature card's, and apart from them the blank card's "blank_background".
     std::vector<size_t> castleCardPieces( const DialogView & view )
     {
         std::vector<size_t> result;
@@ -1243,16 +1334,28 @@ namespace
         return result;
     }
 
+    // The template card's "animation" box moved to a card.
+    std::optional<engine4heroes::Rect> castleCardBox( const DialogView & view, const CastleCard & card )
+    {
+        const Piece * piece = findPiece( view.layout.pieces, "animation" );
+        if ( piece == nullptr )
+            return std::nullopt;
+        const engine4heroes::Rect r = piece->rect();
+        return engine4heroes::Rect{ r.x + view.offsetX + card.offset.x, r.y + view.offsetY + card.offset.y, r.width, r.height };
+    }
+
+    // `previews` (when given, one per card) paint each creature's animated figures into its
+    // "animation" box; without them the 82 px portrait stands in.
     void drawCastleWindow( engine4heroes::Image & output, const DialogView & view, const std::string & faction, const H4Map::PlacedObject & town,
-                           const Game::Town::Materials & owned, const LocalEvent * events )
+                           const Game::Town::Materials & owned, const LocalEvent * events, const std::vector<Game::CreatureBoxPainter> * previews = nullptr )
     {
         const int32_t factionIndex = Game::Town::factionIndex( faction );
         const std::vector<size_t> cardArt = castleCardPieces( view );
-        // Everything but the template card's art as it is, the card once per creature.
+        // Everything but the template card's art as it is, the cards over it.
         DialogView frame = view;
         frame.layout.art.clear();
         for ( const size_t i : view.layout.art )
-            if ( std::find( cardArt.begin(), cardArt.end(), i ) == cardArt.end() && view.layout.pieces[i].name != "blank_background" )
+            if ( std::find( cardArt.begin(), cardArt.end(), i ) == cardArt.end() )
                 frame.layout.art.push_back( i );
         drawLayout( frame.layout, output, view.offsetX, view.offsetY, events );
         const auto areaOf = [&view]( const char * name, const engine4heroes::Point & offset ) -> std::optional<engine4heroes::Rect> {
@@ -1266,31 +1369,50 @@ namespace
             if ( const auto area = areaOf( name, offset ) )
                 drawCentred( value, *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, output );
         };
-        for ( const CastleCard & card : castleCards( view, Game::Town::builtDwellings( town ) ) ) {
-            const Game::Town::CreatureInfo * creature = Game::Town::dwellingCreatureInfo( factionIndex, card.building );
-            if ( creature == nullptr )
-                continue;
+        const std::vector<CastleCard> cards = castleCards( view, town );
+        for ( size_t c = 0; c < cards.size(); ++c ) {
+            const CastleCard & card = cards[c];
+            const Game::Town::CreatureInfo * creature = card.building >= 0 ? Game::Town::dwellingCreatureInfo( factionIndex, card.building ) : nullptr;
             for ( const size_t i : cardArt ) {
-                if ( view.layout.pieces[i].name == "blank_background" )
+                // The blank card is its one picture; a creature's card is everything else.
+                if ( ( view.layout.pieces[i].name == "blank_background" ) != ( creature == nullptr ) )
                     continue;
                 const engine4heroes::Sprite & sprite = view.layout.pieces[i].sprite;
                 engine4heroes::Blit( sprite, output, sprite.x() + view.offsetX + card.offset.x, sprite.y() + view.offsetY + card.offset.y );
             }
-            if ( const auto box = areaOf( "animation", card.offset ) )
-                if ( const engine4heroes::Sprite * picture = creaturePicture( creature, true ) )
-                    engine4heroes::Blit( *picture, output, box->x + ( box->width - picture->width() ) / 2, box->y + ( box->height - picture->height() ) / 2 );
+            if ( creature == nullptr )
+                continue;
+            // The creature standing on its ground, animated (FUN_00604D10, the army screen's model).
+            if ( const auto box = castleCardBox( view, card ) ) {
+                const bool animated = previews != nullptr && c < previews->size() && ( *previews )[c] && ( *previews )[c]( 0, *box, true );
+                if ( !animated )
+                    if ( const engine4heroes::Sprite * picture = creaturePicture( creature, true ) )
+                        engine4heroes::Blit( *picture, output, box->x + ( box->width - picture->width() ) / 2, box->y + ( box->height - picture->height() ) / 2 );
+            }
+            // Its abilities (ability_1..4 inside the Abilities_Frame, the first four; FUN_00851C90).
+            const std::vector<const char *> & abilities = Game::creatureAbilityKeywords( creature->id );
+            for ( size_t i = 0; i < abilities.size() && i < 4; ++i )
+                if ( const auto cell = areaOf( ( "ability_" + std::to_string( i + 1 ) ).c_str(), card.offset ) )
+                    if ( const engine4heroes::Sprite * icon = abilityIcon( abilities[i] ) )
+                        engine4heroes::Blit( *icon, output, cell->x + ( cell->width - icon->width() ) / 2, cell->y + ( cell->height - icon->height() ) / 2 );
+            // FUN_005C3120 / FUN_005C5C00: "%d %s" with the name as the creature table has it
+            // ("19 berserkers" on heroes4.exe's screen), then the statistics.
             const int32_t ready = Game::Town::available( town, card.building );
-            text( "creature_name", card.offset, std::to_string( ready ) + " " + titleCase( ready == 1 ? creature->name : creature->plural ) ); // "%d %s"
-            text( "creature_growth", card.offset, "Growth:  " + std::to_string( creature->growth ) ); // weekly_growth.castle_window
-            text( "damage_text", card.offset, std::to_string( creature->damageLow ) + "-" + std::to_string( creature->damageHigh ) );
-            text( "hit_points_text", card.offset, std::to_string( creature->hitPoints ) );
+            text( "creature_name", card.offset, std::to_string( ready ) + " " + ( ready == 1 ? creature->name : creature->plural ) );
+            text( "creature_growth", card.offset, "Growth: " + std::to_string( Game::Town::dwellingWeeklyGrowth( town, card.building ) ) ); // weekly_growth.castle_window
+            text( "damage_text", card.offset, std::to_string( creature->damageLow ) + "-" + std::to_string( creature->damageHigh ) ); // "%i-%i"
             text( "melee_attack_text", card.offset, std::to_string( creature->attack ) );
             text( "melee_defense_text", card.offset, std::to_string( creature->defense ) );
-            text( "ranged_attack_text", card.offset, creature->shots > 0 ? std::to_string( creature->attack ) : "-" );
+            text( "hit_points_text", card.offset, std::to_string( creature->hitPoints ) );
+            // The ranged attack and defense are shown for every creature (12 / 8 for berserkers).
+            text( "ranged_attack_text", card.offset, std::to_string( creature->attack ) );
             text( "ranged_defense_text", card.offset, std::to_string( creature->defense ) );
-            text( "movement_text", card.offset, std::to_string( creature->move ) );
+            // Shots: the number for a creature that shoots (ability 0x33), else a stock string - "N/A"
+            // on heroes4.exe's screen. 🟡 Ability 0x4F (unlimited shots) has a string of its own.
+            text( "shots_text", card.offset, creature->shots > 0 ? std::to_string( creature->shots ) : "N/A" );
             text( "speed_text", card.offset, std::to_string( creature->speed ) );
-            text( "shots_text", card.offset, std::to_string( creature->shots ) );
+            text( "movement_text", card.offset, std::to_string( creature->move ) );
+            // The cost of one: its materials in order, up to three (resource_1..3).
             int32_t slot = 1;
             const Game::Town::Materials unit = Game::Town::unitCost( *creature );
             for ( size_t m = 0; m < unit.size() && slot <= 3; ++m ) {
@@ -1300,7 +1422,7 @@ namespace
                 if ( const auto area = areaOf( ( "resource_" + n ).c_str(), card.offset ) )
                     if ( const engine4heroes::Sprite * sprite = materialIcons()[m] )
                         engine4heroes::Blit( *sprite, output, area->x + ( area->width - sprite->width() ) / 2, area->y + ( area->height - sprite->height() ) / 2 );
-                text( ( "resource_" + n + "_text" ).c_str(), card.offset, std::to_string( unit[m] ) );
+                text( ( "resource_" + n + "_text" ).c_str(), card.offset, withCommas( unit[m] ) );
             }
         }
         static constexpr std::array<const char *, H4Map::MATERIAL_COUNT> ownedTexts{ "text_gold", "text_wood", "text_ore", "text_crystal",
@@ -1326,9 +1448,16 @@ namespace
         const int32_t factionIndex = Game::Town::factionIndex( faction );
         engine4heroes::Image under;
         engine4heroes::Copy( display, under );
+        // Each creature's card shows its figures moving (one preview per card, blank ones none).
+        const std::vector<CastleCard> cards = castleCards( view, *context.town );
+        std::vector<Game::CreatureBoxPainter> previews( cards.size() );
+        for ( size_t c = 0; c < cards.size(); ++c ) {
+            const Game::Town::CreatureInfo * creature = cards[c].building >= 0 ? Game::Town::dwellingCreatureInfo( factionIndex, cards[c].building ) : nullptr;
+            previews[c] = creature != nullptr ? Game::creaturePreviewPainter( creature->id ) : Game::CreatureBoxPainter{};
+        }
         const auto redraw = [&]() {
             engine4heroes::Copy( under, display );
-            drawCastleWindow( display, view, faction, *context.town, *context.materials, &events );
+            drawCastleWindow( display, view, faction, *context.town, *context.materials, &events, &previews );
             display.render();
         };
         redraw();
@@ -1340,7 +1469,13 @@ namespace
         while ( events.HandleEvents( true, true ) ) {
             if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
                 break;
-            const Button * close = view.layout.button( "close_button" );
+            // The figures move on: only a box whose picture changed is repainted.
+            for ( size_t c = 0; c < cards.size() && c < previews.size(); ++c )
+                if ( previews[c] )
+                    if ( const auto box = castleCardBox( view, cards[c] ) )
+                        if ( previews[c]( 0, *box, false ) )
+                            display.render( *box );
+            const Button * close = view.layout.button( "castle_close_button" );
             if ( close != nullptr && events.MouseClickLeft( areaOf( close->area ) ) )
                 break;
             const Button * purchaseAll = view.layout.button( "purchase_all_button" );
@@ -1379,9 +1514,9 @@ namespace
             }
             bool opened = false;
             if ( templateCard != nullptr ) {
-                for ( const CastleCard & card : castleCards( view, dwellings ) ) {
+                for ( const CastleCard & card : cards ) {
                     const engine4heroes::Rect r = templateCard->rect();
-                    if ( events.MouseClickLeft( areaOf( { r.x + card.offset.x, r.y + card.offset.y, r.width, r.height } ) ) ) {
+                    if ( card.building >= 0 && events.MouseClickLeft( areaOf( { r.x + card.offset.x, r.y + card.offset.y, r.width, r.height } ) ) ) {
                         runRecruitDialog( faction, context, card.building );
                         opened = true;
                         break;
@@ -2265,18 +2400,20 @@ namespace Game
             renderBuyBuildingDialog( output, faction, sampleTownBuildings( faction, "start" ), { 20000, 30, 30, 10, 10, 10, 10 } );
             return true;
         }
-        if ( action == "recruit_dialog" || action == "castle_window" ) {
+        if ( action == "recruit_dialog" || action == "castle_window" || action == "castle_window_one" ) {
             // The starting town of that faction with every building, its first week ready.
             H4Map::PlacedObject town;
             town.name = std::string( "castle." ) + townName( faction );
             town.owner = 0;
             town.townCustomBuildings = true;
             town.townBuilt = sampleTownBuildings( faction, "all" );
+            if ( action == "castle_window_one" ) // the starting buildings and the first dwelling only
+                town.townBuilt = sampleTownBuildings( faction, "start" ) | Town::bit( Town::DWELLING_FIRST );
             uint32_t lcg = 1;
             Town::initializeTown( town, lcg );
             const Town::Materials owned{ 20000, 30, 30, 10, 10, 10, 10 };
             DialogView view;
-            if ( action == "castle_window" ) {
+            if ( action == "castle_window" || action == "castle_window_one" ) {
                 if ( !prepareDialog( view, faction, "castle_screen", output.width(), output.height() ) )
                     return false;
                 drawCastleWindow( output, view, faction, town, owned, nullptr );
@@ -2325,6 +2462,9 @@ namespace Game
         const Layout panel = loadTownLayout( display.width() );
         const TownArt art = loadTownArt( faction );
         const int32_t factionIndex = Town::factionIndex( faction );
+        // The faction's town music plays while the screen is open (the caller brings the map's back).
+        if ( factionIndex >= 0 )
+            AudioManager::PlayMusicAsync( AudioId::TOWN_LIFE + factionIndex, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE );
 
         // Without a town from the map (the main menu's test buttons): a sandbox town of the
         // player's own with its starting buildings (a fort, as most maps give) and plenty to spend.
