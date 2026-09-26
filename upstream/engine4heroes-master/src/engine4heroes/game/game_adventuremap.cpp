@@ -1575,6 +1575,9 @@ namespace
         std::optional<size_t> activeArmy;
         std::map<size_t, HeroState> parkedArmies;
         std::optional<size_t> requestedArmy;
+        // A town picked in a town screen's town list while the screen had to be rebuilt (its
+        // map.objects index): the rebuilt screen opens it.
+        std::optional<size_t> reopenTown;
         // The army list's scroll position, kept while the screen is rebuilt for another army so the
         // rings do not shift under the pointer.
         size_t armyListOffset{ 0 };
@@ -7724,7 +7727,9 @@ namespace Game
         // is the visiting army: the played one when it stands there (always so when it walked in,
         // `playedAtGate`); otherwise, if the gate tile is free, an empty row whose stacks form a new
         // army there. Returns the screen's return code when the played army changed (-7: another
-        // is played) or the map must be rebuilt (-6), else nothing.
+        // is played) or the map must be rebuilt (-6), else nothing. `townSwitch` is set to the
+        // `towns` index of another town picked in the screen's town list, to be opened next.
+        std::optional<size_t> townSwitch;
         const auto openTown = [&]( const Town & town, bool playedAtGate ) -> std::optional<int32_t> {
             const H4Map::PlacedObject & object = map.objects[town.object];
             std::optional<TileCoord> gate;
@@ -7761,8 +7766,32 @@ namespace Game
                     found = portraits.emplace( index, heroPortrait52( heroKeyword( map.heroes[static_cast<size_t>( index )], map.gameSeed ) ) ).first;
                 return &found->second;
             };
+            // The town screen's town list: the player's towns, as the adventure screen's list has
+            // them, with the whole map fitted into the list's map window and each town's place on it.
+            {
+                engine4heroes::Sprite smallMap;
+                if ( !minimapTerrain.empty() && minimapBox.width > 0 && minimapBox.height > 0 ) {
+                    const double mapScale = std::min( 48.0 / minimapTerrain.width(), 48.0 / minimapTerrain.height() );
+                    smallMap = scaledSprite( engine4heroes::Sprite( minimapTerrain ), mapScale );
+                }
+                for ( const size_t choice : townSelectionChoices ) {
+                    const Town & listed = towns[choice];
+                    Game::TownListEntry entry{ &map.objects[listed.object], listed.faction, listed.terrain };
+                    if ( !smallMap.empty() ) {
+                        const engine4heroes::Point at = tileOnMinimap( listed.row, listed.col );
+                        entry.mapMarker = { ( at.x - minimapBox.x ) * smallMap.width() / minimapBox.width, ( at.y - minimapBox.y ) * smallMap.height() / minimapBox.height };
+                    }
+                    if ( &listed == &town )
+                        context.townListCurrent = static_cast<int32_t>( context.townList.size() );
+                    context.townList.push_back( std::move( entry ) );
+                }
+                context.townListMap = std::move( smallMap );
+            }
             const std::string modelBefore = map.objects[town.object].name;
-            Game::showTownScreen( town.faction, town.terrain, town.name, context );
+            const int32_t picked = Game::showTownScreen( town.faction, town.terrain, town.name, context );
+            townSwitch.reset();
+            if ( picked >= 0 && static_cast<size_t>( picked ) < townSelectionChoices.size() )
+                townSwitch = townSelectionChoices[static_cast<size_t>( picked )];
             // A fort, citadel or castle bought changes the town's model on the map (Town::refreshModel,
             // its footprint and gate too): the map is rebuilt around it (-6).
             const auto townRebuilt = [&]() -> std::optional<int32_t> {
@@ -7835,12 +7864,33 @@ namespace Game
             return -7;
         };
 
+        // Opens a town, then - while the player picks another in the town screen's town list - that
+        // one, as heroes4.exe's list does. A town picked when the map has to be rebuilt first (-6 / -7)
+        // is opened by the rebuilt screen (kingdom.reopenTown).
+        const auto openTowns = [&]( const Town & first, const bool playedAtGate ) -> std::optional<int32_t> {
+            const Town * current = &first;
+            bool atGate = playedAtGate;
+            while ( true ) {
+                const std::optional<int32_t> code = openTown( *current, atGate );
+                if ( !townSwitch )
+                    return code;
+                const size_t next = *townSwitch;
+                townSwitch.reset();
+                if ( code ) {
+                    kingdom.reopenTown = towns[next].object;
+                    return code;
+                }
+                current = &towns[next];
+                atGate = false;
+            }
+        };
+
         // Opens a town's screen from the town list or a double click on the town, then brings the
         // map back as it was. Returns the screen's return code when the map has to be left.
         const auto showTown = [&]( const Town & town ) -> std::optional<int32_t> {
             Cursor::Get().SetThemes( Cursor::POINTER, true );
             AudioManager::setAmbientSounds( {} );
-            if ( const std::optional<int32_t> code = openTown( town, false ) )
+            if ( const std::optional<int32_t> code = openTowns( town, false ) )
                 return code;
             updateAmbientSounds();
             shownCursor = -2;
@@ -7863,6 +7913,19 @@ namespace Game
         constexpr uint32_t doubleClickMs = 500;
 
         while ( events.HandleEvents( true, true ) ) {
+            // A town picked in a town screen's list just before this screen was rebuilt.
+            if ( kingdom.reopenTown ) {
+                const size_t object = *kingdom.reopenTown;
+                kingdom.reopenTown.reset();
+                for ( const Town & town : towns ) {
+                    if ( town.object != object )
+                        continue;
+                    if ( const std::optional<int32_t> code = showTown( town ) )
+                        return *code;
+                    break;
+                }
+                continue;
+            }
             if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) )
                 return -1;
             if ( events.isKeyPressed( engine4heroes::Key::KEY_F11 ) ) {
@@ -8152,7 +8215,7 @@ namespace Game
                     AudioManager::setAmbientSounds( {} );
                     // The army at the gate is the town's visiting army: its stacks can change places
                     // with the garrison's (TOWN_SCREEN.md 4h), and come back here after.
-                    if ( const std::optional<int32_t> code = openTown( town, true ) )
+                    if ( const std::optional<int32_t> code = openTowns( town, true ) )
                         return *code;
                     updateAmbientSounds();
                     shownCursor = -2;
@@ -9226,5 +9289,18 @@ namespace Game
                 row += opaque[static_cast<size_t>( y ) * width + x] ? '#' : '.';
             std::cout << "  " << row << std::endl;
         }
+    }
+}
+
+namespace Game
+{
+    CreatureBoxPainter creaturePreviewPainter( const int32_t creature )
+    {
+        return creatureBoxPainter( creature );
+    }
+
+    const std::vector<const char *> & creatureAbilityKeywords( const int32_t creature )
+    {
+        return creatureAbilities( creature );
     }
 }

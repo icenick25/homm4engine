@@ -38,6 +38,18 @@ namespace File
     bool getActorSequence( const std::string & entryName, const std::vector<uint8_t> & data, std::vector<engine4heroes::Sprite> & images, int32_t & offsetX,
                            int32_t & offsetY, std::vector<std::string> * names = nullptr );
 
+    // An "animation.*.h4d": its images, then the trailer H4RExplorer's H4DAnimationParser reads
+    // (int16 base image, int16 milliseconds per frame, int32 count and that many int32 image indices
+    // - the frame order; TOWN_SCREEN.md 5c). False if it is not an animation or is malformed.
+    struct Animation
+    {
+        std::vector<engine4heroes::Sprite> images;
+        int32_t baseImage{ -1 };
+        int32_t frameMs{ 100 };
+        std::vector<int32_t> frames;
+    };
+    bool getAnimation( const std::string & entryName, const std::vector<uint8_t> & data, Animation & animation );
+
     std::vector<uint8_t> getAudioStream( const std::string & entryName, const std::vector<uint8_t> & data );
 
     bool processH4DFile( const std::string & entryName, const std::vector<uint8_t> & data );

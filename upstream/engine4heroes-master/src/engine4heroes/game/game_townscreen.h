@@ -27,6 +27,7 @@
 
 #include "h4c_map_data.h"
 #include "image.h"
+#include "math_base.h"
 
 // The town screen (TOWN_SCREEN.md). Stage 2 (2026-09-24, user request): the panel's named pieces
 // with working button states, the town's name, and every menu the original has - the town menu
@@ -86,6 +87,17 @@ namespace Game
     };
     using TownArmy = std::array<TownArmySlot, 7>;
 
+    // One row of the town screen's town list (the player's towns, as the adventure screen's list
+    // shows them): the town's map object, its faction and backdrop terrain, and where it lies on
+    // TownContext::townListMap (pixels of that picture; x < 0 when not known).
+    struct TownListEntry
+    {
+        const H4Map::PlacedObject * town{ nullptr };
+        std::string faction;
+        std::string terrain;
+        engine4heroes::Point mapMarker{ -1, -1 };
+    };
+
     struct TownContext
     {
         H4Map::PlacedObject * town{ nullptr };
@@ -101,13 +113,20 @@ namespace Game
         bool visitorsMustRemain{ false };
         // The 52 px portrait of a hero (by MapData::heroes index).
         std::function<const engine4heroes::Sprite *( int32_t heroIndex )> heroPortrait;
+        // The town list at the panel's bottom left (heroes4.exe's t_town_list with "town.list"
+        // art): the player's towns, `townListCurrent` the one shown (highlighted), and the whole
+        // map fitted into the list's 48x48 map window. Empty: the list shows empty frames.
+        std::vector<TownListEntry> townList;
+        int32_t townListCurrent{ -1 };
+        engine4heroes::Sprite townListMap;
     };
 
     // Opens the town screen for that faction and returns when the player leaves it (the panel's
-    // OK button or Escape). `terrain` picks the backdrop ("grass", "dirt", "snow", ... - see
-    // townBackdropTerrain; an unknown name falls back to grass) and `name` is the town's own name
-    // from the map, shown on the title scroll (the faction's town name when empty).
-    void showTownScreen( const std::string & faction, const std::string & terrain = "grass", const std::string & name = {}, const TownContext & context = {} );
+    // OK button or Escape): -1, or the context's townList index of another town clicked in the
+    // town list, which the caller opens next. `terrain` picks the backdrop ("grass", "dirt",
+    // "snow", ... - see townBackdropTerrain; an unknown name falls back to grass) and `name` is the
+    // town's own name from the map, shown on the title scroll (the faction's town name when empty).
+    int32_t showTownScreen( const std::string & faction, const std::string & terrain = "grass", const std::string & name = {}, const TownContext & context = {} );
 
     // Paints the town screen's art onto any surface, which is what showTownScreen draws with. Kept
     // separate so the "--shot-town" diagnostic can render it headlessly, without a window.

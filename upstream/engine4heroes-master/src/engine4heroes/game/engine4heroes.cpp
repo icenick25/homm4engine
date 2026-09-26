@@ -1462,6 +1462,13 @@ int main( int argc, char ** argv )
             std::vector<std::string> names;
             const std::vector<engine4heroes::Sprite> images = File::getImages( argv[2], data, &names );
             std::cout << argv[2] << ": " << images.size() << " images" << std::endl;
+            // An animation's trailer: its base image, frame time and frame order.
+            if ( File::Animation animation; File::getAnimation( argv[2], data, animation ) ) {
+                std::cout << "  base image " << animation.baseImage << ", " << animation.frameMs << " ms a frame, frames:";
+                for ( const int32_t frame : animation.frames )
+                    std::cout << " " << frame;
+                std::cout << std::endl;
+            }
             for ( size_t i = 0; i < images.size(); ++i ) {
                 const engine4heroes::Sprite & sprite = images[i];
                 std::cout << "  " << i << ": " << sprite.width() << "x" << sprite.height() << " at " << sprite.x() << "," << sprite.y() << "  \"" << ( i < names.size() ? names[i] : "" ) << "\"" << std::endl;

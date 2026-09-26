@@ -83,6 +83,12 @@ namespace Game
     using CreatureBoxPainter = std::function<bool( int32_t box, const engine4heroes::Rect & area, bool force )>;
     int32_t showSplitDialog( const std::string & title, const engine4heroes::Sprite * creature, int32_t sourceCount, int32_t destCount, int32_t anchorX,
                              int32_t anchorY, const std::string & previewPath = {}, const CreatureBoxPainter & paintBox = {} );
+    // The animated creature preview the army screen and the split dialog show (heroes4.exe's creature
+    // model window, game_adventuremap): a painter for boxes 0 and 1 of that creature (engine id).
+    CreatureBoxPainter creaturePreviewPainter( int32_t creature );
+    // A creature's ability keywords in the original's order (the icon names of
+    // layers.icons.skills.creature.*), as the army screen lists them; empty for none.
+    const std::vector<const char *> & creatureAbilityKeywords( int32_t creature );
     // Draws the hover help balloon (t_help_balloon) for the cursor at (mouseX, mouseY) and returns
     // the screen rectangle it covers, which the caller restores to take it away.
     engine4heroes::Rect drawHelpBalloon( const std::string & text, int32_t mouseX, int32_t mouseY );

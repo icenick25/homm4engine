@@ -508,6 +508,26 @@ namespace File
         return true;
     }
 
+    bool getAnimation( const std::string & entryName, const std::vector<uint8_t> & data, Animation & animation )
+    {
+        if ( data.empty() || !isPrefixOf( entryName, animationPrefix ) )
+            return false;
+        ROStreamBuf stream( data );
+        animation = {};
+        if ( !processLayersObject( entryName, stream, animation.images ) )
+            return false;
+        if ( stream.size() < 8 )
+            return true; // no trailer: every image a frame at the default rate
+        animation.baseImage = static_cast<int16_t>( stream.getLE16() );
+        animation.frameMs = static_cast<int16_t>( stream.getLE16() );
+        const uint32_t count = stream.getLE32();
+        if ( count > 2000 || stream.size() < static_cast<size_t>( count ) * 4 )
+            return false;
+        for ( uint32_t i = 0; i < count; ++i )
+            animation.frames.push_back( static_cast<int32_t>( stream.getLE32() ) );
+        return true;
+    }
+
     std::vector<uint8_t> getAudioStream( const std::string & entryName, const std::vector<uint8_t> & data )
     {
         assert( !entryName.empty() );
