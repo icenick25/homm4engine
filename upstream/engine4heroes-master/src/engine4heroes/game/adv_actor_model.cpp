@@ -420,6 +420,58 @@ namespace AdvActor
         return ( modelCache[resourceName] = std::move( parsed ) ).get();
     }
 
+    bool parseCombat( const std::vector<uint8_t> & data, Model & out, std::string & error )
+    {
+        constexpr size_t headerBytes = 10 + 8 * 12;
+        if ( data.size() < headerBytes + 2 ) {
+            error = "too short";
+            return false;
+        }
+        ROStreamBuf stream( data );
+        Model model;
+        model.fileType = static_cast<int16_t>( stream.getLE16() );
+        for ( size_t i = 2; i < headerBytes; ++i )
+            stream.get(); // the rest of the header and the eight 12-byte records (not traced)
+        const auto readName = [&stream]() -> std::string {
+            const uint16_t length = stream.getLE16();
+            return length == 0 ? std::string() : stream.getString( length );
+        };
+        const int16_t numGroups = static_cast<int16_t>( stream.getLE16() );
+        if ( numGroups < 0 || numGroups > 64 ) {
+            error = "implausible action group count " + std::to_string( numGroups );
+            return false;
+        }
+        for ( int16_t i = 0; i < numGroups; ++i ) {
+            ActionGroup group;
+            group.name = readName();
+            group.fps = static_cast<int32_t>( stream.get() );
+            stream.get(); // a flag byte (0, or 1..4 for the melee / ranged groups; not traced)
+            for ( int32_t facing = 0; facing < FacingCount; ++facing )
+                group.facings[static_cast<size_t>( facing )] = readName();
+            if ( stream.fail() ) {
+                error = "ran out of data in action group " + std::to_string( i );
+                return false;
+            }
+            model.groups.push_back( std::move( group ) );
+        }
+        model.trailingBytes = static_cast<int32_t>( stream.size() );
+        out = std::move( model );
+        return true;
+    }
+
+    const Model * combatModel( const std::string & resourceName )
+    {
+        const std::string key = "combat|" + resourceName;
+        const auto found = modelCache.find( key );
+        if ( found != modelCache.end() )
+            return found->second.get();
+        std::unique_ptr<Model> parsed = std::make_unique<Model>();
+        std::string error;
+        if ( !parseCombat( Assets::getRawResource( resourceName ), *parsed, error ) )
+            parsed.reset();
+        return ( modelCache[key] = std::move( parsed ) ).get();
+    }
+
     const Sequence * sequence( const std::string & name )
     {
         const auto found = sequenceCache.find( name );
@@ -740,6 +792,15 @@ namespace AdvActor
         if ( keyword.empty() )
             return {};
         const std::string resource = "adv_actor." + actorNameFixup( keyword ) + ".h4d";
+        return Assets::getRawResource( resource ).empty() ? std::string() : resource;
+    }
+
+    std::string creatureCombatResource( const int32_t creatureId )
+    {
+        const std::string keyword = creatureKeyword( creatureId );
+        if ( keyword.empty() )
+            return {};
+        const std::string resource = "combat_actor." + actorNameFixup( keyword ) + ".h4d";
         return Assets::getRawResource( resource ).empty() ? std::string() : resource;
     }
 }

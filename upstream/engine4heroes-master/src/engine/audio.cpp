@@ -1346,7 +1346,11 @@ void Music::Play( const uint64_t musicUID, const std::vector<uint8_t> & v, const
     if ( streamRequested() && playStreamMusic( musicUID, &v ) )
         return;
 
-    musicTrackManager.addTrackToMusicDB( musicUID, std::make_shared<MusicInfo>( v ) );
+    // A faded request for a track SDL_Mixer played before gets here too (Play() without data
+    // declines so the stream can have the data); when streaming fails, reuse the known track.
+    if ( !musicTrackManager.isTrackInMusicDB( musicUID ) ) {
+        musicTrackManager.addTrackToMusicDB( musicUID, std::make_shared<MusicInfo>( v ) );
+    }
 
     beginMusicTrack( musicUID, playbackMode );
 }
@@ -1364,7 +1368,9 @@ void Music::Play( const uint64_t musicUID, const std::string & file, const Playb
         return;
     }
 
-    musicTrackManager.addTrackToMusicDB( musicUID, std::make_shared<MusicInfo>( file ) );
+    if ( !musicTrackManager.isTrackInMusicDB( musicUID ) ) {
+        musicTrackManager.addTrackToMusicDB( musicUID, std::make_shared<MusicInfo>( file ) );
+    }
 
     beginMusicTrack( musicUID, playbackMode );
 }

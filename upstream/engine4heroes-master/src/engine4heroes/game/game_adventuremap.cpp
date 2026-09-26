@@ -61,6 +61,8 @@
 #include <array>
 #include <cstring>
 #include <chrono>
+#include <cstdio>
+#include <memory>
 #include <cmath>
 #include <cstdlib>
 #include <deque>
@@ -493,6 +495,386 @@ namespace
             }
         }
         return out;
+    }
+
+    // A creature shown standing on its alignment's ground, as heroes4.exe's creature model window
+    // (FUN_00604D10 / FUN_00604F10, vtable 0x009828E0) does in the army screen's creature_box and
+    // the split dialog's two boxes (UI.md "The creature preview in creature_box"):
+    //   - the scale fits layers.control.creature_model's 280x280 "1_of_1" into the box, at most 1
+    //     (FUN_006054D0);
+    //   - behind it control.creature_model.<alignment>'s one image at that scale (FUN_00604000);
+    //   - up to three figures, one in each "i_of_n" rect: n drops from 3 while the creature's walk
+    //     bounds facing SW (base_frame / wait without one) are larger than "1_of_n" (FUN_006058F0);
+    //   - each figure facing SW (4) runs FUN_006044A0's cycle: it starts on wait (action 14); at the
+    //     end of a sequence anything but prewalk / walk / base_frame shows base_frame once; the
+    //     action repeats while its counter lasts (wait ~2 s, walk ~6 s, others once, FUN_00604A20);
+    //     then prewalk goes on to walk, walk to postwalk, and otherwise after wait the game's LCG
+    //     picks one of block, cast_spell, fidget, flinch, melee, ranged, wait, or a walk (7-9 of
+    //     10), and after anything else wait again. A missing action is wait. Frames last 1000/fps ms
+    //     of the action picked.
+    // 🟡 Where a figure's origin sits in its rect is not traced: its bounds are centred.
+    class CreaturePreview
+    {
+    public:
+        // Loads the creature for a box (screen coordinates). ready() tells whether it has art.
+        void build( const int32_t creature, const engine4heroes::Rect & box )
+        {
+            *this = CreaturePreview{};
+            _creature = creature;
+            _box = box;
+            _model = AdvActor::combatModel( AdvActor::creatureCombatResource( creature ) );
+            std::vector<std::string> names;
+            const std::vector<engine4heroes::Sprite> layout = loadLayers( "layers.control.creature_model.h4d", &names );
+            const auto layoutRect = [&]( const std::string & wanted ) -> const engine4heroes::Sprite * {
+                for ( size_t i = 0; i < layout.size() && i < names.size(); ++i ) {
+                    std::string name = names[i];
+                    std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    if ( name == wanted )
+                        return &layout[i];
+                }
+                return nullptr;
+            };
+            const engine4heroes::Sprite * unit = layoutRect( "1_of_1" );
+            if ( _model == nullptr || unit == nullptr || box.width <= 0 || box.height <= 0 )
+                return;
+            _scale = std::min( { 1.0, static_cast<double>( box.width ) / unit->width(), static_cast<double>( box.height ) / unit->height() } );
+
+            // The body's bounds, relative to the origin, of the walk (else base_frame / wait) sequence.
+            const AdvActor::Sequence * measured = sequenceOf( 10 );
+            if ( measured == nullptr )
+                measured = sequenceOf( 13 );
+            if ( measured == nullptr )
+                measured = sequenceOf( 14 );
+            if ( measured == nullptr )
+                return;
+            int32_t left = std::numeric_limits<int32_t>::max(), top = left, right = std::numeric_limits<int32_t>::min(), bottom = right;
+            for ( size_t i = 0; i < measured->frames.size(); ++i ) {
+                if ( i < measured->names.size() && measured->names[i].rfind( "shadow", 0 ) == 0 )
+                    continue;
+                const engine4heroes::Sprite & image = measured->frames[i];
+                left = std::min( left, image.x() - measured->offsetX );
+                top = std::min( top, image.y() - measured->offsetY );
+                right = std::max( right, image.x() - measured->offsetX + image.width() );
+                bottom = std::max( bottom, image.y() - measured->offsetY + image.height() );
+            }
+            if ( left > right )
+                return;
+            int32_t count = 3;
+            for ( ; count > 1; --count ) {
+                const engine4heroes::Sprite * slot = layoutRect( "1_of_" + std::to_string( count ) );
+                if ( slot != nullptr && right - left <= slot->width() && bottom - top <= slot->height() )
+                    break;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            for ( int32_t i = 1; i <= count; ++i ) {
+                const engine4heroes::Sprite * slot = layoutRect( std::to_string( i ) + "_of_" + std::to_string( count ) );
+                if ( slot == nullptr )
+                    continue;
+                Figure figure;
+                figure.origin = { box.x + static_cast<int32_t>( std::lround( ( slot->x() + slot->width() / 2.0 - ( left + right ) / 2.0 ) * _scale ) ),
+                                  box.y + static_cast<int32_t>( std::lround( ( slot->y() + slot->height() / 2.0 - ( top + bottom ) / 2.0 ) * _scale ) ) };
+                _figures.push_back( figure );
+            }
+            std::sort( _figures.begin(), _figures.end(), []( const Figure & a, const Figure & b ) { return a.origin.y < b.origin.y; } );
+            for ( Figure & figure : _figures )
+                setAction( figure, 14, now );
+            _random = static_cast<uint32_t>( now.time_since_epoch().count() ) ^ static_cast<uint32_t>( creature * 2654435761u );
+
+            static constexpr std::array<const char *, 6> alignmentNames{ "life", "order", "might", "nature", "chaos", "death" };
+            const int32_t alignment = AdvActor::creatureAlignment( creature );
+            if ( alignment >= 0 && alignment < static_cast<int32_t>( alignmentNames.size() ) ) {
+                // Its one image: "background" in some files, "layer 1" in others.
+                const std::vector<engine4heroes::Sprite> backdrop
+                    = loadLayers( std::string( "layers.control.creature_model." ) + alignmentNames[static_cast<size_t>( alignment )] + ".h4d" );
+                if ( !backdrop.empty() )
+                    _backdrop = scaledSprite( backdrop.front(), _scale );
+            }
+            _ready = !_figures.empty() && frames( 14 ) != nullptr;
+        }
+
+        bool ready() const
+        {
+            return _ready;
+        }
+
+        int32_t creature() const
+        {
+            return _creature;
+        }
+
+        const engine4heroes::Rect & box() const
+        {
+            return _box;
+        }
+
+        // Moves every figure on to now. With `force`, or when a figure's picture changed, draws the
+        // box into `target` and returns true.
+        bool draw( engine4heroes::Image & target, const bool force )
+        {
+            if ( !_ready )
+                return false;
+            const auto now = std::chrono::steady_clock::now();
+            bool changed = false;
+            for ( Figure & figure : _figures ) {
+                // At most a second's worth at once (the screen may have been away).
+                for ( int32_t steps = 0; now >= figure.next && steps < 64; ++steps ) {
+                    step( figure );
+                    figure.next += std::chrono::milliseconds( figure.frameMs );
+                    changed = true;
+                }
+                if ( now >= figure.next )
+                    figure.next = now + std::chrono::milliseconds( figure.frameMs );
+            }
+            if ( !force && !changed )
+                return false;
+            const auto blitClipped = [&]( const engine4heroes::Sprite & image, const int32_t x, const int32_t y ) {
+                const int32_t l = std::max( x, _box.x ), t = std::max( y, _box.y );
+                const int32_t r = std::min( x + image.width(), _box.x + _box.width ), b = std::min( y + image.height(), _box.y + _box.height );
+                if ( l < r && t < b )
+                    engine4heroes::Blit( image, l - x, t - y, target, l, t, r - l, b - t );
+            };
+            if ( !_backdrop.empty() )
+                blitClipped( _backdrop, _box.x, _box.y );
+            for ( const Figure & figure : _figures ) {
+                const ActionFrames * shown = frames( figure.action );
+                if ( shown == nullptr || shown->frames.empty() )
+                    continue;
+                for ( const auto & [image, at] : shown->frames[static_cast<size_t>( figure.frame ) % shown->frames.size()] )
+                    blitClipped( image, figure.origin.x + at.x, figure.origin.y + at.y );
+            }
+            return true;
+        }
+
+    private:
+        struct ActionFrames
+        {
+            int32_t fps{ 10 };
+            // Per frame, its images (shadows first), placed relative to the figure's origin.
+            std::vector<std::vector<std::pair<engine4heroes::Sprite, engine4heroes::Point>>> frames;
+        };
+        struct Figure
+        {
+            engine4heroes::Point origin{ 0, 0 };
+            int32_t action{ 14 }; // shown
+            int32_t chosen{ 14 }; // picked (+0x1C): base_frame shows between its repeats
+            int32_t frame{ 0 };
+            int32_t counter{ 1 };
+            int32_t frameMs{ 100 };
+            std::chrono::steady_clock::time_point next;
+        };
+
+        // heroes4.exe's combat action ids (the table at 0x00A5E990) as the file names its groups.
+        static const char * actionName( const int32_t action )
+        {
+            static constexpr std::array<const char *, 16> names{ "block",    "cast_spell", "die",    "fidget",   "flinch",     "melee",
+                                                                 "melee_down", "melee_up", "postwalk", "prewalk", "walk",       "full_walk",
+                                                                 "ranged",   "base_frame", "wait",   "wait_and_base" };
+            return action >= 0 && action < static_cast<int32_t>( names.size() ) ? names[static_cast<size_t>( action )] : "";
+        }
+
+        const AdvActor::Sequence * sequenceOf( const int32_t action ) const
+        {
+            if ( _model == nullptr )
+                return nullptr;
+            const AdvActor::ActionGroup * group = _model->group( actionName( action ) );
+            if ( group == nullptr || group->facings[AdvActor::SW].empty() )
+                return nullptr;
+            return AdvActor::sequence( group->facings[AdvActor::SW] );
+        }
+
+        // The action's frames facing SW, scaled; null when the creature has none (FUN_005D5750).
+        const ActionFrames * frames( const int32_t action )
+        {
+            const auto found = _actions.find( action );
+            if ( found != _actions.end() )
+                return found->second.frames.empty() ? nullptr : &found->second;
+            ActionFrames & built = _actions[action];
+            const AdvActor::Sequence * sequence = sequenceOf( action );
+            if ( sequence == nullptr )
+                return nullptr;
+            const AdvActor::ActionGroup * group = _model->group( actionName( action ) );
+            built.fps = group != nullptr && group->fps > 0 ? group->fps : 10;
+            // The play order is in the image names (heroes4.exe FUN_007492B0 / FUN_00748FC0, as
+            // AdvObject::buildFrameTable reads them): "frame 1 7" / "shadow 1 7" is the image of
+            // frames 1 AND 7, which is how a sequence plays back and forth (the orc's wait is
+            // "frame 1 7", "frame 2 6", "frame 3 5", "frame 4": 1 2 3 4 3 2 1); base_shadow /
+            // base_frame go under every frame.
+            const auto startsWith = []( const std::string & text, const char * prefix ) {
+                for ( size_t i = 0; prefix[i] != '\0'; ++i )
+                    if ( i >= text.size() || std::tolower( static_cast<unsigned char>( text[i] ) ) != prefix[i] )
+                        return false;
+                return true;
+            };
+            std::vector<std::pair<engine4heroes::Sprite, engine4heroes::Point>> scaled;
+            for ( const engine4heroes::Sprite & image : sequence->frames ) {
+                engine4heroes::Sprite small = scaledSprite( image, _scale );
+                const engine4heroes::Point at{ small.x() - static_cast<int32_t>( std::lround( sequence->offsetX * _scale ) ),
+                                               small.y() - static_cast<int32_t>( std::lround( sequence->offsetY * _scale ) ) };
+                scaled.push_back( { std::move( small ), at } );
+            }
+            std::vector<int32_t> frameImage, shadowImage;
+            int32_t baseFrame = -1, baseShadow = -1;
+            for ( size_t i = 0; i < sequence->frames.size(); ++i ) {
+                const std::string name = i < sequence->names.size() ? sequence->names[i] : std::string();
+                const bool frame = startsWith( name, "frame " ), shadow = startsWith( name, "shadow " );
+                if ( !frame && !shadow ) {
+                    if ( startsWith( name, "base_shadow" ) )
+                        baseShadow = static_cast<int32_t>( i );
+                    else if ( startsWith( name, "base_frame" ) )
+                        baseFrame = static_cast<int32_t>( i );
+                    continue;
+                }
+                std::istringstream numbers( name.substr( frame ? 6 : 7 ) );
+                for ( int32_t number = 0; numbers >> number; ) {
+                    if ( number <= 0 || number > 256 )
+                        continue;
+                    std::vector<int32_t> & slots = frame ? frameImage : shadowImage;
+                    if ( static_cast<int32_t>( slots.size() ) < number )
+                        slots.resize( static_cast<size_t>( number ), -1 );
+                    slots[static_cast<size_t>( number - 1 )] = static_cast<int32_t>( i );
+                }
+            }
+            const size_t count = std::max( frameImage.size(), shadowImage.size() );
+            frameImage.resize( count, -1 );
+            shadowImage.resize( count, -1 );
+            if ( std::getenv( "H4_PREVIEW_MS" ) != nullptr ) { // the capture's diagnostic: the play order
+                std::cout << "Creature preview: " << actionName( action ) << " plays images";
+                for ( const int32_t index : frameImage )
+                    std::cout << " " << index + 1;
+                std::cout << std::endl;
+            }
+            for ( size_t n = 0; n < count; ++n ) {
+                std::vector<std::pair<engine4heroes::Sprite, engine4heroes::Point>> images;
+                for ( const int32_t index : { baseShadow, shadowImage[n], baseFrame, frameImage[n] } )
+                    if ( index >= 0 )
+                        images.push_back( scaled[static_cast<size_t>( index )] );
+                built.frames.push_back( std::move( images ) );
+            }
+            // Unnamed art (none is known): each image one frame, in file order.
+            if ( built.frames.empty() )
+                for ( auto & image : scaled )
+                    built.frames.push_back( { std::move( image ) } );
+            return built.frames.empty() ? nullptr : &built;
+        }
+
+        // FUN_00604A20: pick an action (base_frame when the creature lacks it), its repeat count
+        // and its frame time.
+        void setAction( Figure & figure, const int32_t action, const std::chrono::steady_clock::time_point now )
+        {
+            figure.chosen = action;
+            figure.action = frames( action ) != nullptr ? action : 13;
+            figure.frame = 0;
+            const ActionFrames * shown = frames( figure.action );
+            const int32_t count = shown != nullptr ? std::max<int32_t>( 1, static_cast<int32_t>( shown->frames.size() ) ) : 1;
+            const int32_t fps = shown != nullptr ? shown->fps : 10;
+            if ( action == 10 )
+                figure.counter = ( count - 1 + fps * 3 * 2 ) / count;
+            else if ( action == 14 )
+                figure.counter = ( count - 1 + fps * 2 ) / count;
+            else
+                figure.counter = 1;
+            figure.frameMs = std::max( 1, 1000 / std::max( 1, fps ) );
+            figure.next = now + std::chrono::milliseconds( figure.frameMs );
+        }
+
+        // FUN_006044A0: one frame on.
+        void step( Figure & figure )
+        {
+            const ActionFrames * shown = frames( figure.action );
+            const int32_t count = shown != nullptr ? static_cast<int32_t>( shown->frames.size() ) : 1;
+            if ( figure.frame + 1 < count ) {
+                ++figure.frame;
+                return;
+            }
+            const int32_t current = figure.action;
+            if ( current != 9 && current != 10 && current != 13 && frames( 13 ) != nullptr ) {
+                figure.action = 13;
+                figure.frame = 0;
+                return;
+            }
+            if ( --figure.counter > 0 ) {
+                if ( current == 13 && frames( figure.chosen ) != nullptr )
+                    figure.action = figure.chosen;
+                figure.frame = 0;
+                return;
+            }
+            const auto now = figure.next;
+            if ( current == 9 ) {
+                setAction( figure, 10, now );
+                return;
+            }
+            if ( current == 10 ) {
+                setAction( figure, 8, now );
+                return;
+            }
+            _random = _random * 0x343FDu + 0x269EC3u; // the game's LCG (DAT_00AC16F8)
+            static constexpr std::array<int32_t, 10> picks{ 0, 1, 3, 4, 5, 12, 14, 9, 9, 9 };
+            int32_t next = picks[( _random >> 16 & 0x7FFFu ) % 10];
+            if ( figure.chosen != 14 )
+                next = 14;
+            if ( frames( next ) == nullptr )
+                next = 14;
+            setAction( figure, next, now );
+        }
+
+        int32_t _creature{ -1 };
+        engine4heroes::Rect _box{ 0, 0, 0, 0 };
+        const AdvActor::Model * _model{ nullptr };
+        double _scale{ 1.0 };
+        engine4heroes::Sprite _backdrop;
+        std::map<int32_t, ActionFrames> _actions;
+        std::vector<Figure> _figures;
+        uint32_t _random{ 1 };
+        bool _ready{ false };
+    };
+
+    // A vertical scrollbar at a marker box (the adventure panel's Army_Scrollbar / Town_Scrollbar),
+    // from layers.control.vertical_scroll: Up_Released (39x50) at the top, Down_Released (39x56) at
+    // the bottom, the 78 px Background repeated between them and the 21x27 Thumb (at x 8) along that
+    // track, at `offset` of `maximum`. The 39 px art is centred on the box. The Pressed forms are
+    // for a held arrow (`held`: -1 up, 1 down). 🟡 How the original stretches the track is not
+    // traced.
+    void drawVerticalScrollbar( engine4heroes::Image & target, const engine4heroes::Rect & box, const size_t offset, const size_t maximum,
+                                const std::vector<engine4heroes::Sprite> & art, const std::vector<std::string> & names, const int32_t held = 0 )
+    {
+        const auto piece = [&]( const char * wanted ) -> const engine4heroes::Sprite * {
+            for ( size_t i = 0; i < art.size() && i < names.size(); ++i ) {
+                std::string name = names[i];
+                std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                if ( name == wanted )
+                    return &art[i];
+            }
+            return nullptr;
+        };
+        const engine4heroes::Sprite * up = piece( held < 0 ? "up_pressed" : "up_released" );
+        const engine4heroes::Sprite * down = piece( held > 0 ? "down_pressed" : "down_released" );
+        const engine4heroes::Sprite * track = piece( "background" );
+        const engine4heroes::Sprite * thumb = piece( "thumb" );
+        if ( up == nullptr || down == nullptr || track == nullptr || thumb == nullptr || box.height <= up->height() + down->height() )
+            return;
+        const int32_t x = box.x + ( box.width - up->width() ) / 2;
+        const int32_t trackTop = box.y + up->height();
+        const int32_t trackBottom = box.y + box.height - down->height();
+        for ( int32_t y = trackTop; y < trackBottom; y += track->height() )
+            engine4heroes::Blit( *track, 0, 0, target, x, y, track->width(), std::min( track->height(), trackBottom - y ) );
+        engine4heroes::Blit( *up, target, x, box.y );
+        engine4heroes::Blit( *down, target, x, trackBottom );
+        const int32_t travel = std::max( 0, trackBottom - trackTop - thumb->height() );
+        const int32_t thumbY = trackTop + ( maximum > 0 ? static_cast<int32_t>( std::min( offset, maximum ) * static_cast<size_t>( travel ) / maximum ) : 0 );
+        engine4heroes::Blit( *thumb, target, x + thumb->x(), thumbY );
+    }
+
+    // The split dialog's two boxes (Game::showSplitDialog's paintBox), each with its own figures.
+    Game::CreatureBoxPainter creatureBoxPainter( const int32_t creature )
+    {
+        auto previews = std::make_shared<std::array<CreaturePreview, 2>>();
+        return [previews, creature]( const int32_t box, const engine4heroes::Rect & area, const bool force ) {
+            CreaturePreview & preview = ( *previews )[static_cast<size_t>( box & 1 )];
+            const engine4heroes::Rect & built = preview.box();
+            if ( preview.creature() != creature || built.x != area.x || built.y != area.y || built.width != area.width || built.height != area.height )
+                preview.build( creature, area );
+            return preview.draw( engine4heroes::Display::instance(), force );
+        };
     }
 
     // The adventure panel's two scroll submenus share the original scroll art (game_scrollmenu).
@@ -1174,6 +1556,23 @@ namespace
             int32_t movement{ 1500 };
         };
         std::array<HeroState, 6> heroes{};
+        // The hero the screen plays: its map.heroes index. heroes[its player] holds its state;
+        // every other hero's waits in `parked` (by map.heroes index) until it is selected in the
+        // army list (showAdventureMap swaps them).
+        size_t activeHero{ 0 };
+        std::vector<HeroState> parked;
+        // Set by the army list when another of the player's heroes is picked (the screen returns
+        // -7 and showAdventureMap makes it the active one).
+        std::optional<size_t> requestedHero;
+        // An army without a hero can be played too: then `activeArmy` names it (a map.armies index)
+        // and heroes[its player] holds its state; a heroless army not played waits in
+        // `parkedArmies`. `requestedArmy` is the army list's pick of one (-7, as requestedHero).
+        std::optional<size_t> activeArmy;
+        std::map<size_t, HeroState> parkedArmies;
+        std::optional<size_t> requestedArmy;
+        // The screen, entered for a newly picked hero on the level already shown, glides the view
+        // from where it was to that hero.
+        bool glideToHero{ false };
     };
 
     // The starting materials, heroes4.exe 0x0098E9E8: `FUN_007E1030(computer, difficulty)` copies
@@ -1708,6 +2107,10 @@ namespace Game
         ++kingdom.day;
         for ( Kingdom::HeroState & hero : kingdom.heroes )
             hero.movement = dailyLandMovement;
+        for ( Kingdom::HeroState & hero : kingdom.parked )
+            hero.movement = dailyLandMovement;
+        for ( auto & [index, army] : kingdom.parkedArmies )
+            army.movement = dailyLandMovement;
         static constexpr std::array<int32_t, H4Map::MATERIAL_COUNT> perDay{ 1000, 2, 2, 1, 1, 1, 1 };
         for ( H4Map::PlacedObject & object : map.objects ) {
             if ( object.level < 0 )
@@ -1744,12 +2147,50 @@ namespace Game
         if ( map.heroes.empty() )
             return -1; // Nothing to show or move in this slice without a hero.
 
-        // This slice controls one hero: the first in the list. showAdventureMap() puts the human
-        // players' heroes (from the setup screen) first; a map opened directly plays the first
-        // placed hero, whoever owns it.
-        const H4Map::Hero & startingHero = map.heroes.front();
+        // The screen plays one hero at a time: kingdom.activeHero, at first the first in the list.
+        // showAdventureMap() puts the human players' heroes (from the setup screen) first; a map
+        // opened directly plays the first placed hero, whoever owns it. The player's other heroes
+        // are in the army list, and picking one makes it the played one (ownHeroes).
+        if ( kingdom.activeHero >= map.heroes.size() )
+            kingdom.activeHero = 0;
+        // An army without a hero (kingdom.activeArmy) is played through a stand-in hero record at
+        // its tile: its tile, level and owner are all the screen needs of it; what depends on a
+        // real hero (the actor, the portrait, the hero slot, hero-only objects) checks playingArmy.
+        const bool playingArmy = kingdom.activeArmy.has_value() && *kingdom.activeArmy < map.armies.size();
+        if ( !playingArmy )
+            kingdom.activeArmy.reset();
+        H4Map::Hero armyStandIn;
+        // The army's strongest stack's creature leads it: its actor and portrait (🟡 the original's
+        // choice is not traced).
+        int32_t armyLeader = -1;
+        if ( playingArmy ) {
+            const H4Map::ArmyStack & stack = map.armies[*kingdom.activeArmy];
+            armyStandIn.row = stack.row;
+            armyStandIn.col = stack.col;
+            armyStandIn.level = stack.level;
+            armyStandIn.player = stack.player;
+            armyStandIn.mainClass = 255;
+            int64_t best = -1;
+            for ( const auto & [creature, count] : stack.creatures ) {
+                const int64_t value = static_cast<int64_t>( count ) * AdvActor::creatureStrength( creature );
+                if ( value > best ) {
+                    best = value;
+                    armyLeader = creature;
+                }
+            }
+        }
+        const H4Map::Hero & startingHero = playingArmy ? armyStandIn : map.heroes[kingdom.activeHero];
         const int32_t heroLevel = startingHero.level;
         const uint8_t heroPlayer = startingHero.player;
+        // The player's heroes, in map order: the army list's rings.
+        std::vector<size_t> ownHeroes;
+        for ( size_t i = 0; i < map.heroes.size(); ++i )
+            if ( map.heroes[i].player == heroPlayer )
+                ownHeroes.push_back( i );
+        // ... and its armies without a hero (map.armies indices), after the heroes in the list.
+        std::vector<size_t> ownArmies;
+        if ( kingdom.parked.size() < map.heroes.size() )
+            kingdom.parked.resize( map.heroes.size() );
         // The music of the hero's terrain: the game starts with the hero selected, and this screen is
         // re-entered after a level change or the settings dialog (the same track just goes on).
         const auto heroTerrainType = [&map, heroLevel, &heroRow, &heroCol]() {
@@ -1882,6 +2323,10 @@ namespace Game
             std::string faction; // "life", "order", ... as the town screen spells them
             std::string terrain; // the town backdrop's terrain name
             std::string name; // the town's own name from the map (may be empty)
+            std::string tier; // village, fort, citadel or castle
+            uint8_t owner{ 6 };
+            int32_t row{};
+            int32_t col{};
         };
         struct Visitable
         {
@@ -1936,6 +2381,13 @@ namespace Game
                         const TileCoord gate = visitable.gates.front().second;
                         const int32_t type = map.levels[static_cast<size_t>( viewLevel )].at( gate.row, gate.col ).terrainCode & 0x1F;
                         town.terrain = Game::townBackdropTerrain( type ); // the backdrop for the terrain under the gate
+                        town.owner = object.owner;
+                        town.row = object.row + 1;
+                        town.col = object.col + 1;
+                        const size_t tierStart = name.rfind( '.' );
+                        town.tier = tierStart == std::string::npos ? "castle" : name.substr( tierStart + 1 );
+                        // Mirrored models carry a suffix ("castle.Preserve.Fort R"): the tier is the first word.
+                        town.tier = town.tier.substr( 0, town.tier.find( ' ' ) );
                         visitable.town = static_cast<int32_t>( towns.size() );
                         towns.push_back( std::move( town ) );
                     }
@@ -2247,6 +2699,8 @@ namespace Game
             if ( present )
                 display.render( area );
         };
+        // Filled when the town-list resources and mini-map are ready below.
+        std::function<void( bool )> drawTownSelections;
         const auto drawFrame = [&]() {
             // The frame art has transparent gaps, so clear first - otherwise whatever the previous
             // screen (the main menu) left behind shows through them.
@@ -2256,6 +2710,8 @@ namespace Game
             drawMaterials( false );
             drawDate( false );
             drawEndTurnButton( false );
+            if ( drawTownSelections )
+                drawTownSelections( false );
         };
         // What the panel draws over its own pieces (the date scroll, the End Turn hourglass, the army
         // list and info): drawFramePieces puts these back where it has covered them. Set once they
@@ -2400,7 +2856,22 @@ namespace Game
                                  static_cast<int32_t>( std::lround( ringArt.portrait.width * ringScale ) ),
                                  static_cast<int32_t>( std::lround( ringArt.portrait.height * ringScale ) ) };
         }
-        const engine4heroes::Sprite heroPortrait52Art = heroPortrait52( heroKeyword( startingHero, map.gameSeed ) );
+        // A played heroless army shows its leading creature's 52 px icon instead.
+        const engine4heroes::Sprite heroPortrait52Art = [&]() {
+            if ( !playingArmy )
+                return heroPortrait52( heroKeyword( startingHero, map.gameSeed ) );
+            std::string keyword = AdvActor::creatureKeyword( armyLeader );
+            std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+            std::vector<std::string> names;
+            std::vector<engine4heroes::Sprite> icons = loadLayers( "layers.icons.creatures.52.h4d", &names );
+            for ( size_t i = 0; i < icons.size() && i < names.size(); ++i ) {
+                std::string name = names[i];
+                std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                if ( name == keyword )
+                    return std::move( icons[i] );
+            }
+            return engine4heroes::Sprite{};
+        }();
         const engine4heroes::Sprite heroPortrait = scaledSprite( heroPortrait52Art, ringScale );
         // The hero's army: its seven slots, first filled from the map's army record (the escort
         // keeps its slots, the hero is in its own). Without a record the hero is alone in slot 0.
@@ -2410,12 +2881,15 @@ namespace Game
         if ( heroPlayer < kingdom.heroes.size() && !kingdom.heroes[heroPlayer].armyFilled ) {
             kingdom.heroes[heroPlayer].armyFilled = true;
             army = {};
-            const H4Map::ArmyStack * record = nullptr;
+            const H4Map::ArmyStack * record = playingArmy ? &map.armies[*kingdom.activeArmy] : nullptr;
             for ( const H4Map::ArmyStack & stack : map.armies )
-                if ( stack.hasHero && stack.level == heroLevel && stack.row == startingHero.row && stack.col == startingHero.col )
+                if ( !playingArmy && stack.hasHero && stack.level == heroLevel && stack.row == startingHero.row && stack.col == startingHero.col )
                     record = &stack;
-            const int32_t heroSlot = record != nullptr && record->heroSlot >= 0 && record->heroSlot < 7 ? record->heroSlot : 0;
-            army[static_cast<size_t>( heroSlot )].hero = true;
+            // A played heroless army has no hero slot.
+            if ( !playingArmy ) {
+                const int32_t heroSlot = record != nullptr && record->heroSlot >= 0 && record->heroSlot < 7 ? record->heroSlot : 0;
+                army[static_cast<size_t>( heroSlot )].hero = true;
+            }
             if ( record != nullptr ) {
                 for ( size_t i = 0; i < record->creatures.size(); ++i ) {
                     size_t slot = i < record->slots.size() ? record->slots[i] : 7;
@@ -2479,12 +2953,127 @@ namespace Game
             return rects;
         };
         std::pair<int32_t, int32_t> shownRingFill{ -1, -1 };
+        // The army list's rings, one per hero in ownHeroes (up to as many rings as there are).
+        // The played hero's ring uses the live state; another's its parked state: its movement,
+        // and its army's strength from its seven slots, or from the map's army record until it
+        // has been played (as the played hero's army is first filled, above).
+        const auto activeRing = [&]() -> int {
+            if ( playingArmy ) {
+                for ( size_t i = 0; i < ownArmies.size(); ++i )
+                    if ( ownArmies[i] == *kingdom.activeArmy )
+                        return static_cast<int>( ownHeroes.size() + i );
+                return -1;
+            }
+            for ( size_t i = 0; i < ownHeroes.size(); ++i )
+                if ( ownHeroes[i] == kingdom.activeHero )
+                    return static_cast<int>( i );
+            return -1;
+        };
+        const auto parkedStrength = [&]( const size_t heroIndex ) {
+            const H4Map::Hero & hero = map.heroes[heroIndex];
+            const Kingdom::HeroState & state = kingdom.parked[heroIndex];
+            int64_t strength = static_cast<int64_t>( levelOfExperience( std::max( state.experience, experienceForLevel( hero.startLevel ) ) ) + 1 ) * 100;
+            if ( state.armyFilled ) {
+                for ( const ArmySlotInfo & slot : state.army )
+                    if ( !slot.hero && slot.count > 0 )
+                        strength += static_cast<int64_t>( slot.count ) * AdvActor::creatureStrength( slot.creature );
+            }
+            else {
+                for ( const H4Map::ArmyStack & stack : map.armies )
+                    if ( stack.hasHero && stack.level == hero.level && stack.row == hero.row && stack.col == hero.col ) {
+                        for ( const auto & [creature, count] : stack.creatures )
+                            strength += static_cast<int64_t>( count ) * AdvActor::creatureStrength( creature );
+                        break;
+                    }
+            }
+            return static_cast<int32_t>( std::min<int64_t>( strength, std::numeric_limits<int32_t>::max() ) );
+        };
+        std::vector<engine4heroes::Sprite> ringPortraits;
+        for ( const size_t index : ownHeroes )
+            ringPortraits.push_back( !playingArmy && index == kingdom.activeHero ? heroPortrait : scaledSprite( heroPortrait52( heroKeyword( map.heroes[index], map.gameSeed ) ), ringScale ) );
+        // The player's armies without a hero (map.armies indices) follow the heroes in the list, each
+        // shown by its strongest stack's creature (🟡 the original's choice of leader is not
+        // traced). The engine cannot play them yet: a click brings the view to one.
+        std::vector<int32_t> ownArmyStrength;
+        {
+            std::vector<std::string> iconNames;
+            const std::vector<engine4heroes::Sprite> icons = loadLayers( "layers.icons.creatures.52.h4d", &iconNames );
+            for ( size_t i = 0; i < map.armies.size(); ++i ) {
+                const H4Map::ArmyStack & stack = map.armies[i];
+                if ( stack.hasHero || stack.player != heroPlayer || stack.creatures.empty() )
+                    continue;
+                int32_t leader = -1;
+                int64_t best = -1, strength = 0;
+                for ( const auto & [creature, count] : stack.creatures ) {
+                    const int64_t value = static_cast<int64_t>( count ) * AdvActor::creatureStrength( creature );
+                    strength += value;
+                    if ( value > best ) {
+                        best = value;
+                        leader = creature;
+                    }
+                }
+                std::string keyword = AdvActor::creatureKeyword( leader );
+                std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                engine4heroes::Sprite portrait;
+                for ( size_t j = 0; j < icons.size() && j < iconNames.size(); ++j ) {
+                    std::string name = iconNames[j];
+                    std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    if ( name == keyword ) {
+                        // At the ring's portrait place, as a hero's 52 px portrait.
+                        portrait = engine4heroes::Sprite( icons[j] );
+                        portrait.setPosition( 0, 0 );
+                        portrait = scaledSprite( portrait, ringScale );
+                        break;
+                    }
+                }
+                ownArmies.push_back( i );
+                ownArmyStrength.push_back( static_cast<int32_t>( std::min<int64_t>( strength, std::numeric_limits<int32_t>::max() ) ) );
+                ringPortraits.push_back( std::move( portrait ) );
+            }
+        }
+        // Everything in the list: ownHeroes, then ownArmies.
+        const size_t listCount = ownHeroes.size() + ownArmies.size();
+        // More heroes than rings: the list scrolls - the wheel over it, or the arrows of the
+        // scrollbar at the "army_scrollbar" marker (the town list's control). Ring i shows
+        // ownHeroes[armyListOffset + i]; the screen opens with the played hero in view.
+        size_t armyListOffset = 0;
+        int32_t armyScrollHeld = 0; // the arrow held down: -1 up, 1 down (drawVerticalScrollbar)
+        const auto armyListMaximumOffset = [&]() {
+            const size_t rings = ringRects().size();
+            return listCount > rings ? listCount - rings : 0;
+        };
+        {
+            const int active = activeRing();
+            const size_t rings = ringRects().size();
+            if ( active >= 0 && rings > 0 && static_cast<size_t>( active ) >= rings )
+                armyListOffset = std::min( static_cast<size_t>( active ) - rings + 1, armyListMaximumOffset() );
+        }
+        const auto armyScrollMarker = adventureFrame.named.find( "army_scrollbar" );
+        const engine4heroes::Rect armyScrollBox = armyScrollMarker == adventureFrame.named.end()
+                                                      ? engine4heroes::Rect{ 0, 0, 0, 0 }
+                                                      : engine4heroes::Rect{ armyScrollMarker->second.x(), armyScrollMarker->second.y(), armyScrollMarker->second.width(),
+                                                                             armyScrollMarker->second.height() };
+        std::vector<std::string> armyScrollNames;
+        const std::vector<engine4heroes::Sprite> armyScrollArt
+            = armyListMaximumOffset() > 0 ? loadLayers( "layers.control.vertical_scroll.h4d", &armyScrollNames ) : std::vector<engine4heroes::Sprite>{};
+        // What the panel has selected: a town (its index in townSelectionChoices) or, at -1, the
+        // hero's army. One selection for both lists, as in the original: selecting either one
+        // takes the highlight off the other.
+        int selectedTown = -1;
         const auto drawArmyList = [&]( const bool present ) {
             const std::vector<engine4heroes::Rect> rings = ringRects();
             if ( rings.empty() || ringArt.frame.width() == 0 )
                 return;
             engine4heroes::Rect area = rings.front();
             area.height = rings.back().y + rings.back().height - area.y;
+            // With a scrollbar, its column too.
+            if ( !armyScrollArt.empty() && armyScrollBox.width > 0 ) {
+                // The 39 px art overhangs the 31 px marker.
+                const int32_t left = std::min( area.x, armyScrollBox.x - 8 ), top = std::min( area.y, armyScrollBox.y );
+                const int32_t right = std::max( area.x + area.width, armyScrollBox.x + armyScrollBox.width + 8 );
+                const int32_t bottom = std::max( area.y + area.height, armyScrollBox.y + armyScrollBox.height );
+                area = { left, top, right - left, bottom - top };
+            }
             // The panel art under the rings first.
             for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
                 const int32_t left = std::max( piece.x(), area.x );
@@ -2506,21 +3095,41 @@ namespace Game
                 engine4heroes::Blit( bar, 0, skip, display, ring.x + bar.x(), ring.y + bar.y() + skip, bar.width(), fill );
             };
             shownRingFill = { moveFill( ringMovement() ), strengthFill( armyStrength() ) };
+            const int active = activeRing();
             for ( size_t i = 0; i < rings.size(); ++i ) {
                 const engine4heroes::Rect & ring = rings[i];
-                if ( i == 0 ) {
-                    // The hero's army, which is always the selected one.
-                    if ( !heroPortrait.empty() )
-                        engine4heroes::Blit( heroPortrait, display, ring.x + ringArt.portrait.x, ring.y + ringArt.portrait.y );
-                    blitBar( ringArt.moveBar, ring, shownRingFill.first );
-                    blitBar( ringArt.strengthBar, ring, shownRingFill.second );
-                    blitAt( ringArt.highlight.empty() ? ringArt.frame : ringArt.highlight, ring );
+                const size_t k = armyListOffset + i;
+                if ( k < ownHeroes.size() ) {
+                    // A hero's army. The played one is highlighted unless a town is selected.
+                    const bool played = static_cast<int>( k ) == active;
+                    if ( !ringPortraits[k].empty() )
+                        engine4heroes::Blit( ringPortraits[k], display, ring.x + ringArt.portrait.x, ring.y + ringArt.portrait.y );
+                    blitBar( ringArt.moveBar, ring, played ? shownRingFill.first : moveFill( kingdom.parked[ownHeroes[k]].movement ) );
+                    blitBar( ringArt.strengthBar, ring, played ? shownRingFill.second : strengthFill( parkedStrength( ownHeroes[k] ) ) );
+                    blitAt( !played || selectedTown >= 0 || ringArt.highlight.empty() ? ringArt.frame : ringArt.highlight, ring );
+                }
+                else if ( k < listCount ) {
+                    // An army without a hero: its leading creature, its movement (live when it is
+                    // the played one, else as it was parked) and its strength.
+                    const size_t a = k - ownHeroes.size();
+                    const bool played = static_cast<int>( k ) == active;
+                    if ( !ringPortraits[k].empty() )
+                        engine4heroes::Blit( ringPortraits[k], display, ring.x + ringArt.portrait.x, ring.y + ringArt.portrait.y );
+                    const auto parkedArmy = kingdom.parkedArmies.find( ownArmies[a] );
+                    const int32_t movement = parkedArmy != kingdom.parkedArmies.end() ? parkedArmy->second.movement : dailyLandMovement;
+                    blitBar( ringArt.moveBar, ring, played ? shownRingFill.first : moveFill( movement ) );
+                    blitBar( ringArt.strengthBar, ring, played ? shownRingFill.second : strengthFill( ownArmyStrength[a] ) );
+                    blitAt( !played || selectedTown >= 0 || ringArt.highlight.empty() ? ringArt.frame : ringArt.highlight, ring );
                 }
                 else {
                     blitAt( ringArt.empty, ring );
                     blitAt( ringArt.frame, ring );
                 }
             }
+            // The scrollbar, its thumb at the list's place (as the town list's).
+            const size_t maximumOffset = armyListMaximumOffset();
+            if ( maximumOffset > 0 && armyScrollBox.width > 0 )
+                drawVerticalScrollbar( display, armyScrollBox, armyListOffset, maximumOffset, armyScrollArt, armyScrollNames, armyScrollHeld );
             if ( present )
                 display.render( area );
         };
@@ -2543,6 +3152,11 @@ namespace Game
         for ( size_t i = 0; i < army.size(); ++i )
             if ( army[i].hero )
                 selectedArmySlot = static_cast<int32_t>( i );
+        // Without a hero, its first stack.
+        if ( playingArmy )
+            for ( size_t i = army.size(); i-- > 0; )
+                if ( !army[i].empty() )
+                    selectedArmySlot = static_cast<int32_t>( i );
         // The creature rings (layers.icons.creature_rings.h4d): each slot is one of nine ring
         // pieces - top_left, top, top_right, left, middle, right, bottom_left, bottom,
         // bottom_right, with _Highlight (selected) and _Disabled forms - whose art starts at the
@@ -3063,10 +3677,32 @@ namespace Game
         const int32_t cameraMaxY = cameraBottom - viewHalfHeight;
 
         engine4heroes::Point viewCenter = savedViewCenter.value_or( tileTopPixel( heroRow, heroCol ) );
+        // A camera glide (glideCamera): the view eases from where it was to a target over
+        // cameraGlideSeconds - used when a town is picked from the town list. Taking the camera
+        // (pan, drag, mini-map) or a walking hero's follow camera ends it.
+        struct CameraGlide
+        {
+            bool active{ false };
+            double fromX{ 0 }, fromY{ 0 };
+            engine4heroes::Point to{ 0, 0 };
+            std::chrono::steady_clock::time_point start;
+        };
+        CameraGlide cameraGlide;
+        constexpr double cameraGlideSeconds = 0.4;
         const auto clampView = [&]() {
             viewCenter.x = cameraMinX <= cameraMaxX ? std::clamp( viewCenter.x, cameraMinX, cameraMaxX ) : ( cameraLeft + cameraRight ) / 2;
             viewCenter.y = cameraMinY <= cameraMaxY ? std::clamp( viewCenter.y, cameraMinY, cameraMaxY ) : ( cameraTop + cameraBottom ) / 2;
         };
+        // A hero just picked in the army list: from the view as it was to the hero.
+        if ( std::exchange( kingdom.glideToHero, false ) ) {
+            clampView();
+            const engine4heroes::Point before = viewCenter;
+            viewCenter = tileTopPixel( heroRow, heroCol );
+            clampView();
+            if ( viewCenter != before )
+                cameraGlide = { true, static_cast<double>( before.x ), static_cast<double>( before.y ), viewCenter, std::chrono::steady_clock::now() };
+            viewCenter = before;
+        }
 
         // Draws the border over the composed view, topmost - after the terrain and the objects, so
         // nothing on the map can paint over it. `clip` is in surface coordinates, so a partial
@@ -3242,6 +3878,7 @@ namespace Game
         const auto centreOnMinimap = [&]( const engine4heroes::Point & at ) {
             if ( minimapBox.width <= 0 )
                 return;
+            cameraGlide.active = false;
             const int32_t px = std::clamp( at.x - minimapBox.x, 0, minimapBox.width - 1 );
             const int32_t py = std::clamp( at.y - minimapBox.y, 0, minimapBox.height - 1 );
             viewCenter.x = cameraMinX <= cameraMaxX
@@ -3314,6 +3951,201 @@ namespace Game
                 pixels[static_cast<size_t>( y ) * stride + left] = 0xFFFFFFFFu;
                 pixels[static_cast<size_t>( y ) * stride + right] = 0xFFFFFFFFu;
             }
+        };
+
+        // The town list (t_town_list, heroes4.exe FUN_008A3970, built by the adventure frame
+        // FUN_004ACBB0 in its "town_list" region). Its art is always "town.small_list" (the static
+        // at 0x00AD01E8 names it, FUN_008A3380) - "town.list" is the town screen's. Layers, placed
+        // by their own offsets in a row: Frame 136x70 at 2,1, Highlighted 138x71 at 0,0, town 68x48
+        // at 10,12 (the town's picture), map 46x48 at 81,12 (the whole map, FUN_0044BAE0), marker
+        // 5x5, Built 35x23. Rows start at the region's corner, one frame height + 2 apart, as many
+        // as fit in it (three in all three layouts). UI.md "The town list".
+        struct TownSelectionArt
+        {
+            engine4heroes::Sprite frame;
+            engine4heroes::Sprite highlighted;
+            engine4heroes::Sprite townViewport;
+            engine4heroes::Sprite mapViewport;
+            engine4heroes::Sprite marker;
+            int32_t rowHeight{};
+            int32_t rowWidth{};
+        };
+        TownSelectionArt townSelectionArt;
+        std::vector<std::string> townArtNames;
+        const std::vector<engine4heroes::Sprite> townArt = loadLayers( "layers.town.small_list.h4d", &townArtNames );
+        const auto townArtNamed = [&]( const char * wanted ) -> const engine4heroes::Sprite * {
+            for ( size_t i = 0; i < townArt.size() && i < townArtNames.size(); ++i ) {
+                std::string name = townArtNames[i];
+                std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                if ( name == wanted )
+                    return &townArt[i];
+            }
+            return nullptr;
+        };
+        if ( const auto * piece = townArtNamed( "frame" ) )
+            townSelectionArt.frame = *piece;
+        if ( const auto * piece = townArtNamed( "highlighted" ) )
+            townSelectionArt.highlighted = *piece;
+        if ( const auto * piece = townArtNamed( "town" ) )
+            townSelectionArt.townViewport = *piece;
+        if ( const auto * piece = townArtNamed( "map" ) )
+            townSelectionArt.mapViewport = *piece;
+        if ( const auto * piece = townArtNamed( "marker" ) )
+            townSelectionArt.marker = *piece;
+        // A row's area is the highlight's (it covers the frame).
+        townSelectionArt.rowHeight = std::max( townSelectionArt.frame.y() + townSelectionArt.frame.height(), townSelectionArt.highlighted.y() + townSelectionArt.highlighted.height() );
+        townSelectionArt.rowWidth = std::max( townSelectionArt.frame.x() + townSelectionArt.frame.width(), townSelectionArt.highlighted.x() + townSelectionArt.highlighted.width() );
+
+        struct TownLandscape
+        {
+            std::vector<std::string> names;
+            std::vector<engine4heroes::Sprite> pieces;
+        };
+        std::map<std::string, TownLandscape> townLandscapes;
+        // The player's towns, in map order. Rebuilt when one changes hands (enterTown).
+        std::vector<size_t> townSelectionChoices;
+        const auto collectTownChoices = [&]() {
+            townSelectionChoices.clear();
+            for ( size_t i = 0; i < towns.size(); ++i ) {
+                if ( towns[i].owner != heroPlayer )
+                    continue;
+                townSelectionChoices.push_back( i );
+                if ( townLandscapes.count( towns[i].faction ) == 0 ) {
+                    TownLandscape landscape;
+                    landscape.pieces = loadLayers( std::string( "layers.town." ) + towns[i].faction + ".adventure.h4d", &landscape.names );
+                    townLandscapes.emplace( towns[i].faction, std::move( landscape ) );
+                }
+            }
+        };
+        collectTownChoices();
+        const auto townListMarker = adventureFrame.named.find( "town_list" );
+        const auto townScrollMarker = adventureFrame.named.find( "town_scrollbar" );
+        const engine4heroes::Rect townListBox = townListMarker == adventureFrame.named.end()
+                                                    ? engine4heroes::Rect{ 0, 0, 0, 0 }
+                                                    : engine4heroes::Rect{ townListMarker->second.x(), townListMarker->second.y(), townListMarker->second.width(), townListMarker->second.height() };
+        const engine4heroes::Rect townScrollBox = townScrollMarker == adventureFrame.named.end()
+                                                      ? engine4heroes::Rect{ 0, 0, 0, 0 }
+                                                      : engine4heroes::Rect{ townScrollMarker->second.x(), townScrollMarker->second.y(), townScrollMarker->second.width(), townScrollMarker->second.height() };
+        const int32_t townListStep = townSelectionArt.frame.height() + 2;
+        size_t townListVisible = 0;
+        while ( townListVisible < 3 && static_cast<int32_t>( townListVisible ) * townListStep + townSelectionArt.frame.height() <= townListBox.height )
+            ++townListVisible;
+        size_t townListMaximumOffset = townSelectionChoices.size() > townListVisible ? townSelectionChoices.size() - townListVisible : 0;
+        size_t townListOffset = 0;
+        int32_t townScrollHeld = 0; // the arrow held down: -1 up, 1 down (drawVerticalScrollbar)
+        std::array<engine4heroes::Rect, 3> townSelectionHitRects{};
+        std::vector<std::string> scrollNames;
+        std::vector<engine4heroes::Sprite> townScrollArt;
+        const auto updateTownScroll = [&]() {
+            townListMaximumOffset = townSelectionChoices.size() > townListVisible ? townSelectionChoices.size() - townListVisible : 0;
+            townListOffset = std::min( townListOffset, townListMaximumOffset );
+            if ( townListMaximumOffset > 0 && townScrollArt.empty() )
+                townScrollArt = loadLayers( "layers.control.vertical_scroll.h4d", &scrollNames );
+        };
+        updateTownScroll();
+        const auto townSelectionScroll = [&]( const int32_t amount ) {
+            const int64_t next = std::clamp<int64_t>( static_cast<int64_t>( townListOffset ) + amount, 0, static_cast<int64_t>( townListMaximumOffset ) );
+            if ( static_cast<size_t>( next ) == townListOffset )
+                return false;
+            townListOffset = static_cast<size_t>( next );
+            return true;
+        };
+        drawTownSelections = [&]( const bool present ) {
+            if ( townListBox.width <= 0 || townSelectionArt.frame.empty() )
+                return;
+            const int32_t rowX = townListBox.x;
+            const engine4heroes::Rect dirtyArea{ rowX, townListBox.y, townSelectionArt.rowWidth, townListBox.height };
+            // Restore the panel under the entries before repainting them (also used for map-dirty
+            // updates when the visible map touches the far right edge of the frame).
+            for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
+                const int32_t left = std::max( piece.x(), dirtyArea.x );
+                const int32_t top = std::max( piece.y(), dirtyArea.y );
+                const int32_t right = std::min( piece.x() + piece.width(), dirtyArea.x + dirtyArea.width );
+                const int32_t bottom = std::min( piece.y() + piece.height(), dirtyArea.y + dirtyArea.height );
+                if ( left < right && top < bottom )
+                    engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
+            }
+            engine4heroes::Sprite smallMap;
+            if ( !minimapTerrain.empty() && townSelectionArt.mapViewport.width() > 0 ) {
+                const double mapScale = std::min( static_cast<double>( townSelectionArt.mapViewport.width() ) / minimapTerrain.width(),
+                                                   static_cast<double>( townSelectionArt.mapViewport.height() ) / minimapTerrain.height() );
+                smallMap = scaledSprite( engine4heroes::Sprite( minimapTerrain ), mapScale );
+            }
+            const auto blitClipped = [&]( const engine4heroes::Sprite & image, const int32_t x, const int32_t y, const engine4heroes::Rect & clip ) {
+                const int32_t left = std::max( x, clip.x ), top = std::max( y, clip.y );
+                const int32_t right = std::min( x + image.width(), clip.x + clip.width ), bottom = std::min( y + image.height(), clip.y + clip.height );
+                if ( left < right && top < bottom )
+                    engine4heroes::Blit( image, left - x, top - y, display, left, top, right - left, bottom - top );
+            };
+            for ( size_t slot = 0; slot < townListVisible; ++slot ) {
+                const size_t choice = townListOffset + slot;
+                townSelectionHitRects[slot] = { rowX, townListBox.y + static_cast<int32_t>( slot ) * townListStep, townSelectionArt.rowWidth, townSelectionArt.rowHeight };
+                // A slot without a town still has its frame (the original's rows are always built).
+                if ( choice >= townSelectionChoices.size() ) {
+                    const engine4heroes::Rect & row = townSelectionHitRects[slot];
+                    engine4heroes::Blit( townSelectionArt.frame, display, row.x + townSelectionArt.frame.x(), row.y + townSelectionArt.frame.y() );
+                    continue;
+                }
+                const Town & town = towns[townSelectionChoices[choice]];
+                const engine4heroes::Rect row = townSelectionHitRects[slot];
+                const engine4heroes::Rect townBox{ row.x + townSelectionArt.townViewport.x(), row.y + townSelectionArt.townViewport.y(),
+                                                    townSelectionArt.townViewport.width(), townSelectionArt.townViewport.height() };
+                const engine4heroes::Rect mapBox{ row.x + townSelectionArt.mapViewport.x(), row.y + townSelectionArt.mapViewport.y(),
+                                                   townSelectionArt.mapViewport.width(), townSelectionArt.mapViewport.height() };
+                const auto landscape = townLandscapes.find( town.faction );
+                if ( landscape != townLandscapes.end() ) {
+                    const engine4heroes::Sprite * terrain = nullptr;
+                    const engine4heroes::Sprite * building = nullptr;
+                    for ( size_t i = 0; i < landscape->second.pieces.size() && i < landscape->second.names.size(); ++i ) {
+                        std::string name = landscape->second.names[i];
+                        std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                        if ( name == town.terrain )
+                            terrain = &landscape->second.pieces[i];
+                        if ( name == town.tier || ( town.tier == "village" && name == "villagehall" ) )
+                            building = &landscape->second.pieces[i];
+                    }
+                    // The picture sits at the window's corner; the window cuts off what is wider.
+                    if ( terrain != nullptr ) {
+                        blitClipped( *terrain, townBox.x + terrain->x(), townBox.y + terrain->y(), townBox );
+                        if ( building != nullptr )
+                            blitClipped( *building, townBox.x + building->x(), townBox.y + building->y(), townBox );
+                    }
+                }
+                if ( !smallMap.empty() ) {
+                    const int32_t mapX = mapBox.x + ( mapBox.width - smallMap.width() ) / 2;
+                    const int32_t mapY = mapBox.y + ( mapBox.height - smallMap.height() ) / 2;
+                    blitClipped( smallMap, mapX, mapY, mapBox );
+                    // The town's place on it: the list's own "marker" art.
+                    if ( minimapBox.width > 0 && !townSelectionArt.marker.empty() ) {
+                        const engine4heroes::Point at = tileOnMinimap( town.row, town.col );
+                        const int32_t dotX = mapX + ( at.x - minimapBox.x ) * smallMap.width() / minimapBox.width;
+                        const int32_t dotY = mapY + ( at.y - minimapBox.y ) * smallMap.height() / minimapBox.height;
+                        const engine4heroes::Sprite & marker = townSelectionArt.marker;
+                        blitClipped( marker, dotX - marker.width() / 2, dotY - marker.height() / 2, mapBox );
+                    }
+                }
+                // The glow marks the selected town only, never the one under the pointer.
+                const bool highlighted = static_cast<int>( choice ) == selectedTown && !townSelectionArt.highlighted.empty();
+                const engine4heroes::Sprite & frame = highlighted ? townSelectionArt.highlighted : townSelectionArt.frame;
+                engine4heroes::Blit( frame, display, row.x + frame.x(), row.y + frame.y() );
+            }
+            if ( townListMaximumOffset > 0 && !townScrollArt.empty() && townScrollBox.width > 0 ) {
+                // The panel under the bar first: the thumb moves.
+                const engine4heroes::Rect under{ townScrollBox.x - 8, townScrollBox.y, townScrollBox.width + 16, townScrollBox.height };
+                for ( const engine4heroes::Sprite & piece : adventureFrame.pieces ) {
+                    const int32_t left = std::max( piece.x(), under.x );
+                    const int32_t top = std::max( piece.y(), under.y );
+                    const int32_t right = std::min( piece.x() + piece.width(), under.x + under.width );
+                    const int32_t bottom = std::min( piece.y() + piece.height(), under.y + under.height );
+                    if ( left < right && top < bottom )
+                        engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
+                }
+                drawVerticalScrollbar( display, townScrollBox, townListOffset, townListMaximumOffset, townScrollArt, scrollNames, townScrollHeld );
+                if ( present )
+                    display.render( under );
+            }
+            if ( present )
+                display.render( dirtyArea );
         };
 
         // A tile's TOP vertex on screen.
@@ -3453,7 +4285,10 @@ namespace Game
         // to. The actor comes from the portrait's custom model (the expansion heroes, ADVENTURE_MAP.md
         // 43s) or else the hero's class and gender; a map that leaves the hero random
         // - most of them do, the game rolls it at start - falls back to the coloured marker.
-        const std::string heroActor = AdvActor::heroResource( startingHero.mainClass, startingHero.gender, startingHero.portrait );
+        // A played heroless army walks as its leading creature (the adventure map's own creature
+        // actor, as ObjectRenderer::addArmies draws a stack without a hero).
+        const std::string heroActor = playingArmy ? AdvActor::creatureResource( armyLeader )
+                                                  : AdvActor::heroResource( startingHero.mainClass, startingHero.gender, startingHero.portrait );
 
         // How the hero is animated (ADVENTURE_MAP.md 43f). A hero actor has six action groups -
         // wait, fidget, prewalk, walk, postwalk, attack - each with its own art per facing, all at
@@ -3494,7 +4329,7 @@ namespace Game
             const std::vector<int32_t> facings = ObjectRenderer::placementFacings( map );
             for ( size_t i = 0; i < map.armies.size(); ++i ) {
                 const H4Map::ArmyStack & stack = map.armies[i];
-                if ( stack.hasHero && stack.level == heroLevel && stack.row == startingHero.row && stack.col == startingHero.col ) {
+                if ( playingArmy ? i == *kingdom.activeArmy : ( stack.hasHero && stack.level == heroLevel && stack.row == startingHero.row && stack.col == startingHero.col ) ) {
                     heroFacing = facings[i];
                     break;
                 }
@@ -4070,6 +4905,17 @@ namespace Game
             H4Map::PlacedObject & object = map.objects[visited.object];
             if ( object.level < 0 || heroPlayer >= kingdom.heroes.size() )
                 return false;
+            // An army without a hero gets nothing from them (the visit is spent: nothing else may
+            // take the object). 🟡 The original's message for it is not traced.
+            if ( playingArmy ) {
+                static constexpr std::array<const char *, 8> heroOnly{ "academy", "arena", "training_grounds", "mercenary_camp", "magic_gem", "tree_of_knowledge",
+                                                                     "learning_stone", "dream_teacher" };
+                for ( const char * type : heroOnly )
+                    if ( object.majorType == type ) {
+                        std::cout << object.name << ": an army without a hero cannot use it." << std::endl;
+                        return true;
+                    }
+            }
             const std::string & type = object.majorType;
             const std::string where = " at " + std::to_string( object.row + 1 ) + "," + std::to_string( object.col + 1 );
             const uint8_t player = heroPlayer;
@@ -4478,6 +5324,20 @@ namespace Game
             }
             const uint8_t previous = object.owner;
             object.owner = heroPlayer;
+            // The town list gains it (it keeps the town that was selected, if any).
+            if ( townIndex >= 0 ) {
+                const int32_t selected = selectedTown >= 0 && static_cast<size_t>( selectedTown ) < townSelectionChoices.size()
+                                             ? static_cast<int32_t>( townSelectionChoices[static_cast<size_t>( selectedTown )] )
+                                             : -1;
+                towns[static_cast<size_t>( townIndex )].owner = heroPlayer;
+                collectTownChoices();
+                updateTownScroll();
+                selectedTown = -1;
+                for ( size_t i = 0; i < townSelectionChoices.size(); ++i )
+                    if ( static_cast<int32_t>( townSelectionChoices[i] ) == selected )
+                        selectedTown = static_cast<int>( i );
+                drawTownSelections( true );
+            }
             for ( MinimapMarker & marker : minimapMarkers )
                 if ( marker.radius == 3 && marker.at.x == tileOnMinimap( object.row, object.col ).x && marker.at.y == tileOnMinimap( object.row, object.col ).y )
                     marker.colour = minimapPlayerColour( heroPlayer );
@@ -4764,11 +5624,31 @@ namespace Game
             cameraMoved = cameraMoved || viewCenter != previousCenter;
         };
 
+        // The camera glide: smoothstep from the start to the target, on wall-clock time.
+        const auto glideCamera = [&]( bool & cameraMoved ) {
+            if ( !cameraGlide.active )
+                return;
+            if ( heroCameraFollow ) {
+                cameraGlide.active = false; // the hero's follow camera has the view
+                return;
+            }
+            const double t = std::min( 1.0, std::chrono::duration<double>( std::chrono::steady_clock::now() - cameraGlide.start ).count() / cameraGlideSeconds );
+            const double eased = t * t * ( 3.0 - 2.0 * t );
+            const engine4heroes::Point previousCenter = viewCenter;
+            viewCenter = { static_cast<int32_t>( std::lround( cameraGlide.fromX + ( cameraGlide.to.x - cameraGlide.fromX ) * eased ) ),
+                           static_cast<int32_t>( std::lround( cameraGlide.fromY + ( cameraGlide.to.y - cameraGlide.fromY ) * eased ) ) };
+            clampView();
+            if ( t >= 1.0 )
+                cameraGlide.active = false;
+            cameraMoved = cameraMoved || viewCenter != previousCenter;
+        };
+
         // Moves the hero on and lets the camera follow it. Returns true when anything about the
         // hero changed; `cameraMoved` is set when the view moved, which needs the terrain re-rendered.
         const auto advanceHero = [&]( const uint32_t nowMs, bool & cameraMoved ) -> bool {
             const bool changed = stepHero( nowMs );
             followHero( cameraMoved );
+            glideCamera( cameraMoved );
             return changed;
         };
 
@@ -4841,6 +5721,9 @@ namespace Game
                 drawArmyList( false );
             if ( touches( armyInfoArea ) )
                 drawArmyInfo( false );
+            const int32_t townX = townListBox.x;
+            if ( touches( { townX, townListBox.y, townSelectionArt.rowWidth, townListBox.height } ) )
+                drawTownSelections( false );
         };
 
         // Only the rectangles of objects whose animation frame changed (the game invalidates just
@@ -5076,30 +5959,64 @@ namespace Game
                 return fromTable( { adventureFrame.dayScroll.x, adventureFrame.dayScroll.y, 193, 48 }, "adventure_map", "calendar" );
             if ( contains( minimapBox, point ) )
                 return fromTable( minimapBox, "adventure_map", "mini_map" );
+            for ( size_t slot = 0; slot < townSelectionHitRects.size(); ++slot ) {
+                const size_t choice = townListOffset + slot;
+                if ( choice < townSelectionChoices.size() && contains( townSelectionHitRects[slot], point ) ) {
+                    const Town & town = towns[townSelectionChoices[choice]];
+                    return { townSelectionHitRects[slot], town.name.empty() ? Game::townName( town.faction ) : town.name, {} };
+                }
+            }
             static constexpr std::array<const char *, 7> materialItems{ "gold", "wood", "ore", "crystal", "sulfur", "mercury", "gems" };
             for ( size_t i = 0; i < adventureFrame.materialValues.size(); ++i )
                 if ( contains( adventureFrame.materialValues[i], point ) )
                     return fromTable( adventureFrame.materialValues[i], "shared", materialItems[i] );
 
-            // The army list: the played hero's ring (FUN_00541830's help texts).
+            // The army list: each hero's ring (FUN_00541830's help texts).
             const std::vector<engine4heroes::Rect> rings = ringRects();
-            if ( !rings.empty() ) {
-                const engine4heroes::Rect & ring = rings.front();
+            for ( size_t i = 0; i < rings.size() && armyListOffset + i < ownHeroes.size(); ++i ) {
+                const engine4heroes::Rect & ring = rings[i];
+                const size_t heroIndex = ownHeroes[armyListOffset + i];
+                const bool played = heroIndex == kingdom.activeHero;
+                const H4Map::Hero & hero = map.heroes[heroIndex];
                 const engine4heroes::Rect moveBar{ ring.x + ringArt.moveBar.x(), ring.y + ringArt.moveBar.y(), ringArt.moveBar.width(), ringArt.moveBar.height() };
                 const engine4heroes::Rect strengthBar{ ring.x + ringArt.strengthBar.x(), ring.y + ringArt.strengthBar.y(), ringArt.strengthBar.width(),
                                                        ringArt.strengthBar.height() };
-                if ( contains( moveBar, point ) )
-                    return fromTable( moveBar, "shared", "army_ring_distance", { { "distance", std::to_string( ringMovement() / 100 ) } } );
+                if ( contains( moveBar, point ) ) {
+                    const int32_t movement = played ? ringMovement() : kingdom.parked[heroIndex].movement;
+                    return fromTable( moveBar, "shared", "army_ring_distance", { { "distance", std::to_string( movement / 100 ) } } );
+                }
                 if ( contains( strengthBar, point ) )
                     return fromTable( strengthBar, "shared", "army_ring_strength" );
                 const engine4heroes::Rect portrait{ ring.x + ringArt.portrait.x, ring.y + ringArt.portrait.y, ringArt.portrait.width, ringArt.portrait.height };
                 if ( contains( portrait, point ) ) {
                     // "<name>, level <level> <class>". 🟡 The exact format string is not traced.
-                    const int32_t level = heroPlayer < kingdom.heroes.size() ? levelOfExperience( kingdom.heroes[heroPlayer].experience ) : 1;
+                    const int32_t experience = played ? ( heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].experience : 0 )
+                                                      : std::max( kingdom.parked[heroIndex].experience, experienceForLevel( hero.startLevel ) );
                     return { portrait,
-                             heroDisplayName( startingHero, map.gameSeed ) + ", level " + std::to_string( level )
-                                 + ( startingHero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[startingHero.mainClass] : std::string() ),
+                             heroDisplayName( hero, map.gameSeed ) + ", level " + std::to_string( levelOfExperience( experience ) )
+                                 + ( hero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[hero.mainClass] : std::string() ),
                              {} };
+                }
+            }
+            // ... and each heroless army's: its bars, and its creatures' names on the portrait.
+            for ( size_t i = 0; i < rings.size(); ++i ) {
+                const size_t k = armyListOffset + i;
+                if ( k < ownHeroes.size() || k >= listCount )
+                    continue;
+                const engine4heroes::Rect & ring = rings[i];
+                const engine4heroes::Rect moveBar{ ring.x + ringArt.moveBar.x(), ring.y + ringArt.moveBar.y(), ringArt.moveBar.width(), ringArt.moveBar.height() };
+                const engine4heroes::Rect strengthBar{ ring.x + ringArt.strengthBar.x(), ring.y + ringArt.strengthBar.y(), ringArt.strengthBar.width(),
+                                                       ringArt.strengthBar.height() };
+                if ( contains( moveBar, point ) )
+                    return fromTable( moveBar, "shared", "army_ring_distance", { { "distance", std::to_string( dailyLandMovement / 100 ) } } );
+                if ( contains( strengthBar, point ) )
+                    return fromTable( strengthBar, "shared", "army_ring_strength" );
+                const engine4heroes::Rect portrait{ ring.x + ringArt.portrait.x, ring.y + ringArt.portrait.y, ringArt.portrait.width, ringArt.portrait.height };
+                if ( contains( portrait, point ) ) {
+                    std::string names;
+                    for ( const auto & [creature, count] : map.armies[ownArmies[k - ownHeroes.size()]].creatures )
+                        names += ( names.empty() ? "" : ", " ) + std::to_string( count ) + " " + creatureName( creature, count != 1 );
+                    return { portrait, names, {} };
                 }
             }
 
@@ -5148,7 +6065,7 @@ namespace Game
                 std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
                 const auto icon = creatureIcons82.find( keyword );
                 const int32_t dest = Game::showSplitDialog( title, icon == creatureIcons82.end() ? nullptr : &icon->second, source.count,
-                                                            target.empty() ? 0 : target.count, mouse.x, mouse.y );
+                                                            target.empty() ? 0 : target.count, mouse.x, mouse.y, {}, creatureBoxPainter( source.creature ) );
                 if ( dest <= 0 )
                     return false;
                 const int32_t total = source.count + ( target.empty() ? 0 : target.count );
@@ -5222,7 +6139,27 @@ namespace Game
                 = startingHero.mainClass < dollNames.size()
                       ? layerByName( std::string( "layers.dialog.army." ) + dollNames[startingHero.mainClass] + ( startingHero.gender == 1 ? "_male" : "_female" ) + ".h4d" )
                       : std::map<std::string, engine4heroes::Sprite>{};
-            const engine4heroes::Sprite heroPortrait82 = heroPortrait52( heroKeyword( startingHero, map.gameSeed ), 82 );
+            engine4heroes::Sprite heroPortrait82 = heroPortrait52( heroKeyword( startingHero, map.gameSeed ), 82 );
+            const engine4heroes::Rect portraitBox = area( "creature_portrait" );
+            const engine4heroes::Rect portraitBorder = area( "Portrait_Border" );
+            const int32_t portraitX = portraitBorder.x + ( portraitBorder.width - heroPortrait82.width() ) / 2;
+            const int32_t portraitY = portraitBorder.y + ( portraitBorder.height - heroPortrait82.height() ) / 2;
+            if ( const engine4heroes::Sprite * border = part( "Portrait_Border" ); border != nullptr && !heroPortrait82.empty() ) {
+                // The 82 px portrait reaches beneath the translucent gold rim. Clip it to the
+                // border's opening so bright portrait edges do not show through the rim.
+                for ( int32_t y = 0; y < heroPortrait82.height(); ++y ) {
+                    const int32_t by = portraitY + y - portraitBorder.y;
+                    for ( int32_t x = 0; x < heroPortrait82.width(); ++x ) {
+                        const int32_t bx = portraitX + x - portraitBorder.x;
+                        if ( bx < 0 || by < 0 || bx >= border->width() || by >= border->height() )
+                            continue;
+                        uint32_t & pixel = heroPortrait82.image()[y * heroPortrait82.width() + x];
+                        const uint32_t borderAlpha = border->image()[by * border->width() + bx] >> 24;
+                        const uint32_t alpha = ( ( pixel >> 24 ) * ( 255 - borderAlpha ) ) / 255;
+                        pixel = ( pixel & 0x00ffffff ) | ( alpha << 24 );
+                    }
+                }
+            }
             engine4heroes::Image snapshot;
             engine4heroes::Copy( display, snapshot );
 
@@ -5253,7 +6190,7 @@ namespace Game
                         const auto top = creatureRingArt.pieces.find( "top" );
                         if ( piece == creatureRingArt.pieces.end() || top == creatureRingArt.pieces.end() )
                             return std::vector<CreatureRingPlace>{};
-                        const int32_t y = std::string( row ) == "top" ? 0 : top->second.y() + top->second.height();
+                        const int32_t y = std::string( row ) == "top" ? 0 : top->second.height(); // a top piece moves the point down by its height
                         places.push_back( { &piece->second, highlight == creatureRingArt.pieces.end() ? nullptr : &highlight->second, x, y } );
                         x += piece->second.width();
                     }
@@ -5271,6 +6208,23 @@ namespace Game
             std::vector<engine4heroes::Sprite> dismissArt = loadLayers( "layers.button.dismiss.h4d" ); // Disabled, Highlighted, Pressed, Released
             const engine4heroes::Rect dismissArea{ area( "dismiss" ).x, area( "dismiss" ).y, dismissArt.size() >= 4 ? dismissArt[3].width() : 52,
                                                    dismissArt.size() >= 4 ? dismissArt[3].height() : 36 };
+            // Its state: none for the hero (a hero is not dismissed; the original hides the button),
+            // Disabled for an empty slot, else Pressed while held, Highlighted under the pointer, Released.
+            int32_t shownDismissState = -1;
+            // Split mode's pointer over the rings (heroes4.exe: cursor.split, set by the creature array
+            // window, 0x0064545E, while split mode is on and nothing is dragged). The art has no
+            // hot-spot image: 🟡 its centre is taken.
+            const std::vector<engine4heroes::Sprite> splitCursorArt = loadLayers( "layers.cursor.split.h4d" );
+            bool splitCursorShown = false;
+            const auto dismissState = [&]() -> int32_t {
+                if ( slotAt( selected ).hero )
+                    return -1;
+                if ( slotAt( selected ).empty() )
+                    return 0;
+                if ( events.isMouseLeftButtonPressedAndHeldInArea( dismissArea ) )
+                    return 2;
+                return SDL_GetMouseFocus() != nullptr && ( dismissArea & events.getMouseCursorPos() ) ? 1 : 3;
+            };
             // The other buttons: their own resources at the layout's markers (the markers
             // Move_Army_Down / Move_Army_Up / split_button / Hide_Potions_Button are empty frames).
             //   - move_down / move_up: every troop of one row to the other; disabled while the
@@ -5376,6 +6330,11 @@ namespace Game
                 }
             };
 
+            // The creature in creature_box: heroes4.exe's creature model window, which
+            // FUN_0052C5D0 builds at the marker (FUN_00604D10; CreaturePreview).
+            CreaturePreview preview;
+            const engine4heroes::Rect creatureBox = area( "creature_box" );
+
             const auto paint = [&]() {
                 engine4heroes::Copy( snapshot, display );
                 blitPart( "Background" );
@@ -5391,8 +6350,7 @@ namespace Game
                     classLine = "Level " + std::to_string( level )
                                 + ( startingHero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[startingHero.mainClass] : std::string() );
                     if ( !heroPortrait82.empty() ) {
-                        const engine4heroes::Rect box = area( "creature_portrait" );
-                        engine4heroes::Blit( heroPortrait82, display, box.x + ( box.width - heroPortrait82.width() ) / 2, box.y + ( box.height - heroPortrait82.height() ) / 2 );
+                        engine4heroes::Blit( heroPortrait82, display, portraitX, portraitY );
                     }
                     // Skills: the panel's order, four to a row (skill_1..4, then skill_row_2..5).
                     const std::vector<std::pair<int32_t, int32_t>> all = startingSkills( startingHero );
@@ -5480,10 +6438,34 @@ namespace Game
                     std::string keyword = AdvActor::creatureKeyword( slot.creature );
                     std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
                     const auto icon82 = creatureIcons82.find( keyword );
+                    // The icon in the portrait; the animated figures in creature_box (CreaturePreview),
+                    // or the icon there too when the creature has no combat figure.
+                    if ( preview.creature() != slot.creature )
+                        preview.build( slot.creature, creatureBox );
+                    const bool previewShown = preview.draw( display, true );
                     if ( icon82 != creatureIcons82.end() ) {
-                        // 🟡 The original shows the creature's animated combat figure in creature_box.
-                        for ( const char * box : { "creature_portrait", "creature_box" } ) {
-                            const engine4heroes::Rect r = area( box );
+                        // The portrait sits in Portrait_Border exactly as the hero's does: centred on
+                        // the border and cut to its opening (centring it in the creature_portrait
+                        // marker, which is not centred on the border, put it off to one side).
+                        engine4heroes::Sprite portrait = icon82->second;
+                        const int32_t px = portraitBorder.x + ( portraitBorder.width - portrait.width() ) / 2;
+                        const int32_t py = portraitBorder.y + ( portraitBorder.height - portrait.height() ) / 2;
+                        if ( const engine4heroes::Sprite * border = part( "Portrait_Border" ) ) {
+                            for ( int32_t y = 0; y < portrait.height(); ++y ) {
+                                const int32_t by = py + y - portraitBorder.y;
+                                for ( int32_t x = 0; x < portrait.width(); ++x ) {
+                                    const int32_t bx = px + x - portraitBorder.x;
+                                    if ( bx < 0 || by < 0 || bx >= border->width() || by >= border->height() )
+                                        continue;
+                                    uint32_t & pixel = portrait.image()[y * portrait.width() + x];
+                                    const uint32_t borderAlpha = border->image()[by * border->width() + bx] >> 24;
+                                    pixel = ( pixel & 0x00ffffff ) | ( ( ( ( pixel >> 24 ) * ( 255 - borderAlpha ) ) / 255 ) << 24 );
+                                }
+                            }
+                        }
+                        engine4heroes::Blit( portrait, display, px, py );
+                        if ( !previewShown ) {
+                            const engine4heroes::Rect r = area( "creature_box" );
                             engine4heroes::Blit( icon82->second, display, r.x + ( r.width - icon82->second.width() ) / 2, r.y + ( r.height - icon82->second.height() ) / 2 );
                         }
                     }
@@ -5597,11 +6579,21 @@ namespace Game
                     }
                     engine4heroes::Blit( frame->second, display, ring.x + frame->second.x(), ring.y + frame->second.y() );
                 }
-                if ( dismissArt.size() >= 4 && !slot.hero )
-                    engine4heroes::Blit( dismissArt[3], display, dismissArea.x, dismissArea.y );
+                shownDismissState = dismissState();
+                if ( dismissArt.size() >= 4 && shownDismissState >= 0 ) {
+                    engine4heroes::Blit( dismissArt[static_cast<size_t>( shownDismissState )], display, dismissArea.x, dismissArea.y );
+                }
                 display.render();
             };
             paint();
+            // A capture with H4_PREVIEW_MS=<ms> runs the creature preview that long first.
+            if ( !previewPath.empty() && std::getenv( "H4_PREVIEW_MS" ) != nullptr ) {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds( std::atoi( std::getenv( "H4_PREVIEW_MS" ) ) );
+                while ( std::chrono::steady_clock::now() < until ) {
+                    preview.draw( display, false );
+                    std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+                }
+            }
             if ( !previewPath.empty() ) {
                 engine4heroes::save( display, previewPath );
                 engine4heroes::Copy( snapshot, display );
@@ -5667,6 +6659,9 @@ namespace Game
             engine4heroes::Point pressedAt{ 0, 0 };
             bool rightWasDown = false;
             while ( events.HandleEvents( true, true ) ) {
+                // The selected creature's figures move on (only the box is redrawn).
+                if ( preview.ready() && !slotAt( selected ).hero && slotAt( selected ).creature == preview.creature() && dragFrom < 0 && preview.draw( display, false ) )
+                    display.render( creatureBox );
                 const engine4heroes::Point mouse = events.getMouseCursorPos();
                 const uint32_t buttons = SDL_GetMouseState( nullptr, nullptr );
                 const bool down = ( buttons & SDL_BUTTON( SDL_BUTTON_LEFT ) ) != 0;
@@ -5678,12 +6673,31 @@ namespace Game
                 }
                 rightWasDown = rightDown;
                 okButton.drawOnState( events.isMouseLeftButtonPressedAndHeldInArea( okButton.area() ) );
+                // The Dismiss button follows the pointer (Highlighted / Pressed / Released).
+                if ( dismissArt.size() >= 4 && dismissState() >= 0 && dismissState() != shownDismissState ) {
+                    shownDismissState = dismissState();
+                    engine4heroes::Blit( dismissArt[static_cast<size_t>( shownDismissState )], display, dismissArea.x, dismissArea.y );
+                    display.render( dismissArea );
+                }
+                // Split mode's pointer over the rings.
+                {
+                    const bool wanted = splitMode && dragFrom < 0 && !splitCursorArt.empty() && SDL_GetMouseFocus() != nullptr && ( circles & mouse );
+                    if ( dragFrom >= 0 )
+                        splitCursorShown = false; // the drag has the pointer (its creature)
+                    else if ( wanted != splitCursorShown ) {
+                        splitCursorShown = wanted;
+                        if ( wanted )
+                            Cursor::Get().setCustomImage( splitCursorArt.front(), { splitCursorArt.front().width() / 2, splitCursorArt.front().height() / 2 } );
+                        else
+                            Cursor::Get().SetThemes( Cursor::POINTER, true );
+                    }
+                }
                 // The slot shown falls back to the hero's when its stack is gone.
                 const auto keepSelection = [&]() {
                     if ( !slotAt( selected ).empty() )
                         return;
                     for ( int32_t i = 0; i < 14; ++i )
-                        if ( slotAt( i ).hero )
+                        if ( slotAt( i ).hero || ( playingArmy && !slotAt( selected ).hero && slotAt( selected ).empty() && !slotAt( i ).empty() ) )
                             selected = i;
                 };
                 if ( events.MouseClickLeft( okButton.area() ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER )
@@ -5697,7 +6711,7 @@ namespace Game
                 // Dismiss: "Are you sure you want to dismiss these creatures?" (strings.text
                 // dismiss_creature.misc), then the stack is gone.
                 if ( !slotAt( selected ).hero && events.MouseClickLeft( dismissArea ) ) {
-                    if ( Game::askAdventureQuestion( "", "Are you sure you want to dismiss these creatures?" ) ) {
+                    if ( Game::confirmDismissCreatures() ) {
                         slotAt( selected ) = {};
                         keepSelection();
                     }
@@ -5777,9 +6791,11 @@ namespace Game
                     }
                 }
             }
+            if ( splitCursorShown )
+                Cursor::Get().SetThemes( Cursor::POINTER, true );
             selectedArmySlot = selected < 7 ? selected : 0;
             for ( size_t i = 0; i < army.size() && army[static_cast<size_t>( selectedArmySlot )].empty(); ++i )
-                if ( army[i].hero )
+                if ( army[i].hero || ( playingArmy && !army[i].empty() ) )
                     selectedArmySlot = static_cast<int32_t>( i );
             engine4heroes::Copy( snapshot, display );
             display.render();
@@ -5896,6 +6912,9 @@ namespace Game
             // A trailing "@slot<n>" shows army slot n (0 = the hero) in the info area.
             if ( const size_t slotAt = captureCorner.find( "@slot" ); slotAt != std::string::npos )
                 selectedArmySlot = std::atoi( captureCorner.c_str() + slotAt + 5 );
+            // "@listscroll<n>" scrolls the army list n rings down first.
+            if ( const size_t at = captureCorner.find( "@listscroll" ); at != std::string::npos )
+                armyListOffset = std::min( static_cast<size_t>( std::max( 0, std::atoi( captureCorner.c_str() + at + 11 ) ) ), armyListMaximumOffset() );
             drawArmyList( false ); // after a "walk:", with the movement it left
             drawArmyInfo( false );
             compose( 0 );
@@ -5928,7 +6947,7 @@ namespace Game
                     const auto icon = creatureIcons82.find( keyword );
                     Game::showSplitDialog( fillText( "Split %creatures", { { "creatures", creatureName( army[slot].creature, true ) } } ),
                                            icon == creatureIcons82.end() ? nullptr : &icon->second, army[slot].count, 0, display.width() / 2,
-                                           display.height() * 3 / 4, capturePath );
+                                           display.height() * 3 / 4, capturePath, creatureBoxPainter( army[slot].creature ) );
                 }
             }
             // "@army" captures the army screen, on the slot "@slot<n>" chose.
@@ -6031,8 +7050,6 @@ namespace Game
         auto lastFrame = std::chrono::steady_clock::now();
         auto nextFrame = lastFrame + frameInterval;
         auto lastRateCheck = lastFrame;
-        std::optional<AudioManager::MusicPause> endTurnMusicHold;
-        int endTurnChannel = -1;
         while ( events.HandleEvents( true, true ) ) {
             if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) )
                 return -1;
@@ -6180,8 +7197,10 @@ namespace Game
                 panTimeDebt -= panSeconds;
                 // The player taking the camera ends the follow for the rest of this walk (a plain
                 // click, which also starts a drag, does not).
-                if ( ( dragging && dragMoved ) || pan.step.x != 0 || pan.step.y != 0 )
+                if ( ( dragging && dragMoved ) || pan.step.x != 0 || pan.step.y != 0 ) {
                     heroCameraFollow = false;
+                    cameraGlide.active = false;
+                }
                 if ( dragging ) {
                     // The drag owns the camera; any coasting from before it stops dead.
                     panVelocityX = panVelocityY = 0.0;
@@ -6340,11 +7359,11 @@ namespace Game
                     sceneChanged = false;
                     redraw();
                     Cursor::Get().SetThemes( Cursor::POINTER, true );
-                    {
-                        const AudioManager::MusicPause musicPause;
-                        AudioManager::PlaySound( std::exchange( visitDialogSound, AudioId::NONE ) );
-                        dialog();
-                    }
+                    // Deliberate difference from the original (user decision, 2026-09-26): the
+                    // terrain music goes on under the dialog's sound. heroes4.exe holds it while
+                    // the dialog is open (FUN_007A41B0 / FUN_007A4620, ADVENTURE_MAP.md 43z).
+                    AudioManager::PlaySound( std::exchange( visitDialogSound, AudioId::NONE ) );
+                    dialog();
                     shownCursor = -2;
                     hoverTile = TileCoord{ -1, -1 };
                     hoverPath.clear();
@@ -6373,11 +7392,6 @@ namespace Game
                 continue;
             }
 
-            // The End Turn sting holds the music until it has played (heroes4.exe FUN_004B2930 plays it
-            // in the music's place and restores the music afterwards).
-            if ( endTurnMusicHold && ( endTurnChannel < 0 || !Mixer::isPlaying( endTurnChannel ) ) )
-                endTurnMusicHold.reset();
-
             // End Turn: its button or E (strings.text "end_turn.hot_keys"). A day passes for every
             // kingdom (startNewDay) and the date moves on. ❓ Not yet: the other players' turns and
             // the reminder about heroes that can still move (FUN_007C9160).
@@ -6404,7 +7418,43 @@ namespace Game
                  && ( ( endTurnButtonLoaded && events.MouseClickLeft( endTurnButton.hit ) ) || events.isKeyPressed( engine4heroes::Key::KEY_E ) ) ) {
                 // The Movement Reminder (heroes4.exe FUN_004B2930 / FUN_007C9160): while an army can
                 // still move, ask first.
-                if ( Configuration::instance().isMovementReminderEnabled() && heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].movement > 0 ) {
+                // FUN_004B2930 asks when an army has movement left and the first step of its route
+                // (FUN_00523220, 0 without one) fits in it. The engine asks the same of the planned
+                // route; without one, whether any step from the hero's tile fits - movement below
+                // the cheapest step (shown as "0") cannot take the hero anywhere.
+                // Whether an army at a tile with `left` points can take a step: its route's first
+                // one, or without a route any passable neighbour.
+                const auto armyCanMove = [&]( const int32_t level, const TileCoord & here, const int32_t left, const std::deque<TileCoord> * path ) {
+                    if ( left <= 0 || level < 0 || level >= static_cast<int32_t>( map.levels.size() ) )
+                        return false;
+                    if ( path != nullptr && !path->empty() )
+                        return stepCost( map, level, here, path->front() ) <= left;
+                    const int32_t size = map.levels[static_cast<size_t>( level )].size();
+                    for ( int32_t dRow = -1; dRow <= 1; ++dRow )
+                        for ( int32_t dCol = -1; dCol <= 1; ++dCol ) {
+                            const TileCoord to{ here.row + dRow, here.col + dCol };
+                            if ( ( dRow == 0 && dCol == 0 ) || to.row < 0 || to.col < 0 || to.row >= size || to.col >= size )
+                                continue;
+                            if ( isPassable( map, level, to.row, to.col, occupied ) && stepCost( map, level, here, to ) <= left )
+                                return true;
+                        }
+                    return false;
+                };
+                // Every army of the player: the played hero, and the others where they stand.
+                const auto heroCanStillMove = [&]() {
+                    if ( heroPlayer < kingdom.heroes.size()
+                         && armyCanMove( heroLevel, TileCoord{ heroRow, heroCol }, kingdom.heroes[heroPlayer].movement, &shownPath ) )
+                        return true;
+                    for ( const size_t index : ownHeroes ) {
+                        if ( !playingArmy && index == kingdom.activeHero )
+                            continue;
+                        const H4Map::Hero & hero = map.heroes[index];
+                        if ( armyCanMove( hero.level, TileCoord{ hero.row, hero.col }, kingdom.parked[index].movement, nullptr ) )
+                            return true;
+                    }
+                    return false;
+                };
+                if ( Configuration::instance().isMovementReminderEnabled() && heroCanStillMove() ) {
                     const bool endTurn = Game::confirmEndTurnWithMovementLeft( updateMenuBackground );
                     // The whole screen, not just the map: the dialog reaches onto the panel, and a
                     // strip of it stayed behind (user screenshot, 2026-09-25).
@@ -6421,8 +7471,8 @@ namespace Game
                 buildArrowScene( shownPath );
                 sceneChanged = true;
                 shownCursor = -2;
-                endTurnMusicHold.emplace();
-                endTurnChannel = AudioManager::PlaySound( AudioId::END_TURN );
+                // Deliberately silent: no "end_turn" music (user decision, 2026-09-26; heroes4.exe
+                // FUN_004B2930 plays it in the music's place). The terrain music just goes on.
                 drawMaterials( true );
                 // The hourglass tips over in the button's place, and the day scroll rolls up and
                 // comes back with the new date.
@@ -6499,9 +7549,105 @@ namespace Game
             if ( menuClick )
                 continue;
 
+            // The scrollbars' arrows show pressed while the button is held on them.
+            {
+                const auto heldOn = [&]( const engine4heroes::Rect & box ) {
+                    if ( box.width <= 0 || !events.isMouseLeftButtonPressed() )
+                        return 0;
+                    if ( events.isMouseLeftButtonPressedAndHeldInArea( { box.x - 4, box.y, box.width + 8, 50 } ) )
+                        return -1;
+                    if ( events.isMouseLeftButtonPressedAndHeldInArea( { box.x - 4, box.y + box.height - 56, box.width + 8, 56 } ) )
+                        return 1;
+                    return 0;
+                };
+                const int32_t armyHeld = armyListMaximumOffset() > 0 ? heldOn( armyScrollBox ) : 0;
+                if ( armyHeld != armyScrollHeld ) {
+                    armyScrollHeld = armyHeld;
+                    drawArmyList( true );
+                }
+                const int32_t townHeld = townListMaximumOffset > 0 ? heldOn( townScrollBox ) : 0;
+                if ( townHeld != townScrollHeld ) {
+                    townScrollHeld = townHeld;
+                    drawTownSelections( true );
+                }
+            }
+            if ( const size_t maximumOffset = armyListMaximumOffset(); maximumOffset > 0 ) {
+                const engine4heroes::Rect & column = adventureFrame.heroList;
+                int32_t step = 0;
+                if ( events.isMouseWheelUpInArea( column ) || events.MouseClickLeft( { armyScrollBox.x, armyScrollBox.y, armyScrollBox.width, 50 } ) )
+                    step = -1;
+                else if ( events.isMouseWheelDownInArea( column )
+                          || events.MouseClickLeft( { armyScrollBox.x, armyScrollBox.y + armyScrollBox.height - 56, armyScrollBox.width, 56 } ) )
+                    step = 1;
+                const size_t next = static_cast<size_t>( std::clamp<int64_t>( static_cast<int64_t>( armyListOffset ) + step, 0, static_cast<int64_t>( maximumOffset ) ) );
+                if ( step != 0 && next != armyListOffset ) {
+                    armyListOffset = next;
+                    drawArmyList( true );
+                    continue;
+                }
+            }
+            if ( townListMaximumOffset > 0 ) {
+                bool townListScrolled = false;
+                if ( events.isMouseWheelUpInArea( townListBox ) || events.MouseClickLeft( { townScrollBox.x, townScrollBox.y, townScrollBox.width, 50 } ) )
+                    townListScrolled = townSelectionScroll( -1 );
+                else if ( events.isMouseWheelDownInArea( townListBox ) || events.MouseClickLeft( { townScrollBox.x, townScrollBox.y + townScrollBox.height - 56, townScrollBox.width, 56 } ) )
+                    townListScrolled = townSelectionScroll( 1 );
+                if ( townListScrolled ) {
+                    drawTownSelections( true );
+                    continue;
+                }
+            }
+
             // The hero walks in the frame tick above; while it is on the move the map ignores new
-            // destinations, so a path is finished before another is taken.
-            if ( heroPhase != HeroPhase::Stand || !pendingPath.empty() )
+            // destinations, so a path is finished before another is taken. A walking hero is the
+            // selected army again (the engine moves it even while a town is selected).
+            if ( heroPhase != HeroPhase::Stand || !pendingPath.empty() ) {
+                if ( selectedTown >= 0 ) {
+                    selectedTown = -1;
+                    drawArmyList( true );
+                    drawTownSelections( true );
+                }
+                continue;
+            }
+
+            bool townSelectionClick = false;
+            for ( size_t slot = 0; slot < townSelectionHitRects.size(); ++slot ) {
+                const size_t choice = townListOffset + slot;
+                if ( choice >= townSelectionChoices.size() || !events.MouseClickLeft( townSelectionHitRects[slot] ) )
+                    continue;
+                const Town & town = towns[townSelectionChoices[choice]];
+                townSelectionClick = true;
+                // The first click selects the town (the highlight moves to it from the hero's ring)
+                // and brings the view to it; a click on the selected town opens its town screen.
+                if ( selectedTown != static_cast<int>( choice ) ) {
+                    selectedTown = static_cast<int>( choice );
+                    // The view glides there (glideCamera) instead of jumping.
+                    const engine4heroes::Point before = viewCenter;
+                    viewCenter = tileTopPixel( town.row, town.col );
+                    clampView();
+                    cameraGlide = { true, static_cast<double>( before.x ), static_cast<double>( before.y ), viewCenter, std::chrono::steady_clock::now() };
+                    viewCenter = before;
+                    drawArmyList( true );
+                    drawTownSelections( true );
+                    break;
+                }
+                Cursor::Get().SetThemes( Cursor::POINTER, true );
+                AudioManager::setAmbientSounds( {} );
+                Game::showTownScreen( town.faction, town.terrain, town.name );
+                updateAmbientSounds();
+                shownCursor = -2;
+                hoverTile = TileCoord{ -1, -1 };
+                hoverPath.clear();
+                drawFrame();
+                drawArmyList( false );
+                drawArmyInfo( false );
+                drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                redraw();
+                lastFrame = std::chrono::steady_clock::now();
+                nextFrame = lastFrame + frameInterval;
+                break;
+            }
+            if ( townSelectionClick )
                 continue;
 
             // The mini-map is driven entirely by the drag handler above (a press already centres
@@ -6511,33 +7657,64 @@ namespace Game
                 continue;
             }
 
-            // A click on the hero's ring in the army list selects it - the only army, so it just
-            // brings the view to it. The empty rings do nothing. A click when the view is
-            // already on it opens the army screen (showArmyScreen).
+            // A click on a hero's ring in the army list selects it and brings the view to it; a
+            // click on the selected one when the view is already on it opens the army screen
+            // (showArmyScreen). Selecting another of the player's heroes makes it the played one:
+            // the screen is rebuilt around it (kingdom.requestedHero, -7). The empty rings do
+            // nothing.
             {
                 const std::vector<engine4heroes::Rect> rings = ringRects();
+                const int active = activeRing();
                 bool ringClick = false;
                 for ( size_t i = 0; i < rings.size(); ++i ) {
                     if ( !events.MouseClickLeft( rings[i] ) )
                         continue;
                     ringClick = true;
-                    if ( i == 0 && viewLevel == heroLevel ) {
+                    const size_t k = armyListOffset + i;
+                    if ( static_cast<int>( k ) != active && k < ownHeroes.size() ) {
+                        kingdom.requestedHero = ownHeroes[k];
+                        savedViewCenter = viewCenter; // the view glides on from here
+                        return -7;
+                    }
+                    if ( static_cast<int>( k ) != active && k >= ownHeroes.size() && k < listCount ) {
+                        // An army without a hero becomes the played one, as a hero does.
+                        kingdom.requestedArmy = ownArmies[k - ownHeroes.size()];
+                        savedViewCenter = viewCenter;
+                        return -7;
+                    }
+                    if ( static_cast<int>( k ) == active && viewLevel == heroLevel ) {
                         // The first click brings the view to the army; one on the army the view is
                         // already on opens the army screen (FUN_0053EC10 -> FUN_004B63E0). 🟡 The
                         // original's "already selected" test is the engine's "already centred".
+                        // With a town selected, the click selects the army again first.
+                        const bool wasSelected = selectedTown < 0;
+                        if ( !wasSelected ) {
+                            selectedTown = -1;
+                            drawArmyList( true );
+                            drawTownSelections( true );
+                        }
+                        // The view glides to the hero (glideCamera), as it does to a town. A glide
+                        // already heading there counts as centred.
                         const engine4heroes::Point before = viewCenter;
                         viewCenter = tileTopPixel( heroRow, heroCol );
                         clampView();
-                        if ( viewCenter.x == before.x && viewCenter.y == before.y ) {
+                        const engine4heroes::Point target = viewCenter;
+                        viewCenter = before;
+                        const bool centred = target == before || ( cameraGlide.active && cameraGlide.to == target );
+                        if ( wasSelected && centred ) {
+                            cameraGlide.active = false;
+                            viewCenter = target;
                             showArmyScreen( {} );
                             drawFrame();
                             drawArmyList( false );
                             drawArmyInfo( false );
                             drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                            redraw();
                         }
-                        redraw();
+                        else if ( target != before && !( cameraGlide.active && cameraGlide.to == target ) )
+                            cameraGlide = { true, static_cast<double>( before.x ), static_cast<double>( before.y ), target, std::chrono::steady_clock::now() };
                     }
-                    else if ( i == 0 ) {
+                    else if ( static_cast<int>( k ) == active ) {
                         savedViewCenter = tileTopPixel( heroRow, heroCol );
                         return heroLevel; // the hero is on the other level: show that one
                     }
@@ -6743,6 +7920,21 @@ namespace Game
                     captureCorner = colon + 1;
                 }
             }
+            // Diagnostic capture "...@playarmy<n>": play the first hero's player's n-th army without a
+            // hero, as picking its ring would.
+            if ( const size_t at = captureCorner.find( "@playarmy" ); at != std::string::npos ) {
+                int32_t wanted = std::atoi( captureCorner.c_str() + at + 9 );
+                for ( size_t i = 0; i < map.armies.size(); ++i ) {
+                    const H4Map::ArmyStack & stack = map.armies[i];
+                    if ( stack.hasHero || stack.player != startingHero.player || stack.creatures.empty() || wanted-- > 0 )
+                        continue;
+                    kingdom.activeArmy = i;
+                    heroRow = stack.row;
+                    heroCol = stack.col;
+                    viewLevel = stack.level;
+                    break;
+                }
+            }
             std::optional<engine4heroes::Point> viewCenter;
             bool restart = false;
             while ( !restart && viewLevel >= 0 && viewLevel < static_cast<int32_t>( map.levels.size() ) ) {
@@ -6759,6 +7951,82 @@ namespace Game
                 }
                 if ( nextViewLevel == -6 )
                     continue;
+                if ( nextViewLevel == -7 ) {
+                    // Another of the player's heroes picked in the army list. The one played until
+                    // now stays where it walked to: its map hero and its army record move there,
+                    // which is where the screen draws and blocks the heroes it does not play. Its
+                    // state is parked and the new one's taken out.
+                    // An army without a hero (kingdom.requestedArmy) is handed over the same way:
+                    // its army record moves to where it stopped and its state waits in parkedArmies.
+                    const std::optional<size_t> nextHero = kingdom.requestedHero;
+                    const std::optional<size_t> nextArmy = kingdom.requestedArmy;
+                    kingdom.requestedHero.reset();
+                    kingdom.requestedArmy.reset();
+                    const bool armyNow = kingdom.activeArmy.has_value() && *kingdom.activeArmy < map.armies.size();
+                    const bool validHero = nextHero.has_value() && *nextHero < map.heroes.size() && ( armyNow || *nextHero != kingdom.activeHero );
+                    const bool validArmy = nextArmy.has_value() && *nextArmy < map.armies.size() && !( armyNow && *nextArmy == *kingdom.activeArmy );
+                    if ( !validHero && !validArmy )
+                        continue;
+                    // Park what was played.
+                    uint8_t player = 0;
+                    if ( armyNow ) {
+                        H4Map::ArmyStack & stack = map.armies[*kingdom.activeArmy];
+                        stack.row = heroRow;
+                        stack.col = heroCol;
+                        player = stack.player;
+                        if ( player < kingdom.heroes.size() )
+                            kingdom.parkedArmies[*kingdom.activeArmy] = kingdom.heroes[player];
+                    }
+                    else {
+                        H4Map::Hero & previous = map.heroes[kingdom.activeHero];
+                        for ( H4Map::ArmyStack & stack : map.armies )
+                            if ( stack.hasHero && stack.level == previous.level && stack.row == previous.row && stack.col == previous.col ) {
+                                stack.row = heroRow;
+                                stack.col = heroCol;
+                                break;
+                            }
+                        previous.row = heroRow;
+                        previous.col = heroCol;
+                        player = previous.player;
+                        if ( kingdom.parked.size() < map.heroes.size() )
+                            kingdom.parked.resize( map.heroes.size() );
+                        if ( player < kingdom.heroes.size() )
+                            kingdom.parked[kingdom.activeHero] = kingdom.heroes[player];
+                    }
+                    // Take out the chosen one.
+                    int32_t level = viewLevel;
+                    if ( validArmy ) {
+                        const H4Map::ArmyStack & stack = map.armies[*nextArmy];
+                        if ( stack.player < kingdom.heroes.size() ) {
+                            const auto parked = kingdom.parkedArmies.find( *nextArmy );
+                            kingdom.heroes[stack.player] = parked != kingdom.parkedArmies.end() ? parked->second : Kingdom::HeroState{};
+                        }
+                        kingdom.activeArmy = *nextArmy;
+                        heroRow = stack.row;
+                        heroCol = stack.col;
+                        level = stack.level;
+                    }
+                    else {
+                        const H4Map::Hero & chosen = map.heroes[*nextHero];
+                        if ( kingdom.parked.size() < map.heroes.size() )
+                            kingdom.parked.resize( map.heroes.size() );
+                        if ( chosen.player < kingdom.heroes.size() )
+                            kingdom.heroes[chosen.player] = kingdom.parked[*nextHero];
+                        kingdom.activeArmy.reset();
+                        kingdom.activeHero = *nextHero;
+                        heroRow = chosen.row;
+                        heroCol = chosen.col;
+                        level = chosen.level;
+                    }
+                    heroFacing = -1;
+                    // On the level shown, the view glides over; on the other, it opens on the army.
+                    if ( level == viewLevel )
+                        kingdom.glideToHero = true;
+                    else
+                        viewCenter.reset();
+                    viewLevel = level;
+                    continue;
+                }
                 viewLevel = nextViewLevel;
             }
             if ( !restart )

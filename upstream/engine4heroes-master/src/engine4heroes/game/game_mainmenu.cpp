@@ -2940,6 +2940,14 @@ namespace Game
         return showMessageDialog( "One or more of your armies can still move today.  Are you sure you want to end your turn?", true, false, true, updateBackground );
     }
 
+    bool confirmDismissCreatures()
+    {
+        // strings.text dismiss_creature.misc, asked by the army screen's Dismiss (FUN_005382E0:
+        // FUN_00844F60(text, 1, 0)) - the same t_basic_dialog question as the movement reminder,
+        // centred on the army screen rather than at the cursor.
+        return showMessageDialog( "Are you sure you want to dismiss these creatures?", true, false, true );
+    }
+
     bool confirmReturnToMainMenu( const std::function<void()> & updateBackground )
     {
         return showMessageDialog( "Are you sure you want to return to the Main Menu? Your current game will be lost.", true, false, true, updateBackground );
@@ -3052,7 +3060,7 @@ namespace Game
     }
 
     int32_t showSplitDialog( const std::string & title, const engine4heroes::Sprite * creature, const int32_t sourceCount, const int32_t destCount,
-                             const int32_t anchorX, const int32_t anchorY, const std::string & previewPath )
+                             const int32_t anchorX, const int32_t anchorY, const std::string & previewPath, const CreatureBoxPainter & paintBox )
     {
         auto & display = engine4heroes::Display::instance();
         auto & eventHandler = LocalEvent::Get();
@@ -3123,15 +3131,20 @@ namespace Game
             drawLayerFrame( getLayerFrame( ImageId::LAYERS_DIALOG_GENERIC ), { x, y, width, height }, display );
             if ( const engine4heroes::Sprite * background = layer( "background" ) )
                 engine4heroes::Blit( *background, display, x + background->x(), y + background->y() );
+            // The title in the large font (Prose Antique 26), as the original's.
+            // 🟡 Its font id in FUN_00872EF0 is not traced; matched to a screenshot of heroes4.exe.
             const engine4heroes::Rect titleArea = rectOf( "title" );
-            const engine4heroes::Text titleText{ title, { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY } };
+            const engine4heroes::Text titleText{ title, { engine4heroes::FontSize::LARGE, engine4heroes::FontColor::GRAY } };
             titleText.draw( x + titleArea.x + ( titleArea.width - titleText.width() ) / 2, y + titleArea.y + ( titleArea.height - titleText.height() ) / 2, display );
-            // Each box shows the creature. 🟡 The original puts its animated combat figure there
-            // (FUN_00604F10, record +0x44); the engine shows the 82 px portrait.
-            for ( const char * box : { "left_box", "right_box" } ) {
-                const engine4heroes::Rect area = rectOf( box );
+            // Each box shows the creature: its animated figures (FUN_00604F10's creature model
+            // window, through paintBox), or the 82 px portrait.
+            for ( int32_t i = 0; i < 2; ++i ) {
+                const engine4heroes::Rect local = rectOf( i == 0 ? "left_box" : "right_box" );
+                const engine4heroes::Rect area{ x + local.x, y + local.y, local.width, local.height };
+                if ( paintBox && paintBox( i, area, true ) )
+                    continue;
                 if ( creature != nullptr && !creature->empty() )
-                    engine4heroes::Blit( *creature, display, x + area.x + ( area.width - creature->width() ) / 2, y + area.y + ( area.height - creature->height() ) / 2 );
+                    engine4heroes::Blit( *creature, display, area.x + ( area.width - creature->width() ) / 2, area.y + ( area.height - creature->height() ) / 2 );
             }
             for ( const auto & [name, value] : { std::pair<const char *, int32_t>{ "source_number", total - dest }, { "dest_number", dest } } ) {
                 const engine4heroes::Rect area = rectOf( name );
@@ -3157,6 +3170,15 @@ namespace Game
         }
         bool draggingThumb = false;
         while ( eventHandler.HandleEvents( true, true ) ) {
+            // The figures move on: only a box whose picture changed is redrawn.
+            if ( paintBox ) {
+                for ( int32_t i = 0; i < 2; ++i ) {
+                    const engine4heroes::Rect local = rectOf( i == 0 ? "left_box" : "right_box" );
+                    const engine4heroes::Rect area{ x + local.x, y + local.y, local.width, local.height };
+                    if ( paintBox( i, area, false ) )
+                        display.render( area );
+                }
+            }
             bool changed = false;
             const engine4heroes::Point mouse = eventHandler.getMouseCursorPos();
             const bool leftDown = ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_LEFT ) ) != 0;

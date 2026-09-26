@@ -43,6 +43,8 @@ namespace Game
     bool confirmReturnToMainMenu( const std::function<void()> & updateBackground = {} );
     // The Movement Reminder: "One or more of your armies can still move today..." - true to end the turn.
     bool confirmEndTurnWithMovementLeft( const std::function<void()> & updateBackground = {} );
+    // The army screen's Dismiss: "Are you sure you want to dismiss these creatures?" - true to dismiss.
+    bool confirmDismissCreatures();
     bool confirmRestartGame( const std::function<void()> & updateBackground = {} );
     // An adventure-map message (heroes4.exe's t_basic_dialog) under a title, with what it gave:
     // materials as (material, amount) pairs in H4Map::Material order ids, then artifacts by their
@@ -74,8 +76,13 @@ namespace Game
     // sourceCount + destCount creatures between the two stacks, each keeping at least one. Its
     // bottom centre goes at the anchor (the cursor). Returns the right (destination) stack's count,
     // or -1 for Cancel. `previewPath` saves the screen with it and returns at once.
+    // `paintBox`, when given, draws the creature into box 0 (left) or 1 (right) at `area` (screen
+    // coordinates): with `force` always, else only when its picture moved on. It returns whether
+    // it drew; the dialog shows `creature` in a box it does not draw. Called every frame, so the
+    // figures animate.
+    using CreatureBoxPainter = std::function<bool( int32_t box, const engine4heroes::Rect & area, bool force )>;
     int32_t showSplitDialog( const std::string & title, const engine4heroes::Sprite * creature, int32_t sourceCount, int32_t destCount, int32_t anchorX,
-                             int32_t anchorY, const std::string & previewPath = {} );
+                             int32_t anchorY, const std::string & previewPath = {}, const CreatureBoxPainter & paintBox = {} );
     // Draws the hover help balloon (t_help_balloon) for the cursor at (mouseX, mouseY) and returns
     // the screen rectangle it covers, which the caller restores to take it away.
     engine4heroes::Rect drawHelpBalloon( const std::string & text, int32_t mouseX, int32_t mouseY );

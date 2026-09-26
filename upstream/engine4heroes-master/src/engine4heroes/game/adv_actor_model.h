@@ -102,6 +102,18 @@ namespace AdvActor
     // Cached by resource name ("adv_actor.bandit.h4d"). nullptr when missing or malformed.
     const Model * model( const std::string & resourceName );
 
+    // A creature's combat figure, "combat_actor.<name>.h4d" (COMBAT.md 3): an index of action
+    // groups like an adv_actor, in its own layout - a u16 file type and 8 more header bytes, eight
+    // 12-byte records (not traced), a u16 group count, then per group a u16-counted name, a u8
+    // frame rate, a flag byte and the eight facings' u16-counted actor_sequence names (empty:
+    // none). Only `groups` (and fileType) are filled. Group names follow heroes4.exe's combat
+    // action table at 0x00A5E990 (0 block, 1 cast_spell, 2 die, 3 fidget, 4 flinch, 5 melee,
+    // 6 melee_down, 7 melee_up, 8 postwalk, 9 prewalk, 10 walk, 11 full_walk, 12 ranged,
+    // 13 base_frame, 14 wait, 15 wait_and_base); the file itself names its groups
+    // ("base_frame" holds the "stand" sequences).
+    bool parseCombat( const std::vector<uint8_t> & data, Model & out, std::string & error );
+    const Model * combatModel( const std::string & resourceName );
+
     // Cached by sequence name as the actor file spells it ("bandit.wait.ne"); the resource read is
     // "actor_sequence.<name>.h4d". nullptr when missing or empty.
     const Sequence * sequence( const std::string & name );
@@ -109,6 +121,9 @@ namespace AdvActor
     // The adv_actor resource a creature id stands for, or "" when that creature has no art in the
     // archive (ids 74-83, which no archive has art for). The id is the one the .h4c stores in an army slot.
     std::string creatureResource( int32_t creatureId );
+
+    // Its combat_actor resource, or "" when the archive has none.
+    std::string creatureCombatResource( int32_t creatureId );
 
     // Frees every loaded actor, sequence and built model, the ring included. Every pointer these
     // functions returned dangles afterwards: call it only when nothing holds one - when the

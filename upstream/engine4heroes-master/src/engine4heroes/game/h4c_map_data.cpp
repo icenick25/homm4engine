@@ -2188,6 +2188,27 @@ namespace H4Map
             map.armies.push_back( std::move( stack ) );
         }
 
+        // Hand-placed stacks with amount 0 (SKILLS.md 6: most bundled maps store 0, very likely "roll
+        // the size at game start"): each such stack gets a count the way a random monster does -
+        // the creature's tier's default strength band, x0.8..x1.2 of the tier base, then ceil(2 x
+        // strength / (3 x value)). 🟡 The original's rule for them is not traced; this matches the
+        // random monsters' sizes. Hero escorts store real numbers and are left alone.
+        {
+            static constexpr int32_t defaultBand[4][2] = { { 248, 372 }, { 620, 930 }, { 1488, 2232 }, { 3968, 5952 } };
+            for ( ArmyStack & stack : map.armies ) {
+                for ( auto & [creature, count] : stack.creatures ) {
+                    if ( count != 0 )
+                        continue;
+                    GameRandom random{ mixSeed( map.gameSeed + static_cast<uint32_t>( stack.row ) * 7919u + static_cast<uint32_t>( stack.col ) * 31u + creature ) };
+                    const int32_t tier = std::clamp( AdvActor::creatureLevel( creature ), 1, 4 );
+                    const int32_t low = defaultBand[tier - 1][0], high = defaultBand[tier - 1][1];
+                    const int32_t strength = low + random.below( std::max( 1, high - low + 1 ) );
+                    const int32_t value = std::max( 1, AdvActor::creatureStrength( creature ) );
+                    count = static_cast<uint16_t>( std::max( 1, ( value * 3 - 1 + strength * 2 ) / ( value * 3 ) ) );
+                }
+            }
+        }
+
         // Random artifacts and random material piles. Neither placeholder carries any settings of
         // its own (both are plain decoration objects in the file): an artifact's *name* says which
         // class it rolls within - "artifacts.random artifact.Treasure|Minor|Major|Item", with the
