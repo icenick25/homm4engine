@@ -162,6 +162,10 @@ namespace H4Map
         // The editor's custom skills (H4HeroParser "has custom skills" + 36 bytes, one per skill id),
         // empty when the map leaves the class's own.
         std::vector<uint8_t> customSkills;
+        // Who the hero is: its table.heroes keyword, settled once at game start (the adventure
+        // screen's resolveHeroKeywords) so a random hero stays the same hero wherever it goes.
+        // Empty until then.
+        std::string keyword;
     };
 
     // A placed army stack: a wandering monster group, or the escort of a hero. Slots keep the
@@ -213,6 +217,24 @@ namespace H4Map
         int32_t stockDays{ 0 };
         // A town's own name from the map (H4CastleInfo); empty when the map leaves it to the game.
         std::string townName;
+        // A town's buildings (H4CastleInfo, heroes4.exe FUN_00417C10; TOWN_SCREEN.md 4a): bit N is
+        // t_town_building N. With custom buildings the map gives the built and the allowed mask;
+        // without, only whether the fort stands (everything allowed). Game::Town::initializeTowns
+        // adds the starting buildings once (townReady), and play changes them from there on.
+        bool townCustomBuildings{ false };
+        uint64_t townBuilt{ 0 };
+        uint64_t townAllowed{ ~uint64_t{ 0 } };
+        bool townReady{ false };
+        // In play: a building was bought here today (one a day), and each dwelling's creatures
+        // ready to recruit in 1/700ths of a creature (t_town +0x120 / +0x130, TOWN_SCREEN.md 4e).
+        bool townBuiltToday{ false };
+        std::array<int32_t, 8> townPopulation{};
+        // The town's garrison (t_town +0x54, TOWN_SCREEN.md 4h): seven (creature id, count) slots,
+        // id -1 when empty. Filled from `guards` at set-up; recruits land here. A slot whose id is
+        // TOWN_GARRISON_HERO holds a garrisoned hero, its count the hero's MapData::heroes index;
+        // any number of heroes fit. A hero is off the map (level -1) while it is in there.
+        std::array<std::pair<int32_t, int32_t>, 7> townGarrison{ { { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 } } };
+        static constexpr int32_t TOWN_GARRISON_HERO = -2;
 
         // H4LinkageObject, carried by the random placeholders: what the roll is tied to. Either
         // "player" with `linkPlayer` set, "town" with `linkTown` naming another town, or empty.

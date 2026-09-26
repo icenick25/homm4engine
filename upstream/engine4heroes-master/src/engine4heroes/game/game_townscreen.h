@@ -21,20 +21,18 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <string>
 #include <vector>
 
+#include "h4c_map_data.h"
 #include "image.h"
-
-namespace H4Map
-{
-    struct MapData;
-}
 
 // The town screen (TOWN_SCREEN.md). Stage 2 (2026-09-24, user request): the panel's named pieces
 // with working button states, the town's name, and every menu the original has - the town menu
-// scroll, hot keys, and each building dialog as a shell (its art, buttons that react, closing) -
-// with no game logic behind them yet. No buildings are drawn yet.
+// scroll, hot keys, and each building dialog as a shell (its art, buttons that react, closing).
+// Stage 3 (2026-09-26): the town's buildings are drawn and clickable, and Purchase Building works
+// (Game::Town has the rules). The other dialogs are still shells.
 namespace Game
 {
     // The six factions, spelled the way every "layers.town.*" resource spells them.
@@ -69,15 +67,64 @@ namespace Game
     // names every time the map is opened (TOWN_SCREEN.md 1a).
     void assignTownNames( H4Map::MapData & map );
 
+    // The town being looked at in play: its map object (buildings, creatures), the looking player's
+    // materials (paid from when building) and that player's colour (0..5). Without a town the
+    // screen shows a sandbox town with its starting buildings and plenty of materials (the main
+    // menu's test buttons).
+    // One slot of the army visiting the town (the hero standing at its gate): the hero itself, or a
+    // creature stack (creature id as AdvActor::creatureKeyword) - empty when neither.
+    struct TownArmySlot
+    {
+        bool hero{ false };
+        int32_t creature{ -1 };
+        int32_t count{ 0 };
+        int32_t heroIndex{ -1 }; // the hero's MapData::heroes index
+        bool empty() const
+        {
+            return !hero && ( creature < 0 || count <= 0 );
+        }
+    };
+    using TownArmy = std::array<TownArmySlot, 7>;
+
+    struct TownContext
+    {
+        H4Map::PlacedObject * town{ nullptr };
+        std::array<int32_t, H4Map::MATERIAL_COUNT> * materials{ nullptr };
+        int32_t viewer{ -1 };
+        // The army at the gate, edited in place by moving stacks between it and the garrison (heroes
+        // included); null when there is no room for one. Empty when nobody stands there: what is
+        // moved into it forms a new army at the gate. `visitorsOwned`: it belongs to the looking
+        // player (heroes4.exe lets only the owner's heroes change rows). `visitorsMustRemain`: it is
+        // the player's last army on the map, so it keeps at least one stack.
+        TownArmy * visitors{ nullptr };
+        bool visitorsOwned{ true };
+        bool visitorsMustRemain{ false };
+        // The 52 px portrait of a hero (by MapData::heroes index).
+        std::function<const engine4heroes::Sprite *( int32_t heroIndex )> heroPortrait;
+    };
+
     // Opens the town screen for that faction and returns when the player leaves it (the panel's
     // OK button or Escape). `terrain` picks the backdrop ("grass", "dirt", "snow", ... - see
     // townBackdropTerrain; an unknown name falls back to grass) and `name` is the town's own name
     // from the map, shown on the title scroll (the faction's town name when empty).
-    void showTownScreen( const std::string & faction, const std::string & terrain = "grass", const std::string & name = {} );
+    void showTownScreen( const std::string & faction, const std::string & terrain = "grass", const std::string & name = {}, const TownContext & context = {} );
 
     // Paints the town screen's art onto any surface, which is what showTownScreen draws with. Kept
     // separate so the "--shot-town" diagnostic can render it headlessly, without a window.
-    void renderTownScreen( engine4heroes::Image & output, const std::string & faction, const std::string & terrain, const std::string & name = {} );
+    // `built` is the town's built mask (Game::Town bits); the buildings drawn are those it shows.
+    void renderTownScreen( engine4heroes::Image & output, const std::string & faction, const std::string & terrain, const std::string & name = {},
+                           uint64_t built = 0 );
+
+    // A built mask for the diagnostics: "start" (the starting buildings of an owned town with a
+    // fort), "all" (every building, one dwelling of each pair) or a hex mask.
+    uint64_t sampleTownBuildings( const std::string & faction, const std::string & which );
+
+    // Runs the garrison / visiting army moves on sample armies and prints them (--check-town-moves).
+    bool checkTownMoves();
+
+    // The Purchase Building dialog over `output`, for a town of that faction with these buildings
+    // and materials (the "--shot-town-dialog" diagnostic's purchase_building).
+    void renderBuyBuildingDialog( engine4heroes::Image & output, const std::string & faction, uint64_t built, const std::array<int32_t, H4Map::MATERIAL_COUNT> & materials );
 
     // The town's dialogs by action, in the town menu's order. `renderTownDialog` paints one over
     // whatever `output` holds, as the town screen opens it (for the "--shot-town-dialog"

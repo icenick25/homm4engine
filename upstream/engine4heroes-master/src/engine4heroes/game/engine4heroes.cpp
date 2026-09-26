@@ -79,6 +79,7 @@
 #include "game_assets.h"
 #include "game_hotkeys.h"
 #include "game_mainmenu.h"
+#include "game_town.h"
 #include "game_townscreen.h"
 #include "adv_actor_model.h"
 #include "adv_object_model.h"
@@ -1314,9 +1315,10 @@ int main( int argc, char ** argv )
             }
             return EXIT_SUCCESS;
         }
-        if ( argc == 6 && std::string( argv[1] ) == "--shot-town" ) {
-            // <faction> <terrain> <width> <out.bmp>: renders the town screen exactly as the game
-            // draws it (backdrop + panel, region markers filtered out) onto an off-screen canvas.
+        if ( ( argc == 6 || argc == 7 ) && std::string( argv[1] ) == "--shot-town" ) {
+            // <faction> <terrain> <width> <out.bmp> [start|all|<hex mask>]: renders the town screen
+            // exactly as the game draws it (backdrop, buildings, panel, region markers filtered out)
+            // onto an off-screen canvas; the buildings are the starting ones unless given.
             if ( !Assets::initializeResources() ) {
                 std::cerr << "Unable to initialize game resources." << std::endl;
                 return EXIT_FAILURE;
@@ -1324,7 +1326,7 @@ int main( int argc, char ** argv )
             // The three screen sizes the town panel is drawn for: 800x600, 1024x768, 1280x1024.
             const int32_t width = std::atoi( argv[4] );
             engine4heroes::Image canvas( width, width == 1280 ? 1024 : width * 3 / 4 );
-            Game::renderTownScreen( canvas, argv[2], argv[3] );
+            Game::renderTownScreen( canvas, argv[2], argv[3], {}, Game::sampleTownBuildings( argv[2], argc == 7 ? argv[6] : "start" ) );
             engine4heroes::save( canvas, argv[5] );
             return EXIT_SUCCESS;
         }
@@ -1349,6 +1351,60 @@ int main( int argc, char ** argv )
             }
             return EXIT_SUCCESS;
         }
+        if ( argc == 2 && std::string( argv[1] ) == "--check-town-moves" ) {
+            // The garrison / visiting army moves (TOWN_SCREEN.md 4h) on sample armies.
+            return Game::checkTownMoves() ? EXIT_SUCCESS : EXIT_FAILURE;
+        }
+        if ( argc == 3 && std::string( argv[1] ) == "--town-buildings" ) {
+            // <map.h4c>: every town's buildings once the game has set them up (Game::Town::
+            // initializeTowns, TOWN_SCREEN.md 4a) - built, and the allowed ones not built - by name.
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            H4Map::MapData map = H4Map::parseFullMap( argv[2] );
+            std::vector<std::string> placedAs;
+            for ( const H4Map::PlacedObject & object : map.objects )
+                placedAs.push_back( object.name );
+            Game::assignTownNames( map );
+            Game::Town::initializeTowns( map );
+            for ( size_t i = 0; i < map.objects.size(); ++i ) {
+                const H4Map::PlacedObject & object = map.objects[i];
+                if ( !object.townReady )
+                    continue;
+                const int32_t faction = Game::Town::factionIndex( Game::townFaction( object.name ) );
+                // The model the town shows (Town::refreshModel, by its tier), and the map's own.
+                std::cout << object.name << ( placedAs[i] != object.name ? " (placed as " + placedAs[i] + ")" : std::string() ) << " \"" << object.townName
+                          << "\" at " << object.row + 1 << "," << object.col + 1 << " level " << object.level << " owner " << static_cast<int>( object.owner )
+                          << ( object.townCustomBuildings ? " custom" : "" ) << "\n  built:";
+                for ( int32_t b = 0; b < Game::Town::BUILDING_COUNT; ++b )
+                    if ( ( object.townBuilt & Game::Town::bit( b ) ) != 0 ) {
+                        const Game::Town::BuildingInfo * info = Game::Town::buildingInfo( faction, b );
+                        std::cout << " [" << ( info != nullptr ? info->name : std::to_string( b ) ) << "]";
+                    }
+                std::cout << "\n  banned:";
+                for ( int32_t b = 0; b < Game::Town::BUILDING_COUNT; ++b )
+                    if ( Game::Town::factionHas( faction, b ) && ( object.townAllowed & Game::Town::bit( b ) ) == 0 ) {
+                        const Game::Town::BuildingInfo * info = Game::Town::buildingInfo( faction, b );
+                        std::cout << " [" << ( info != nullptr ? info->name : std::to_string( b ) ) << "]";
+                    }
+                // Not banned itself, but out of reach: a prerequisite banned, or ruled out by what is
+                // built (FUN_00894B10 deep - the buy dialog greys these too).
+                std::cout << "\n  out of reach:";
+                for ( int32_t b = 0; b < Game::Town::BUILDING_COUNT; ++b )
+                    if ( Game::Town::factionHas( faction, b ) && ( object.townBuilt & Game::Town::bit( b ) ) == 0 && ( object.townAllowed & Game::Town::bit( b ) ) != 0
+                         && !Game::Town::canStillBuild( faction, object.townBuilt, object.townAllowed, b ) ) {
+                        const Game::Town::BuildingInfo * info = Game::Town::buildingInfo( faction, b );
+                        std::cout << " [" << ( info != nullptr ? info->name : std::to_string( b ) ) << "]";
+                    }
+                std::cout << "\n  creatures:";
+                for ( int32_t b = Game::Town::DWELLING_FIRST; b <= Game::Town::DWELLING_LAST; ++b )
+                    if ( Game::Town::available( object, b ) > 0 )
+                        std::cout << " " << Game::Town::available( object, b ) << " " << Game::Town::dwellingCreature( faction, b );
+                std::cout << std::endl;
+            }
+            return EXIT_SUCCESS;
+        }
         if ( argc == 6 && std::string( argv[1] ) == "--shot-town-dialog" ) {
             // <faction> <action|all> <width> <out prefix>: the town screen with one of its dialogs
             // open on top, as the town menu opens it (game_townscreen; TOWN_SCREEN.md 7) - "all"
@@ -1362,7 +1418,7 @@ int main( int argc, char ** argv )
             const std::vector<std::string> actions = which == "all" ? Game::townDialogActions() : std::vector<std::string>{ which };
             for ( const std::string & action : actions ) {
                 engine4heroes::Image canvas( width, width == 1280 ? 1024 : width * 3 / 4 );
-                Game::renderTownScreen( canvas, argv[2], "grass" );
+                Game::renderTownScreen( canvas, argv[2], "grass", {}, Game::sampleTownBuildings( argv[2], "start" ) );
                 if ( !Game::renderTownDialog( canvas, argv[2], action ) ) {
                     std::cout << action << ": no dialog art" << std::endl;
                     continue;

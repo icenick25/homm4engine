@@ -1,0 +1,843 @@
+/***************************************************************************
+ *   engine4heroes: https://github.com/ihhub/engine4heroes                 *
+ *   Copyright (C) 2026                                                    *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU General Public License as published by  *
+ *   the Free Software Foundation; either version 2 of the License, or     *
+ *   (at your option) any later version.                                   *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU General Public License     *
+ *   along with this program; if not, write to the                         *
+ *   Free Software Foundation, Inc.,                                       *
+ *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
+ ***************************************************************************/
+
+#include "game_town.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <optional>
+#include <map>
+
+#include "adv_actor_model.h"
+#include "game_assets.h"
+#include "game_townscreen.h"
+
+namespace
+{
+    using namespace Game::Town;
+
+    std::string lowerCase( std::string text )
+    {
+        std::transform( text.begin(), text.end(), text.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+        return text;
+    }
+
+    struct Keyword
+    {
+        int32_t building;
+        const char * keyword;
+    };
+
+    // heroes4.exe's keyword table at 0x0097DCF8 (TOWN_SCREEN.md 4a): the twelve every faction
+    // shares, then each faction's own, in t_town_type order.
+    constexpr std::array<Keyword, 12> commonKeywords{ { { 0x00, "village hall" },
+                                                        { 0x01, "town hall" },
+                                                        { 0x02, "city hall" },
+                                                        { 0x03, "fort" },
+                                                        { 0x04, "citadel" },
+                                                        { 0x05, "castle" },
+                                                        { 0x06, "shipyard" },
+                                                        { 0x07, "caravan" },
+                                                        { 0x08, "prison" },
+                                                        { 0x09, "tavern" },
+                                                        { 0x0A, "blacksmith" },
+                                                        { 0x0B, "grail" } } };
+
+    const std::vector<Keyword> & factionKeywords( const int32_t faction )
+    {
+        static const std::array<std::vector<Keyword>, 6> keywords{ {
+            // life
+            { { 0x0C, "squire guild" },
+              { 0x0D, "archery range" },
+              { 0x0E, "guardhouse" },
+              { 0x0F, "ballista works" },
+              { 0x10, "barracks" },
+              { 0x11, "monastary" },
+              { 0x12, "knight chapter" },
+              { 0x13, "altar of light" },
+              { 0x19, "nature library" },
+              { 0x1A, "order library" },
+              { 0x1B, "seminary" },
+              { 0x1C, "stables" },
+              { 0x1D, "abbey" } },
+            // order
+            { { 0x0C, "dwarven mines" },
+              { 0x0D, "halfling burrow" },
+              { 0x0E, "golem factory" },
+              { 0x0F, "mage tower" },
+              { 0x10, "golden pavilion" },
+              { 0x11, "altar of wishes" },
+              { 0x12, "dragon factory" },
+              { 0x13, "cloud castle" },
+              { 0x19, "life library" },
+              { 0x1A, "death library" },
+              { 0x1E, "university" },
+              { 0x1F, "treasury" } },
+            // death
+            { { 0x0C, "cemetery" },
+              { 0x0D, "torture chamber" },
+              { 0x0E, "barrow mound" },
+              { 0x0F, "kennels" },
+              { 0x10, "mansion" },
+              { 0x11, "spawn pit" },
+              { 0x12, "dragon graveyard" },
+              { 0x13, "temple of the damned" },
+              { 0x19, "order library" },
+              { 0x1A, "chaos library" },
+              { 0x20, "skeleton transformer" },
+              { 0x21, "necromancy amplifier" } },
+            // chaos
+            { { 0x0C, "bandit gen" },
+              { 0x0D, "orc camp" },
+              { 0x0E, "statuary garden" },
+              { 0x0F, "labyrinth" },
+              { 0x10, "nightmare" },
+              { 0x11, "lava tube" },
+              { 0x12, "hydra pond" },
+              { 0x13, "dragon cave" },
+              { 0x19, "death library" },
+              { 0x1A, "nature library" },
+              { 0x22, "academy" },
+              { 0x23, "training grounds" },
+              { 0x24, "mana vortex" } },
+            // nature
+            { { 0x0C, "wolf den" },
+              { 0x0D, "fae trees" },
+              { 0x0E, "tiger den" },
+              { 0x0F, "homestead" },
+              { 0x10, "griffin cliffs" },
+              { 0x11, "unicorn glade" },
+              { 0x12, "funeral pyre" },
+              { 0x13, "magic forest" },
+              { 0x19, "chaos library" },
+              { 0x1A, "life library" },
+              { 0x25, "creature portal" },
+              { 0x26, "rainbow" },
+              { 0x27, "grove" } },
+            // might
+            { { 0x0C, "berserker" },
+              { 0x0D, "centaur stables" },
+              { 0x0E, "nomad camp" },
+              { 0x0F, "harpy nest" },
+              { 0x10, "ogre fort" },
+              { 0x11, "cyclops cave" },
+              { 0x12, "cliff nest" },
+              { 0x13, "behemoth crag" },
+              { 0x23, "training grounds" },
+              { 0x28, "breeding pit" },
+              { 0x29, "magic dampener" },
+              { 0x2A, "arena" } },
+        } };
+        return keywords[static_cast<size_t>( faction )];
+    }
+
+    bool validFaction( const int32_t faction )
+    {
+        return faction >= 0 && faction < 6;
+    }
+
+    bool validBuilding( const int32_t building )
+    {
+        return building >= 0 && building < BUILDING_COUNT;
+    }
+
+    // The keyword a faction's building is filed under, or nullptr.
+    const char * keywordOf( const int32_t faction, const int32_t building )
+    {
+        for ( const Keyword & k : commonKeywords )
+            if ( k.building == building )
+                return k.keyword;
+        if ( building >= MAGE_GUILD_1 && building <= MAGE_GUILD_5 && faction != 5 ) {
+            static constexpr std::array<const char *, 5> guilds{ "mage guild 1", "mage guild 2", "mage guild 3", "mage guild 4", "mage guild 5" };
+            return guilds[static_cast<size_t>( building - MAGE_GUILD_1 )];
+        }
+        for ( const Keyword & k : factionKeywords( faction ) )
+            if ( k.building == building )
+                return k.keyword;
+        return nullptr;
+    }
+
+    // table.buildings.h4d (TOWN_SCREEN.md 4b): tab-separated rows [keyword, name, 7 costs, help], a
+    // block per faction headed by a row with an empty keyword and the faction in column 2, in
+    // t_town_type order. heroes4.exe FUN_0059FBE0 files each row under the faction's building with
+    // that keyword.
+    const std::array<std::array<BuildingInfo, BUILDING_COUNT>, 6> & buildingTable()
+    {
+        static const std::array<std::array<BuildingInfo, BUILDING_COUNT>, 6> table = []() {
+            std::array<std::array<BuildingInfo, BUILDING_COUNT>, 6> result{};
+            const std::vector<uint8_t> data = Assets::getRawResource( "table.buildings.h4d" );
+            size_t at = 4;
+            const auto u16 = [&data, &at]() {
+                if ( at + 2 > data.size() )
+                    return 0;
+                const int value = data[at] | ( data[at + 1] << 8 );
+                at += 2;
+                return value;
+            };
+            const uint32_t rows = data.size() >= 4 ? ( data[0] | ( data[1] << 8 ) | ( data[2] << 16 ) | ( static_cast<uint32_t>( data[3] ) << 24 ) ) : 0;
+            int32_t faction = -1;
+            for ( uint32_t row = 0; row < rows && at < data.size(); ++row ) {
+                const int columns = u16();
+                std::vector<std::string> cells;
+                for ( int column = 0; column < columns; ++column ) {
+                    const int length = u16();
+                    if ( at + static_cast<size_t>( length ) > data.size() )
+                        break;
+                    cells.emplace_back( reinterpret_cast<const char *>( data.data() + at ), static_cast<size_t>( length ) );
+                    at += static_cast<size_t>( length );
+                }
+                if ( row == 0 || cells.size() < 2 )
+                    continue; // the column headings, blank separators
+                if ( cells[0].empty() ) {
+                    if ( !cells[1].empty() )
+                        ++faction; // "Life Town", "Order", ...
+                    continue;
+                }
+                if ( !validFaction( faction ) )
+                    continue;
+                const std::string keyword = lowerCase( cells[0] );
+                for ( int32_t building = 0; building < BUILDING_COUNT; ++building ) {
+                    const char * own = keywordOf( faction, building );
+                    if ( own == nullptr || keyword != own )
+                        continue;
+                    BuildingInfo & info = result[static_cast<size_t>( faction )][static_cast<size_t>( building )];
+                    info.keyword = keyword;
+                    info.name = cells[1];
+                    while ( !info.name.empty() && info.name.back() == ' ' )
+                        info.name.pop_back(); // "Halfling Burrow "
+                    for ( size_t m = 0; m < info.cost.size(); ++m )
+                        info.cost[m] = cells.size() > 2 + m ? std::atoi( cells[2 + m].c_str() ) : 0;
+                    info.help = cells.size() > 9 ? cells[9] : std::string{};
+                    break;
+                }
+            }
+            return result;
+        }();
+        return table;
+    }
+
+    // The prerequisites (TOWN_SCREEN.md 4c), read out of heroes4.exe's requirement trees by
+    // emulating FUN_008934B0. Every tree is an AND of terms; a term is "x built", "x not built"
+    // (the partner dwelling of the same level) or "x or y built". Written as "<building>:<terms>"
+    // with hex ids, terms comma-separated: "3" built, "!F" not built, "C|D" either.
+    struct Term
+    {
+        int32_t a{ -1 };
+        int32_t b{ -1 }; // with a: a or b
+        bool negate{ false };
+    };
+    using Tree = std::vector<Term>;
+
+    constexpr const char * commonRequirements = "1:0;2:1;3:0;4:3;5:4;6:3;7:3;9:0;A:0;C:3;D:3;14:0;15:14;16:15;17:16;18:17;19:14;1A:14";
+    constexpr std::array<const char *, 6> factionRequirements{
+        // life
+        "E:3,9,C|D,!F;F:3,D,!E;10:3,A,E|F,!11;11:3,1D,E|F,!10;12:3,1C,A,10|11,!13;13:3,1B,10|11,!12;1B:1D;1C:0;1D:3",
+        // order
+        "E:3,14,C|D,!F;F:3,14,C|D,!E;10:3,1F,E|F,!11;11:3,19,E|F,!10;12:3,A,1E,10|11,!13;13:5,10|11,!12;1E:3;1F:1,3",
+        // death
+        "E:3,20,C|D,!F;F:3,D,!E;10:3,9,E|F,!11;11:3,14,E|F,!10;12:3,21,10|11,!13;13:3,1A,10|11,!12;20:C;21:3,14",
+        // chaos
+        "E:3,14,C|D,!F;F:3,23,C|D,!E;10:3,7,E|F,!11;11:3,A,E|F,!10;12:3,1A,10|11,!13;13:3,19,10|11,!12;22:3;23:3;24:15",
+        // nature
+        "E:3,27,C|D,!F;F:3,A,C|D,!E;10:3,4,E|F,!11;11:3,26,E|F,!10;12:3,25,10|11,!13;13:3,19,10|11,!12;25:14,10|11;26:0;27:0",
+        // might
+        "E:3,7,C|D,!F;F:3,4,C|D,!E;10:3,9,E|F,!11;11:3,23,E|F,!10;12:5,10|11,!13;13:3,2A,A,10|11,!12;23:0;28:10|11;29:3;2A:3",
+    };
+
+    void parseRequirements( const char * text, std::array<std::optional<Tree>, BUILDING_COUNT> & trees )
+    {
+        const std::string spec( text );
+        size_t at = 0;
+        while ( at < spec.size() ) {
+            const size_t end = std::min( spec.find( ';', at ), spec.size() );
+            const std::string entry = spec.substr( at, end - at );
+            at = end + 1;
+            const size_t colon = entry.find( ':' );
+            if ( colon == std::string::npos )
+                continue;
+            const int32_t building = static_cast<int32_t>( std::stol( entry.substr( 0, colon ), nullptr, 16 ) );
+            Tree tree;
+            size_t t = colon + 1;
+            while ( t < entry.size() ) {
+                const size_t termEnd = std::min( entry.find( ',', t ), entry.size() );
+                std::string term = entry.substr( t, termEnd - t );
+                t = termEnd + 1;
+                Term parsed;
+                if ( !term.empty() && term[0] == '!' ) {
+                    parsed.negate = true;
+                    term = term.substr( 1 );
+                }
+                const size_t bar = term.find( '|' );
+                parsed.a = static_cast<int32_t>( std::stol( term.substr( 0, bar ), nullptr, 16 ) );
+                if ( bar != std::string::npos )
+                    parsed.b = static_cast<int32_t>( std::stol( term.substr( bar + 1 ), nullptr, 16 ) );
+                tree.push_back( parsed );
+            }
+            if ( validBuilding( building ) )
+                trees[static_cast<size_t>( building )] = std::move( tree );
+        }
+    }
+
+    // DAT_00ACFBE0[faction][building]: no entry means no prerequisites (village hall has an empty
+    // tree, "nothing").
+    const std::array<std::optional<Tree>, BUILDING_COUNT> & requirementTrees( const int32_t faction )
+    {
+        static const std::array<std::array<std::optional<Tree>, BUILDING_COUNT>, 6> trees = []() {
+            std::array<std::array<std::optional<Tree>, BUILDING_COUNT>, 6> result{};
+            for ( size_t f = 0; f < result.size(); ++f ) {
+                parseRequirements( commonRequirements, result[f] );
+                parseRequirements( factionRequirements[f], result[f] );
+            }
+            return result;
+        }();
+        return trees[static_cast<size_t>( faction )];
+    }
+
+    bool termMet( const Term & term, const Mask built )
+    {
+        const bool a = ( built & bit( term.a ) ) != 0;
+        if ( term.negate )
+            return !a;
+        return a || ( term.b >= 0 && ( built & bit( term.b ) ) != 0 );
+    }
+
+    // H4Map object owner: 0..5 a player, 6 neutral.
+    bool owned( const H4Map::PlacedObject & town )
+    {
+        return town.owner < 6;
+    }
+
+    // Creature growth per week from table.creatures.h4d's Weekly Growth, by lower-cased keyword.
+    int32_t weeklyGrowth( const std::string & creature )
+    {
+        const CreatureInfo * info = creatureInfo( creature );
+        return info != nullptr ? info->growth : 0;
+    }
+
+    // A dwelling's weekly growth in 1/700ths of a creature (FUN_00898310): the creature's Weekly
+    // Growth, +50% with the breeding pens. ❓ Not yet: the governor's Nobility and the Might grail
+    // (+100% here, +25% in its owner's other Strongholds) - no governors or grails in play yet.
+    int32_t weeklyGrowthUnits( const H4Map::PlacedObject & town, const int32_t faction, const int32_t building )
+    {
+        const char * creature = dwellingCreature( faction, building );
+        if ( creature == nullptr || *creature == '\0' )
+            return 0;
+        int32_t percent = 0;
+        if ( ( town.townBuilt & bit( BREEDING_PIT ) ) != 0 )
+            percent += 50;
+        return ( 100 + percent ) * weeklyGrowth( creature ) * 700 / 100;
+    }
+
+    std::string joinNames( const std::vector<std::string> & names, const char * last )
+    {
+        std::string text;
+        for ( size_t i = 0; i < names.size(); ++i ) {
+            if ( i > 0 )
+                text += i + 1 == names.size() ? last : ", ";
+            text += names[i];
+        }
+        return text;
+    }
+}
+
+namespace Game::Town
+{
+    int32_t factionIndex( const std::string & faction )
+    {
+        static constexpr std::array<const char *, 6> order{ "life", "order", "death", "chaos", "nature", "might" };
+        for ( size_t i = 0; i < order.size(); ++i )
+            if ( faction == order[i] )
+                return static_cast<int32_t>( i );
+        return -1;
+    }
+
+    const BuildingInfo * buildingInfo( const int32_t faction, const int32_t building )
+    {
+        if ( !validFaction( faction ) || !validBuilding( building ) )
+            return nullptr;
+        const BuildingInfo & info = buildingTable()[static_cast<size_t>( faction )][static_cast<size_t>( building )];
+        return info.keyword.empty() ? nullptr : &info;
+    }
+
+    bool factionHas( const int32_t faction, const int32_t building )
+    {
+        // DAT_00ACFBB0, from the emulated FUN_008934B0 (TOWN_SCREEN.md 4c).
+        static constexpr std::array<Mask, 6> has{ 0x000000003FFFF6FFull, 0x00000000C7FFF6FFull, 0x0000000307FFF6FFull,
+                                                  0x0000001C07FFF6FFull, 0x000000E007FFF6FFull, 0x00000708000FF6FFull };
+        return validFaction( faction ) && validBuilding( building ) && ( has[static_cast<size_t>( faction )] & bit( building ) ) != 0;
+    }
+
+    const char * dwellingCreature( const int32_t faction, const int32_t building )
+    {
+        static constexpr std::array<std::array<const char *, 8>, 6> creatures{ {
+            { "squire", "crossbowman", "pikeman", "ballista", "crusader", "monk", "champion", "archangel" },
+            { "dwarf", "halfling", "gold golem", "mage", "naga", "genie", "dragon golem", "titan" },
+            { "skeleton", "imp", "ghost", "cerberus", "vampire", "venom spawn", "bone dragon", "archdevil" },
+            { "bandit", "orc", "medusa", "minotaur", "nightmare", "efreet", "hydra", "black dragon" },
+            { "wolf", "sprite", "white tiger", "elf", "griffin", "unicorn", "phoenix", "faerie dragon" },
+            { "berserker", "centaur", "nomad", "harpy", "ogre mage", "cyclops", "thunderbird", "behemoth" },
+        } };
+        if ( !validFaction( faction ) || building < DWELLING_FIRST || building > DWELLING_LAST )
+            return "";
+        return creatures[static_cast<size_t>( faction )][static_cast<size_t>( building - DWELLING_FIRST )];
+    }
+
+    Mask hiddenBy( const int32_t building )
+    {
+        // The pairs at 0x00A85D08, closed transitively as FUN_008A31F0 does.
+        static const std::array<Mask, BUILDING_COUNT> hidden = []() {
+            std::array<Mask, BUILDING_COUNT> result{};
+            static constexpr std::array<std::pair<int32_t, int32_t>, 8> pairs{
+                { { CITADEL, FORT }, { CASTLE, CITADEL }, { TOWN_HALL, VILLAGE_HALL }, { CITY_HALL, TOWN_HALL },
+                  { 0x15, 0x14 }, { 0x16, 0x15 }, { 0x17, 0x16 }, { 0x18, 0x17 } } };
+            for ( const auto & [upper, lower] : pairs )
+                result[static_cast<size_t>( upper )] |= bit( lower ) | result[static_cast<size_t>( lower )];
+            return result;
+        }();
+        return validBuilding( building ) ? hidden[static_cast<size_t>( building )] : 0;
+    }
+
+    Mask visibleBuildings( const Mask built )
+    {
+        Mask visible = built;
+        for ( int32_t b = 0; b < BUILDING_COUNT; ++b )
+            if ( ( built & bit( b ) ) != 0 )
+                visible &= ~hiddenBy( b );
+        return visible;
+    }
+
+    const std::vector<int32_t> & drawOrder( const int32_t faction )
+    {
+        // FUN_008A32B0's lists at 0x00996488.
+        static const std::array<std::vector<int32_t>, 6> orders{ {
+            { 0x0, 0x1, 0x2, 0xB, 0x3, 0x4, 0x5, 0x7, 0x8, 0xE, 0xF, 0x10, 0x11, 0x12, 0x13, 0xA, 0x1C, 0x1D, 0x1B, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0xC, 0xD, 0x6, 0x9 },
+            { 0x3, 0x4, 0x5, 0x0, 0x1, 0x2, 0xB, 0x8, 0x7, 0x12, 0x13, 0x10, 0x11, 0xE, 0xF, 0x1F, 0xA, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x9, 0x1E, 0xC, 0xD, 0x6 },
+            { 0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x7, 0x8, 0xB, 0xE, 0xF, 0x10, 0x11, 0x12, 0x13, 0xA, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0xC, 0xD, 0x20, 0x21, 0x9, 0x6 },
+            { 0xB, 0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0xE, 0xF, 0x10, 0x11, 0x12, 0x13, 0x7, 0x8, 0xD, 0x23, 0xA, 0x1A, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x22, 0xC, 0x9, 0x6, 0x24 },
+            { 0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0xA, 0xB, 0x26, 0x11, 0x10, 0x13, 0x12, 0xF, 0xE, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x27, 0xC, 0xD, 0x9, 0x25 },
+            { 0xB, 0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x12, 0x13, 0x10, 0x11, 0xE, 0xF, 0x28, 0x23, 0x2A, 0xC, 0xD, 0xA, 0x29, 0x9 },
+        } };
+        static const std::vector<int32_t> none;
+        return validFaction( faction ) ? orders[static_cast<size_t>( faction )] : none;
+    }
+
+    State stateOf( const H4Map::PlacedObject & town )
+    {
+        State state;
+        state.faction = factionIndex( Game::townFaction( town.name ) );
+        state.built = town.townBuilt;
+        state.allowed = town.townAllowed;
+        state.builtToday = town.townBuiltToday;
+        return state;
+    }
+
+    bool requirementsMet( const int32_t faction, const Mask built, const int32_t building )
+    {
+        if ( !validFaction( faction ) || !validBuilding( building ) )
+            return false;
+        const std::optional<Tree> & tree = requirementTrees( faction )[static_cast<size_t>( building )];
+        if ( !tree )
+            return true;
+        return std::all_of( tree->begin(), tree->end(), [built]( const Term & term ) { return termMet( term, built ); } );
+    }
+
+    std::string missingRequirementsText( const int32_t faction, const Mask built, const int32_t building )
+    {
+        if ( !validFaction( faction ) || !validBuilding( building ) )
+            return {};
+        const std::optional<Tree> & tree = requirementTrees( faction )[static_cast<size_t>( building )];
+        if ( !tree )
+            return "All requirements for this building have been met.";
+        const auto nameOf = [faction]( const int32_t b ) {
+            const BuildingInfo * info = buildingInfo( faction, b );
+            return info != nullptr ? info->name : std::string( "?" );
+        };
+        // The game's own words (strings.text): requires.town_build "Requires:", or.town_build "or",
+        // prevent_building.town_build "Building the %this_building prevents the construction of the
+        // %other_building.", all_requirements_met.town_build. 🟡 How FUN_00893390's visitor joins
+        // several terms (commas here) is not traced.
+        std::vector<std::string> needed;
+        std::string blocked;
+        for ( const Term & term : *tree ) {
+            if ( termMet( term, built ) )
+                continue;
+            if ( term.negate )
+                blocked += ( blocked.empty() ? "" : " " ) + std::string( "Building the " ) + nameOf( term.a ) + " prevents the construction of the " + nameOf( building ) + ".";
+            else if ( term.b >= 0 )
+                needed.push_back( nameOf( term.a ) + " or " + nameOf( term.b ) );
+            else
+                needed.push_back( nameOf( term.a ) );
+        }
+        if ( needed.empty() && blocked.empty() )
+            return "All requirements for this building have been met.";
+        std::string text;
+        if ( !needed.empty() )
+            text = "Requires: " + joinNames( needed, ", " );
+        if ( !blocked.empty() )
+            text += ( text.empty() ? "" : "\n" ) + blocked;
+        return text;
+    }
+
+    bool canStillBuild( const int32_t faction, const Mask built, const Mask allowed, const int32_t building, const int32_t depth )
+    {
+        if ( !validFaction( faction ) || !validBuilding( building ) || depth > BUILDING_COUNT )
+            return false;
+        // t_requires_building, slot +0x10 (FUN_00892250): built, or allowed and its own tree can.
+        const auto buildingCan = [&]( const int32_t b ) {
+            if ( ( built & bit( b ) ) != 0 )
+                return true;
+            if ( ( allowed & bit( b ) ) == 0 )
+                return false;
+            return canStillBuild( faction, built, allowed, b, depth + 1 );
+        };
+        const std::optional<Tree> & tree = requirementTrees( faction )[static_cast<size_t>( building )];
+        if ( !tree )
+            return true;
+        // t_and (FUN_00893010): every term; t_or (FUN_00892AD0): either side; t_not (FUN_00893350):
+        // the other building is not built.
+        return std::all_of( tree->begin(), tree->end(), [&]( const Term & term ) {
+            if ( term.negate )
+                return ( built & bit( term.a ) ) == 0;
+            return buildingCan( term.a ) || ( term.b >= 0 && buildingCan( term.b ) );
+        } );
+    }
+
+    BuildState buildState( const State & town, const int32_t building, const Materials & owned, const bool viewerOwnsTown )
+    {
+        if ( !factionHas( town.faction, building ) )
+            return BuildState::None;
+        if ( ( town.built & bit( building ) ) != 0 )
+            return BuildState::Built;
+        // FUN_00894B10( b, deep ): allowed by the map, and its prerequisites can still be met - a
+        // citadel whose fort the map bans, or a dwelling whose partner is built, is greyed out too.
+        if ( ( town.allowed & bit( building ) ) == 0 || !canStillBuild( town.faction, town.built, town.allowed, building ) )
+            return BuildState::NotAllowed;
+        if ( !viewerOwnsTown )
+            return BuildState::NotOwner;
+        if ( !requirementsMet( town.faction, town.built, building ) )
+            return BuildState::Requirements;
+        const BuildingInfo * info = buildingInfo( town.faction, building );
+        if ( info != nullptr )
+            for ( size_t m = 0; m < owned.size(); ++m )
+                if ( owned[m] < info->cost[m] )
+                    return BuildState::CannotAfford;
+        if ( town.builtToday )
+            return BuildState::Requirements;
+        return BuildState::CanBuild;
+    }
+
+    std::vector<std::pair<int32_t, int32_t>> buyDialogCells( const int32_t faction )
+    {
+        std::vector<std::pair<int32_t, int32_t>> cells{ { 0x0, 0 },  { 0x1, 0 },  { 0x2, 0 },  { 0x3, 1 },   { 0x4, 1 },   { 0x5, 1 },
+                                                         { 0x9, 2 },  { 0xA, 3 },  { 0xC, 4 },  { 0xD, 8 },   { 0xE, 5 },   { 0xF, 9 },
+                                                         { 0x10, 6 }, { 0x11, 10 }, { 0x12, 7 }, { 0x13, 11 }, { 0x7, 16 }, { 0x6, 17 } };
+        static const std::array<std::vector<std::pair<int32_t, int32_t>>, 6> own{ {
+            { { 0x14, 12 }, { 0x15, 12 }, { 0x16, 12 }, { 0x17, 12 }, { 0x18, 12 }, { 0x19, 13 }, { 0x1A, 14 }, { 0x1C, 15 }, { 0x1D, 18 }, { 0x1B, 19 } },
+            { { 0x14, 12 }, { 0x15, 12 }, { 0x16, 12 }, { 0x17, 12 }, { 0x18, 12 }, { 0x19, 13 }, { 0x1A, 14 }, { 0x1F, 18 }, { 0x1E, 19 } },
+            { { 0x14, 12 }, { 0x15, 12 }, { 0x16, 12 }, { 0x17, 12 }, { 0x18, 12 }, { 0x19, 13 }, { 0x1A, 14 }, { 0x21, 15 }, { 0x20, 18 } },
+            { { 0x14, 12 }, { 0x15, 12 }, { 0x16, 12 }, { 0x17, 12 }, { 0x18, 12 }, { 0x19, 13 }, { 0x1A, 14 }, { 0x24, 15 }, { 0x22, 18 }, { 0x23, 19 } },
+            { { 0x14, 12 }, { 0x15, 12 }, { 0x16, 12 }, { 0x17, 12 }, { 0x18, 12 }, { 0x19, 13 }, { 0x1A, 14 }, { 0x25, 15 }, { 0x26, 18 }, { 0x27, 19 } },
+            { { 0x28, 15 }, { 0x29, 14 }, { 0x2A, 13 }, { 0x23, 12 } },
+        } };
+        if ( validFaction( faction ) )
+            cells.insert( cells.end(), own[static_cast<size_t>( faction )].begin(), own[static_cast<size_t>( faction )].end() );
+        return cells;
+    }
+
+    int32_t tier( const Mask built )
+    {
+        // FUN_008A3170.
+        if ( ( built & bit( CASTLE ) ) != 0 )
+            return 3;
+        if ( ( built & bit( CITADEL ) ) != 0 )
+            return 2;
+        return ( built & bit( FORT ) ) != 0 ? 1 : 0;
+    }
+
+    bool refreshModel( H4Map::PlacedObject & town )
+    {
+        // FUN_0059FF80's table at 0x00A5B5D8: "castle.<faction>.<tier>" and its mirrored " R" twin,
+        // in the faction order life, order, death, chaos, nature, might.
+        static constexpr std::array<const char *, 6> factionKeys{ "haven", "academy", "necropolis", "asylum", "preserve", "stronghold" };
+        static constexpr std::array<const char *, 4> tierKeys{ "village", "fort", "citadel", "castle" };
+        const int32_t faction = factionIndex( Game::townFaction( town.name ) );
+        if ( !validFaction( faction ) )
+            return false;
+        std::string lower = town.name;
+        std::transform( lower.begin(), lower.end(), lower.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+        // FUN_00875CC0: the object is mirrored - its model name ends in " R".
+        const bool mirrored = lower.size() >= 2 && lower.compare( lower.size() - 2, 2, " r" ) == 0;
+        const std::string name = std::string( "castle." ) + factionKeys[static_cast<size_t>( faction )] + "." + tierKeys[static_cast<size_t>( tier( town.townBuilt ) )]
+                                 + ( mirrored ? " R" : "" );
+        // FUN_0089AE70 swaps the model only when the name differs (case aside).
+        std::string newLower = name;
+        std::transform( newLower.begin(), newLower.end(), newLower.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+        if ( newLower == lower )
+            return false;
+        town.name = name;
+        return true;
+    }
+
+    void markBuilt( H4Map::PlacedObject & town, const int32_t building )
+    {
+        if ( !validBuilding( building ) )
+            return;
+        town.townBuilt |= bit( building );
+        // FUN_00894270 calls the town's vtable +0xA0 (FUN_0089AE50 -> FUN_0089AE70): the adventure
+        // model follows the tier.
+        refreshModel( town );
+        // FUN_00894270: a new dwelling starts with half of (its weekly growth + 1) creatures.
+        if ( building >= DWELLING_FIRST && building <= DWELLING_LAST ) {
+            const int32_t faction = factionIndex( Game::townFaction( town.name ) );
+            const char * creature = dwellingCreature( faction, building );
+            if ( creature != nullptr && *creature != '\0' )
+                town.townPopulation[static_cast<size_t>( building - DWELLING_FIRST )] = ( weeklyGrowth( creature ) + 1 ) * 700 / 2;
+        }
+    }
+
+    void buy( H4Map::PlacedObject & town, const int32_t building, Materials & owned )
+    {
+        const int32_t faction = factionIndex( Game::townFaction( town.name ) );
+        if ( const BuildingInfo * info = buildingInfo( faction, building ) )
+            for ( size_t m = 0; m < owned.size(); ++m )
+                owned[m] -= info->cost[m];
+        town.townBuiltToday = true;
+        markBuilt( town, building );
+    }
+
+    void initializeTowns( H4Map::MapData & map )
+    {
+        uint32_t lcg = map.gameSeed ^ 0x746F776Eu; // "town": a sequence of its own
+        for ( H4Map::PlacedObject & town : map.objects )
+            initializeTown( town, lcg );
+    }
+
+    void initializeTown( H4Map::PlacedObject & town, uint32_t & lcg )
+    {
+        {
+            if ( town.townReady )
+                return;
+            const int32_t faction = factionIndex( Game::townFaction( town.name ) );
+            if ( !validFaction( faction ) )
+                return;
+            town.townReady = true;
+            // FUN_0089A870 (TOWN_SCREEN.md 4a): without custom buildings, a town without a fort
+            // gets one of its two level-1 dwellings at random; with the fort both, plus mage guild
+            // 1 when owned and not Might; an owned town the tavern. Village hall and prison always.
+            if ( !town.townCustomBuildings ) {
+                if ( ( town.townBuilt & bit( FORT ) ) == 0 ) {
+                    lcg = lcg * 0x343FDu + 0x269EC3u;
+                    town.townBuilt |= bit( DWELLING_FIRST + static_cast<int32_t>( ( lcg >> 16 ) & 1u ) );
+                }
+                else {
+                    town.townBuilt |= bit( 0x0C ) | bit( 0x0D );
+                    if ( owned( town ) && faction != 5 )
+                        town.townBuilt |= bit( MAGE_GUILD_1 );
+                }
+                if ( owned( town ) )
+                    town.townBuilt |= bit( TAVERN );
+            }
+            town.townBuilt |= bit( VILLAGE_HALL ) | bit( PRISON );
+            // Masked with what the faction has (FUN_008A99D0); the prison stays (it is built, only
+            // never bought).
+            Mask has = bit( PRISON ) | bit( GRAIL );
+            for ( int32_t b = 0; b < BUILDING_COUNT; ++b )
+                if ( factionHas( faction, b ) )
+                    has |= bit( b );
+            town.townBuilt &= has;
+            town.townAllowed &= has;
+            // The map's custom garrison (H4CastleInfo) fills the slots in order. ❓ A garrisoned hero
+            // (garrisonHero) is not placed yet.
+            for ( size_t i = 0; i < town.guards.size() && i < town.townGarrison.size(); ++i )
+                town.townGarrison[i] = { static_cast<int32_t>( town.guards[i].first ), static_cast<int32_t>( town.guards[i].second ) };
+            // The starting buildings go through FUN_00894270, which sets the model for the tier the
+            // town starts with (a map's "castle" object without a castle built shows its real tier).
+            // 🟡 For a town with custom buildings (set straight from the map) the refresh at
+            // placement is not traced; the engine refreshes it the same way.
+            refreshModel( town );
+            // Every dwelling standing at the start has a full week's growth ready.
+            for ( int32_t b = DWELLING_FIRST; b <= DWELLING_LAST; ++b )
+                town.townPopulation[static_cast<size_t>( b - DWELLING_FIRST )] = ( town.townBuilt & bit( b ) ) != 0 ? weeklyGrowthUnits( town, faction, b ) : 0;
+        }
+    }
+
+    void newDay( H4Map::PlacedObject & town, Materials * owned )
+    {
+        const int32_t faction = factionIndex( Game::townFaction( town.name ) );
+        if ( !validFaction( faction ) || !town.townReady )
+            return;
+        town.townBuiltToday = false;
+        // FUN_00899960: every day a seventh of the weekly growth, so creatures accrue daily.
+        for ( int32_t b = DWELLING_FIRST; b <= DWELLING_LAST; ++b )
+            if ( ( town.townBuilt & bit( b ) ) != 0 )
+                town.townPopulation[static_cast<size_t>( b - DWELLING_FIRST )] += weeklyGrowthUnits( town, faction, b ) / 7;
+        // FUN_00899D50: 1000 with the city hall, 750 with the town hall, 500 otherwise; the grail
+        // 3000 more. ❓ Not yet: the treasury's interest (its constant is not decoded) and a
+        // neutral town filling its garrison from its dwellings.
+        if ( owned == nullptr )
+            return;
+        int32_t gold = ( town.townBuilt & bit( CITY_HALL ) ) != 0 ? 1000 : ( town.townBuilt & bit( TOWN_HALL ) ) != 0 ? 750 : 500;
+        if ( ( town.townBuilt & bit( GRAIL ) ) != 0 )
+            gold += 3000;
+        ( *owned )[H4Map::MATERIAL_GOLD] += gold;
+    }
+
+    int32_t available( const H4Map::PlacedObject & town, const int32_t building )
+    {
+        if ( building < DWELLING_FIRST || building > DWELLING_LAST )
+            return 0;
+        return town.townPopulation[static_cast<size_t>( building - DWELLING_FIRST )] / 700;
+    }
+}
+
+namespace Game::Town
+{
+    const CreatureInfo * creatureInfo( const std::string & keyword )
+    {
+        // table.creatures.h4d: [keyword, name, name with article, plural, plural with article, level,
+        // alignment, hit points, damage low, high, attack, defense, move, speed, shots, spell points,
+        // spell power, weekly growth, gold .. gems, experience, help texts].
+        static const std::map<std::string, CreatureInfo> creatures = []() {
+            std::map<std::string, int32_t> ids;
+            for ( int32_t id = 0; id < 128; ++id ) {
+                const std::string name = lowerCase( AdvActor::creatureKeyword( id ) );
+                if ( !name.empty() && ids.count( name ) == 0 )
+                    ids[name] = id;
+            }
+            std::map<std::string, CreatureInfo> result;
+            const std::vector<uint8_t> data = Assets::getRawResource( "table.creatures.h4d" );
+            size_t at = 4;
+            const auto u16 = [&data, &at]() {
+                if ( at + 2 > data.size() )
+                    return 0;
+                const int value = data[at] | ( data[at + 1] << 8 );
+                at += 2;
+                return value;
+            };
+            const uint32_t rows = data.size() >= 4 ? ( data[0] | ( data[1] << 8 ) | ( data[2] << 16 ) | ( static_cast<uint32_t>( data[3] ) << 24 ) ) : 0;
+            for ( uint32_t row = 0; row < rows && at < data.size(); ++row ) {
+                const int columns = u16();
+                std::vector<std::string> cells;
+                for ( int column = 0; column < columns; ++column ) {
+                    const int length = u16();
+                    if ( at + static_cast<size_t>( length ) > data.size() )
+                        break;
+                    cells.emplace_back( reinterpret_cast<const char *>( data.data() + at ), static_cast<size_t>( length ) );
+                    at += static_cast<size_t>( length );
+                }
+                if ( row < 2 || cells.size() < 25 || cells[0].empty() || cells[1].empty() )
+                    continue;
+                const auto number = [&cells]( const size_t i ) { return i < cells.size() ? std::atoi( cells[i].c_str() ) : 0; };
+                CreatureInfo info;
+                info.keyword = lowerCase( cells[0] );
+                const auto id = ids.find( info.keyword );
+                info.id = id != ids.end() ? id->second : -1;
+                info.name = cells[1];
+                info.plural = cells[3];
+                info.level = number( 5 );
+                info.hitPoints = number( 7 );
+                info.damageLow = number( 8 );
+                info.damageHigh = number( 9 );
+                info.attack = number( 10 );
+                info.defense = number( 11 );
+                info.move = number( 12 );
+                info.speed = number( 13 );
+                info.shots = number( 14 );
+                info.growth = number( 17 );
+                for ( size_t m = 0; m < info.cost.size(); ++m )
+                    info.cost[m] = number( 18 + m );
+                result[info.keyword] = std::move( info );
+            }
+            return result;
+        }();
+        const auto found = creatures.find( lowerCase( keyword ) );
+        return found != creatures.end() ? &found->second : nullptr;
+    }
+
+    const CreatureInfo * creatureInfoById( const int32_t id )
+    {
+        return id >= 0 ? creatureInfo( AdvActor::creatureKeyword( id ) ) : nullptr;
+    }
+
+    const CreatureInfo * dwellingCreatureInfo( const int32_t faction, const int32_t building )
+    {
+        const char * keyword = dwellingCreature( faction, building );
+        return keyword != nullptr && *keyword != '\0' ? creatureInfo( keyword ) : nullptr;
+    }
+
+    std::vector<int32_t> builtDwellings( const H4Map::PlacedObject & town )
+    {
+        std::vector<int32_t> dwellings;
+        for ( int32_t b = DWELLING_FIRST; b <= DWELLING_LAST; ++b )
+            if ( ( town.townBuilt & bit( b ) ) != 0 )
+                dwellings.push_back( b );
+        return dwellings;
+    }
+
+    bool garrisonHasRoom( const H4Map::PlacedObject & town, const int32_t creatureId )
+    {
+        return std::any_of( town.townGarrison.begin(), town.townGarrison.end(),
+                            [creatureId]( const std::pair<int32_t, int32_t> & slot ) { return slot.first == -1 || slot.first == creatureId; } );
+    }
+
+    Materials unitCost( const CreatureInfo & creature, const int32_t discount )
+    {
+        Materials cost = creature.cost;
+        cost[H4Map::MATERIAL_GOLD] = ( ( 100 - discount ) * cost[H4Map::MATERIAL_GOLD] + 50 ) / 100;
+        return cost;
+    }
+
+    int32_t maxRecruit( const H4Map::PlacedObject & town, const int32_t building, const Materials & owned, const int32_t discount )
+    {
+        const int32_t faction = factionIndex( Game::townFaction( town.name ) );
+        const CreatureInfo * creature = dwellingCreatureInfo( faction, building );
+        if ( creature == nullptr || creature->id < 0 || !garrisonHasRoom( town, creature->id ) )
+            return 0;
+        int32_t most = available( town, building );
+        const Materials cost = unitCost( *creature, discount );
+        for ( size_t m = 0; m < cost.size(); ++m )
+            if ( cost[m] > 0 )
+                most = std::min( most, owned[m] / cost[m] );
+        return std::max( most, 0 );
+    }
+
+    int32_t recruit( H4Map::PlacedObject & town, const int32_t building, int32_t count, Materials & owned, const int32_t discount )
+    {
+        const int32_t faction = factionIndex( Game::townFaction( town.name ) );
+        const CreatureInfo * creature = dwellingCreatureInfo( faction, building );
+        count = std::min( count, maxRecruit( town, building, owned, discount ) );
+        if ( creature == nullptr || count <= 0 )
+            return 0;
+        const Materials cost = unitCost( *creature, discount );
+        for ( size_t m = 0; m < cost.size(); ++m )
+            owned[m] -= cost[m] * count;
+        // The stack joins the slot already holding that creature, else the first empty one.
+        // 🟡 FUN_0063FAA0's slot choice is not traced.
+        auto slot = std::find_if( town.townGarrison.begin(), town.townGarrison.end(),
+                                  [creature]( const std::pair<int32_t, int32_t> & s ) { return s.first == creature->id; } );
+        if ( slot == town.townGarrison.end() )
+            slot = std::find_if( town.townGarrison.begin(), town.townGarrison.end(), []( const std::pair<int32_t, int32_t> & s ) { return s.first == -1; } );
+        slot->first = creature->id;
+        slot->second += count;
+        town.townPopulation[static_cast<size_t>( building - DWELLING_FIRST )] -= count * 700;
+        return count;
+    }
+}

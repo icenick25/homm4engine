@@ -1,0 +1,234 @@
+/***************************************************************************
+ *   engine4heroes: https://github.com/ihhub/engine4heroes                 *
+ *   Copyright (C) 2026                                                    *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU General Public License as published by  *
+ *   the Free Software Foundation; either version 2 of the License, or     *
+ *   (at your option) any later version.                                   *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU General Public License     *
+ *   along with this program; if not, write to the                         *
+ *   Free Software Foundation, Inc.,                                       *
+ *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
+ ***************************************************************************/
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "h4c_map_data.h"
+
+// A town's buildings and what they do, as heroes4.exe's town.cpp has them (TOWN_SCREEN.md 4):
+// the t_town_building enum, the per-faction building table, the prerequisites, which building
+// replaces which on screen, buying one, and the daily income and creature growth. No drawing here;
+// the town screen (game_townscreen) and the adventure map use it.
+namespace Game::Town
+{
+    // t_town_building (TOWN_SCREEN.md 4a). Bit N of a town's masks is building N.
+    enum Building : int32_t
+    {
+        VILLAGE_HALL = 0x00,
+        TOWN_HALL = 0x01,
+        CITY_HALL = 0x02,
+        FORT = 0x03,
+        CITADEL = 0x04,
+        CASTLE = 0x05,
+        SHIPYARD = 0x06,
+        CARAVAN = 0x07,
+        PRISON = 0x08,
+        TAVERN = 0x09,
+        BLACKSMITH = 0x0A,
+        GRAIL = 0x0B,
+        DWELLING_FIRST = 0x0C, // two per level: 0x0C/0x0D level 1 ... 0x12/0x13 level 4
+        DWELLING_LAST = 0x13,
+        MAGE_GUILD_1 = 0x14,
+        MAGE_GUILD_5 = 0x18,
+        LIBRARY_1 = 0x19,
+        LIBRARY_2 = 0x1A,
+        SEMINARY = 0x1B,
+        STABLES = 0x1C,
+        ABBEY = 0x1D,
+        UNIVERSITY = 0x1E,
+        TREASURY = 0x1F,
+        SKELETON_TRANSFORMER = 0x20,
+        NECROMANCY_AMPLIFIER = 0x21,
+        ACADEMY = 0x22,
+        TRAINING_GROUNDS = 0x23,
+        MANA_VORTEX = 0x24,
+        CREATURE_PORTAL = 0x25,
+        RAINBOW = 0x26,
+        GROVE = 0x27,
+        BREEDING_PIT = 0x28,
+        MAGIC_DAMPENER = 0x29,
+        ARENA = 0x2A,
+        BUILDING_COUNT = 0x2B
+    };
+
+    using Mask = uint64_t;
+    using Materials = std::array<int32_t, H4Map::MATERIAL_COUNT>;
+
+    constexpr Mask bit( const int32_t building )
+    {
+        return Mask{ 1 } << building;
+    }
+
+    // heroes4.exe's faction index for this part of the code (t_town_type): 0 life, 1 order,
+    // 2 death, 3 chaos, 4 nature, 5 might; -1 for a name that is none of them.
+    int32_t factionIndex( const std::string & faction );
+
+    // One row of table.buildings.h4d for a faction (heroes4.exe DAT_00AA1530, TOWN_SCREEN.md 4b).
+    struct BuildingInfo
+    {
+        std::string keyword; // "village hall", matched against the layout's layer names
+        std::string name; // as the game shows it ("Holy Cathedral Level 1")
+        std::string help;
+        Materials cost{};
+    };
+    // Null when the faction has no such building.
+    const BuildingInfo * buildingInfo( int32_t faction, int32_t building );
+
+    // Whether the faction has that building at all (DAT_00ACFBB0). Prison and grail never count:
+    // nobody can buy them.
+    bool factionHas( int32_t faction, int32_t building );
+
+    // The creature keyword a dwelling (0x0C..0x13) of that faction generates, as
+    // table.creatures.h4d spells it; empty for anything else.
+    const char * dwellingCreature( int32_t faction, int32_t building );
+
+    // The buildings `building` hides on the town screen, transitively (citadel hides fort, castle
+    // citadel; town hall village hall, city hall town hall; mage guild N level N-1).
+    Mask hiddenBy( int32_t building );
+
+    // What is drawn: built, minus everything a built building hides.
+    Mask visibleBuildings( Mask built );
+
+    // The order heroes4.exe creates a faction's buildings on the town screen (FUN_008A32B0), which
+    // is the order they are drawn in: later ones on top.
+    const std::vector<int32_t> & drawOrder( int32_t faction );
+
+    // A town's state, as t_town keeps it. Lives on the map object (H4Map::PlacedObject::town*).
+    struct State
+    {
+        int32_t faction{ -1 };
+        Mask built{ 0 };
+        Mask allowed{ 0 };
+        bool builtToday{ false };
+    };
+    State stateOf( const H4Map::PlacedObject & town );
+
+    // The prerequisites of `building` are met with these buildings built (the requirement trees,
+    // FUN_00894090's test): a building without prerequisites is always met.
+    bool requirementsMet( int32_t faction, Mask built, int32_t building );
+
+    // Whether the prerequisites of `building` can still be met (heroes4.exe's requirement trees,
+    // vtable slot +0x10): each building they need is built, or allowed by the map (`allowed`) with
+    // its own prerequisites still possible; each one they rule out is not built.
+    bool canStillBuild( int32_t faction, Mask built, Mask allowed, int32_t building, int32_t depth = 0 );
+
+    // The prerequisites not yet built, as the detail dialog words them ("Requires: Fort, Tavern";
+    // "All requirements for this building have been met." when there are none left).
+    std::string missingRequirementsText( int32_t faction, Mask built, int32_t building );
+
+    // A building's state in the buy dialog (FUN_005A6670), the higher the better.
+    enum class BuildState : int32_t
+    {
+        None = 0,
+        Built = 1, // gold bar
+        NotAllowed = 2, // gray bar and cross: the map bans it
+        Requirements = 3, // red bar and cross: prerequisites missing, or built one today
+        CannotAfford = 4, // red bar and cross
+        NotOwner = 5, // red bar
+        CanBuild = 6 // green bar
+    };
+    BuildState buildState( const State & town, int32_t building, const Materials & owned, bool viewerOwnsTown );
+
+    // The buy dialog's cells: a 5 x 4 grid (cell = row * 4 + column), each showing the best of the
+    // buildings listed for it (heroes4.exe 0x0097E210 and 0x0097E440).
+    constexpr int32_t BUY_CELLS = 20;
+    std::vector<std::pair<int32_t, int32_t>> buyDialogCells( int32_t faction ); // (building, cell)
+
+    // Buys `building` (FUN_008941E0): pays the cost from `owned`, marks it built and built today,
+    // and gives a new dwelling its first creatures. The caller checks buildState first.
+    void buy( H4Map::PlacedObject & town, int32_t building, Materials & owned );
+
+    // The town's tier from its buildings (FUN_008A3170): 3 castle, 2 citadel, 1 fort, 0 village.
+    int32_t tier( Mask built );
+
+    // Sets the town's adventure-map model (the object's name) to its tier: "castle.<faction>.<tier>",
+    // with " R" kept for a mirrored town (FUN_0089AE70 / FUN_0059FF80). True when it changed.
+    bool refreshModel( H4Map::PlacedObject & town );
+
+    // Marks a building built without paying for it (FUN_00894270).
+    void markBuilt( H4Map::PlacedObject & town, int32_t building );
+
+    // The starting buildings (FUN_0089A870), for every town of the map; once per game, right after
+    // the map is parsed and its random towns are resolved.
+    void initializeTowns( H4Map::MapData & map );
+    // The same for one town object; `lcg` is the random sequence the one-dwelling pick draws from.
+    void initializeTown( H4Map::PlacedObject & town, uint32_t & lcg );
+
+    // One day for a town's owner (the start-of-turn and daily ticks, FUN_00899D50 / FUN_00899960):
+    // the built-today flag clears, dwellings grow by a seventh of their weekly growth, and the gold
+    // income (500 / 750 / 1000, +3000 with the grail) is paid into `owned`.
+    void newDay( H4Map::PlacedObject & town, Materials * owned );
+
+    // Creatures a dwelling has ready (population / 700; FUN_008943A0).
+    int32_t available( const H4Map::PlacedObject & town, int32_t building );
+
+    // A creature's row of table.creatures.h4d, found by keyword (case-insensitive); null if none.
+    struct CreatureInfo
+    {
+        int32_t id{ -1 }; // the engine's creature id (AdvActor::creatureKeyword), -1 if it has none
+        std::string keyword;
+        std::string name;
+        std::string plural;
+        int32_t level{ 0 };
+        int32_t hitPoints{ 0 };
+        int32_t damageLow{ 0 };
+        int32_t damageHigh{ 0 };
+        int32_t attack{ 0 };
+        int32_t defense{ 0 };
+        int32_t move{ 0 };
+        int32_t speed{ 0 };
+        int32_t shots{ 0 };
+        int32_t growth{ 0 }; // Weekly Growth
+        Materials cost{};
+    };
+    const CreatureInfo * creatureInfo( const std::string & keyword );
+    const CreatureInfo * creatureInfoById( int32_t id );
+
+    // The creature a dwelling generates, as its table row; null for anything else.
+    const CreatureInfo * dwellingCreatureInfo( int32_t faction, int32_t building );
+
+    // The dwellings built, in building order (level 1 pair, then levels 2-4) - what the town panel's
+    // six dwelling rings show.
+    std::vector<int32_t> builtDwellings( const H4Map::PlacedObject & town );
+
+    // A town's garrison is H4Map::PlacedObject::townGarrison: seven (creature id, count) slots, id
+    // -1 when empty. A slot can take a creature when it is empty or holds that creature
+    // (FUN_0063FC50).
+    bool garrisonHasRoom( const H4Map::PlacedObject & town, int32_t creatureId );
+
+    // How many of a dwelling's creatures can be hired now: what it has ready, as many as every
+    // material pays for (FUN_00894500), 0 when the garrison has no room. `discount` is the percentage
+    // off the gold price (the best hero's, FUN_00641CC0; ❓ no heroes give one yet).
+    int32_t maxRecruit( const H4Map::PlacedObject & town, int32_t building, const Materials & owned, int32_t discount = 0 );
+
+    // The cost of one creature from a dwelling: its table cost with the gold discounted,
+    // ((100 - discount) * gold + 50) / 100 (FUN_008B50D0).
+    Materials unitCost( const CreatureInfo & creature, int32_t discount = 0 );
+
+    // Hires up to `count` of a dwelling's creatures into the garrison (FUN_00894470): clamps to
+    // maxRecruit, pays, adds them to the slot holding that creature or the first empty one, takes
+    // them off the dwelling. Returns how many were hired.
+    int32_t recruit( H4Map::PlacedObject & town, int32_t building, int32_t count, Materials & owned, int32_t discount = 0 );
+}

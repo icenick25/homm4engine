@@ -29,6 +29,7 @@
 #include "game_assets.h"
 #include "game_mainmenu.h"
 #include "game_scrollmenu.h"
+#include "game_town.h"
 #include "game_townscreen.h"
 #include "h4c_map_data.h"
 #include "h4d_file.h"
@@ -1529,6 +1530,10 @@ namespace
                 bool hero{ false };
                 int32_t creature{ -1 };
                 int32_t count{ 0 };
+                // A hero's slot: which hero (map.heroes index). An army can carry several; the one
+                // whose state holds the slots leads it on the map, the others ride along off the
+                // map (level -1, as in a garrison). -1 on a hero slot means the army's own hero.
+                int32_t heroIndex{ -1 };
                 bool empty() const
                 {
                     return !hero && count <= 0;
@@ -1570,9 +1575,18 @@ namespace
         std::optional<size_t> activeArmy;
         std::map<size_t, HeroState> parkedArmies;
         std::optional<size_t> requestedArmy;
+        // The army list's scroll position, kept while the screen is rebuilt for another army so the
+        // rings do not shift under the pointer.
+        size_t armyListOffset{ 0 };
         // The screen, entered for a newly picked hero on the level already shown, glides the view
         // from where it was to that hero.
         bool glideToHero{ false };
+        // Nothing of the player's is left on the map to play (every army went into a town's
+        // garrison, as heroes4.exe allows): the screen runs without a played army - nothing to walk,
+        // no army panel - for `idlePlayer`, standing in at heroRow/heroCol, until an army is picked
+        // in the list or leaves a town (-7). activeHero then names nobody.
+        bool noArmy{ false };
+        uint8_t idlePlayer{ 0 };
     };
 
     // The starting materials, heroes4.exe 0x0098E9E8: `FUN_007E1030(computer, difficulty)` copies
@@ -1950,6 +1964,10 @@ namespace
     // 🟡 The original's choice of a random hero's identity is not traced.
     std::string heroKeyword( const H4Map::Hero & hero, const uint32_t gameSeed )
     {
+        // Settled at game start (resolveHeroKeywords): the pick below hashes the hero's tile, so
+        // it would change as the hero moves.
+        if ( !hero.keyword.empty() )
+            return hero.keyword;
         const HeroTable & table = heroTable();
         std::string keyword = AdvActor::portraitKeyword( hero.portrait );
         std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
@@ -1964,6 +1982,53 @@ namespace
                 return group->second[( gameSeed ^ ( static_cast<uint32_t>( hero.row ) * 7919u + static_cast<uint32_t>( hero.col ) ) ) % group->second.size()];
         }
         return {};
+    }
+
+    // Settles who every placed hero is, once at game start (H4Map::Hero::keyword). A hero with a
+    // portrait of its own is that hero. A random hero takes heroKeyword's pick from its start tile,
+    // or when another hero already is that one, the next of its class and sex nobody is, so two
+    // heroes never share a face and a name (as long as the group has enough heroes).
+    // 🟡 The original's choice of a random hero's identity is not traced.
+    void resolveHeroKeywords( H4Map::MapData & map )
+    {
+        const HeroTable & table = heroTable();
+        std::unordered_set<std::string> taken;
+        std::vector<size_t> random;
+        for ( size_t i = 0; i < map.heroes.size(); ++i ) {
+            H4Map::Hero & hero = map.heroes[i];
+            hero.keyword.clear();
+            std::string own = AdvActor::portraitKeyword( hero.portrait );
+            std::transform( own.begin(), own.end(), own.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+            const auto found = table.names.find( own );
+            if ( found != table.names.end() && !found->second.empty() ) {
+                hero.keyword = own;
+                taken.insert( own );
+            }
+            else
+                random.push_back( i );
+        }
+        static constexpr std::array<const char *, 11> classNames{ "knight", "priest", "lord", "mage", "death_knight", "necromancer",
+                                                                  "thief", "sorcerer", "archer", "druid", "barbarian" };
+        for ( const size_t i : random ) {
+            H4Map::Hero & hero = map.heroes[i];
+            const std::string pick = heroKeyword( hero, map.gameSeed );
+            hero.keyword = pick;
+            if ( pick.empty() || hero.mainClass >= classNames.size() )
+                continue;
+            const auto group = table.byClass.find( std::string( classNames[hero.mainClass] ) + ( hero.gender == 1 ? "/male" : "/female" ) );
+            if ( taken.count( pick ) != 0 && group != table.byClass.end() ) {
+                const std::vector<std::string> & keys = group->second;
+                const size_t start = static_cast<size_t>( std::find( keys.begin(), keys.end(), pick ) - keys.begin() );
+                for ( size_t step = 1; step < keys.size(); ++step ) {
+                    const std::string & next = keys[( start + step ) % keys.size()];
+                    if ( taken.count( next ) == 0 ) {
+                        hero.keyword = next;
+                        break;
+                    }
+                }
+            }
+            taken.insert( hero.keyword );
+        }
     }
 
     // A hero's name for the texts: the map's own, else the Name column of table.heroes.h4d for the
@@ -2099,7 +2164,8 @@ namespace Game
     // or weekly generator's counter runs down and, at 0, an owned one pays its stock, rolls the next
     // and waits 7 days again (FUN_004787F0 / FUN_008CCBE0). Every player's kingdom is paid, not only
     // the one being played.
-    // ❓ Not yet: towns' income, creature growth, the new week's and month's messages.
+    // Towns pay their gold and grow their creatures (Game::Town::newDay, TOWN_SCREEN.md 4e).
+    // ❓ Not yet: the new week's and month's messages.
     constexpr int32_t dailyLandMovement = 1500;
 
     void startNewDay( H4Map::MapData & map, Kingdom & kingdom )
@@ -2116,6 +2182,10 @@ namespace Game
             if ( object.level < 0 )
                 continue;
             const bool owned = object.owner < kingdom.materials.size();
+            if ( object.townReady ) {
+                Game::Town::newDay( object, owned ? &kingdom.materials[object.owner] : nullptr );
+                continue;
+            }
             if ( object.majorType == "mine" ) {
                 const H4Map::MaterialSite site = H4Map::mineSite( object.name );
                 if ( owned && site.material >= 0 )
@@ -2179,13 +2249,26 @@ namespace Game
                 }
             }
         }
-        const H4Map::Hero & startingHero = playingArmy ? armyStandIn : map.heroes[kingdom.activeHero];
+        // No army played (Kingdom::noArmy): the stand-in only gives the screen a player and a
+        // place, and `idle` keeps it off the map - it is not drawn, walks nowhere and has no army.
+        const bool idle = kingdom.noArmy;
+        if ( idle ) {
+            armyStandIn.row = heroRow;
+            armyStandIn.col = heroCol;
+            armyStandIn.level = viewLevel;
+            armyStandIn.player = kingdom.idlePlayer;
+            armyStandIn.mainClass = 255;
+        }
+        // A hero is played (not an army without one, and not nothing).
+        const bool heroPlayed = !playingArmy && !idle;
+        const H4Map::Hero & startingHero = heroPlayed ? map.heroes[kingdom.activeHero] : armyStandIn;
         const int32_t heroLevel = startingHero.level;
         const uint8_t heroPlayer = startingHero.player;
         // The player's heroes, in map order: the army list's rings.
         std::vector<size_t> ownHeroes;
+        // (A hero in a town's garrison is off the map, level -1, and not in the list.)
         for ( size_t i = 0; i < map.heroes.size(); ++i )
-            if ( map.heroes[i].player == heroPlayer )
+            if ( map.heroes[i].player == heroPlayer && map.heroes[i].level >= 0 )
                 ownHeroes.push_back( i );
         // ... and its armies without a hero (map.armies indices), after the heroes in the list.
         std::vector<size_t> ownArmies;
@@ -2327,6 +2410,7 @@ namespace Game
             uint8_t owner{ 6 };
             int32_t row{};
             int32_t col{};
+            size_t object{}; // index into map.objects: the town's buildings and creatures
         };
         struct Visitable
         {
@@ -2382,6 +2466,7 @@ namespace Game
                         const int32_t type = map.levels[static_cast<size_t>( viewLevel )].at( gate.row, gate.col ).terrainCode & 0x1F;
                         town.terrain = Game::townBackdropTerrain( type ); // the backdrop for the terrain under the gate
                         town.owner = object.owner;
+                        town.object = objectIndex;
                         town.row = object.row + 1;
                         town.col = object.col + 1;
                         const size_t tierStart = name.rfind( '.' );
@@ -2402,7 +2487,7 @@ namespace Game
         // too - but the hero may have walked away since (this function is re-entered after the
         // settings dialog or a level change), so free the start tile, not wherever it stands now.
         // Once it has moved, its current tile is taken, as finishStep() leaves it.
-        if ( viewLevel == heroLevel ) {
+        if ( viewLevel == heroLevel && !idle ) {
             occupied.erase( TileCoord{ startingHero.row, startingHero.col } );
             if ( heroRow != startingHero.row || heroCol != startingHero.col )
                 occupied.insert( TileCoord{ heroRow, heroCol } );
@@ -2418,6 +2503,9 @@ namespace Game
         const ScrollCursors scrollCursors = loadScrollCursors();
         const MoveCursor moveCursor = loadMoveCursor();
         const MoveCursor activateCursor = loadMoveCursor( "layers.cursor.activate.h4d" );
+        // Two hands passing a stack (cursor.exchange in heroes4.exe), over another of the player's
+        // armies; the same layout as the horses.
+        const MoveCursor exchangeCursor = loadMoveCursor( "layers.cursor.exchange.h4d" );
         struct MenuButtonArt {
             engine4heroes::Sprite normal;
             engine4heroes::Sprite glow;
@@ -2752,12 +2840,184 @@ namespace Game
         // The town the hero is on its way into: set when a path ends with the step through a
         // gate (that step is not walked - the hero stops in front of the gate and the town opens).
         int32_t townToOpen = -1;
+        // The player's other armies on this level, by tile: a hero (map.heroes index) or an army
+        // without one (map.armies index). A path may end on one: the played army stops next to it,
+        // facing it, and the two meet (armyToMeet) - both armies in the army screen's two rows.
+        struct FriendArmy
+        {
+            std::optional<size_t> hero;
+            std::optional<size_t> army;
+        };
+        std::unordered_map<TileCoord, FriendArmy, TileCoordHash> friendAt;
+        std::optional<FriendArmy> armyToMeet;
+        if ( viewLevel == heroLevel && !idle ) {
+            for ( size_t i = 0; i < map.heroes.size(); ++i ) {
+                const H4Map::Hero & hero = map.heroes[i];
+                if ( hero.player == heroPlayer && hero.level == heroLevel && ( !heroPlayed || i != kingdom.activeHero ) )
+                    friendAt[TileCoord{ hero.row, hero.col }] = { i, std::nullopt };
+            }
+            for ( size_t i = 0; i < map.armies.size(); ++i ) {
+                const H4Map::ArmyStack & stack = map.armies[i];
+                if ( !stack.hasHero && stack.player == heroPlayer && stack.level == heroLevel && !stack.creatures.empty()
+                     && !( playingArmy && i == *kingdom.activeArmy ) )
+                    friendAt[TileCoord{ stack.row, stack.col }] = { std::nullopt, i };
+            }
+        }
+
+        // Heroes in town garrisons (TOWN_SCREEN.md 4h). A garrisoned hero is off the map: it and
+        // its army record get level -1 and a position of their own (row -1000 - its index), so the
+        // record is found again when the hero comes out, even with several heroes hidden.
+        const auto hideHero = [&]( const size_t index ) {
+            H4Map::Hero & hero = map.heroes[index];
+            if ( hero.level < 0 )
+                return;
+            const int32_t hiddenRow = -1000 - static_cast<int32_t>( index );
+            for ( H4Map::ArmyStack & stack : map.armies )
+                if ( stack.hasHero && stack.level == hero.level && stack.row == hero.row && stack.col == hero.col ) {
+                    stack.row = hiddenRow;
+                    stack.col = 0;
+                    stack.level = -1;
+                    break;
+                }
+            hero.row = hiddenRow;
+            hero.col = 0;
+            hero.level = -1;
+        };
+        const auto placeHero = [&]( const size_t index, const int32_t row, const int32_t col, const int32_t level ) {
+            H4Map::Hero & hero = map.heroes[index];
+            for ( H4Map::ArmyStack & stack : map.armies )
+                if ( stack.hasHero && stack.level == hero.level && stack.row == hero.row && stack.col == hero.col ) {
+                    stack.row = row;
+                    stack.col = col;
+                    stack.level = level;
+                    break;
+                }
+            hero.row = row;
+            hero.col = col;
+            hero.level = level;
+        };
+        // The town screen's army at the gate as a hero's army slots, and back. A hero's slot keeps
+        // which hero it is (its own heroIndex, else the army's hero `heroIndex`).
+        const auto toTownArmy = []( const Kingdom::HeroState & state, const int32_t heroIndex ) {
+            Game::TownArmy army{};
+            for ( size_t i = 0; i < army.size(); ++i )
+                army[i] = { state.army[i].hero, state.army[i].creature, state.army[i].count,
+                            state.army[i].hero ? ( state.army[i].heroIndex >= 0 ? state.army[i].heroIndex : heroIndex ) : -1 };
+            return army;
+        };
+        const auto fromTownArmy = []( const Game::TownArmy & army, Kingdom::HeroState & state ) {
+            for ( size_t i = 0; i < army.size(); ++i ) {
+                state.army[i].hero = army[i].hero;
+                state.army[i].creature = army[i].empty() || army[i].hero ? -1 : army[i].creature;
+                state.army[i].count = army[i].empty() || army[i].hero ? 0 : army[i].count;
+                state.army[i].heroIndex = army[i].hero ? army[i].heroIndex : -1;
+            }
+            state.armyFilled = true;
+        };
+        // The hero leading an army: `preferred` when it is in it, else the first hero.
+        const auto heroIn = []( const Game::TownArmy & army, const int32_t preferred ) {
+            for ( const Game::TownArmySlot & slot : army )
+                if ( slot.hero && slot.heroIndex == preferred && preferred >= 0 )
+                    return preferred;
+            for ( const Game::TownArmySlot & slot : army )
+                if ( slot.hero )
+                    return slot.heroIndex;
+            return -1;
+        };
+        const auto anyStack = []( const Game::TownArmy & army ) {
+            return std::any_of( army.begin(), army.end(), []( const Game::TownArmySlot & slot ) { return !slot.empty(); } );
+        };
+        // A new army of the player's without a hero, made of the creatures of `army` (a hero's slot
+        // left out), standing at (row, col); its state is parked. Returns its map.armies index.
+        const auto addHeroless = [&]( const Game::TownArmy & army, const int32_t row, const int32_t col, const int32_t level, const int32_t movement ) {
+            H4Map::ArmyStack stack;
+            stack.row = row;
+            stack.col = col;
+            stack.level = level;
+            stack.player = heroPlayer;
+            Kingdom::HeroState state;
+            for ( size_t i = 0; i < army.size(); ++i ) {
+                if ( army[i].empty() || army[i].hero )
+                    continue;
+                stack.creatures.emplace_back( static_cast<uint16_t>( army[i].creature ), static_cast<uint16_t>( army[i].count ) );
+                stack.slots.push_back( static_cast<uint8_t>( i ) );
+            }
+            fromTownArmy( army, state );
+            for ( Kingdom::HeroState::ArmySlot & slot : state.army )
+                slot.hero = false;
+            state.movement = movement;
+            state.started = true;
+            map.armies.push_back( std::move( stack ) );
+            kingdom.parkedArmies[map.armies.size() - 1] = state;
+            return map.armies.size() - 1;
+        };
+        // The player's other army to play when the one at the gate is gone: its first hero on the
+        // map, else its next army without a hero.
+        const auto requestAnotherArmy = [&]( const std::optional<size_t> skipHero, const std::optional<size_t> skipArmy ) {
+            for ( size_t i = 0; i < map.heroes.size(); ++i )
+                if ( map.heroes[i].player == heroPlayer && map.heroes[i].level >= 0 && i != skipHero.value_or( map.heroes.size() ) ) {
+                    kingdom.requestedHero = i;
+                    return true;
+                }
+            for ( size_t i = 0; i < map.armies.size(); ++i ) {
+                const H4Map::ArmyStack & stack = map.armies[i];
+                if ( !stack.hasHero && stack.player == heroPlayer && stack.level >= 0 && !stack.creatures.empty() && i != skipArmy.value_or( map.armies.size() ) ) {
+                    kingdom.requestedArmy = i;
+                    return true;
+                }
+            }
+            return false;
+        };
+        // How many armies the player has on the map (heroes, and armies without one).
+        const auto armiesOnMap = [&]() {
+            int32_t count = 0;
+            for ( const H4Map::Hero & hero : map.heroes )
+                count += hero.player == heroPlayer && hero.level >= 0 ? 1 : 0;
+            for ( const H4Map::ArmyStack & stack : map.armies )
+                count += !stack.hasHero && stack.player == heroPlayer && stack.level >= 0 && !stack.creatures.empty() ? 1 : 0;
+            return count;
+        };
+        // Nothing of the player's is left on the map to play (Kingdom::noArmy): the played hero's
+        // state is parked, and the screen goes on without a played army from the next entry. The
+        // caller returns -7 with nothing requested, which just enters the screen again.
+        const auto goIdle = [&]() {
+            if ( heroPlayed && heroPlayer < kingdom.heroes.size() ) {
+                if ( kingdom.parked.size() < map.heroes.size() )
+                    kingdom.parked.resize( map.heroes.size() );
+                kingdom.parked[kingdom.activeHero] = kingdom.heroes[heroPlayer];
+            }
+            kingdom.noArmy = true;
+            kingdom.idlePlayer = heroPlayer;
+            kingdom.activeArmy.reset();
+            if ( heroPlayer < kingdom.heroes.size() ) {
+                Kingdom::HeroState nothing;
+                nothing.armyFilled = true;
+                nothing.started = true;
+                nothing.movement = 0;
+                kingdom.heroes[heroPlayer] = nothing;
+            }
+        };
 
         // The path from the hero to `target`. A visitable object's cell as the target means "go
         // and visit it": the shortest way to any of its entrances, plus the step through the
         // entrance as the last tile (walked no further: the arrows stop in front of the object).
         const auto planPath = [&]( const TileCoord & target ) {
+            if ( idle )
+                return std::vector<TileCoord>{}; // no army to walk
+            // One of the player's own towns is walked into through its gate cells only (the horse
+            // shows there); the rest of it is clicked to select or open the town, so no path
+            // leads onto it (user decision, 2026-09-26).
+            if ( const auto visited = visitableAt.find( target ); visited != visitableAt.end() ) {
+                const Visitable & visitable = visitables[visited->second];
+                const bool gateCell = std::any_of( visitable.gates.begin(), visitable.gates.end(), [&target]( const auto & gate ) { return gate.second == target; } );
+                if ( visitable.town >= 0 && towns[static_cast<size_t>( visitable.town )].owner == heroPlayer && !gateCell )
+                    return std::vector<TileCoord>{};
+            }
             occupied.erase( TileCoord{ heroRow, heroCol } ); // the hero's own tile must not block the way out
+            // Another of the player's armies: the path ends with the step onto it (not walked).
+            const bool toFriend = friendAt.count( target ) != 0;
+            if ( toFriend )
+                occupied.erase( target );
             std::vector<TileCoord> path;
             const auto visitable = visitableAt.find( target );
             if ( visitable == visitableAt.end() ) {
@@ -2786,6 +3046,8 @@ namespace Game
                         path = std::move( way );
                 }
             }
+            if ( toFriend )
+                occupied.insert( target );
             occupied.insert( TileCoord{ heroRow, heroCol } );
             return path;
         };
@@ -2878,29 +3140,65 @@ namespace Game
         using ArmySlotInfo = Kingdom::HeroState::ArmySlot;
         static std::array<ArmySlotInfo, 7> noArmy{};
         std::array<ArmySlotInfo, 7> & army = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].army : noArmy;
-        if ( heroPlayer < kingdom.heroes.size() && !kingdom.heroes[heroPlayer].armyFilled ) {
-            kingdom.heroes[heroPlayer].armyFilled = true;
-            army = {};
-            const H4Map::ArmyStack * record = playingArmy ? &map.armies[*kingdom.activeArmy] : nullptr;
-            for ( const H4Map::ArmyStack & stack : map.armies )
-                if ( !playingArmy && stack.hasHero && stack.level == heroLevel && stack.row == startingHero.row && stack.col == startingHero.col )
-                    record = &stack;
-            // A played heroless army has no hero slot.
-            if ( !playingArmy ) {
+        // Fills an army's slots from its map record once: a hero's army (the hero at
+        // `hero`, its record the one with a hero on its tile) or an army without a hero (`record`).
+        const auto fillArmy = [&]( Kingdom::HeroState & state, const H4Map::Hero * hero, const H4Map::ArmyStack * record ) {
+            if ( state.armyFilled )
+                return;
+            state.armyFilled = true;
+            state.army = {};
+            if ( hero != nullptr )
+                for ( const H4Map::ArmyStack & stack : map.armies )
+                    if ( stack.hasHero && stack.level == hero->level && stack.row == hero->row && stack.col == hero->col )
+                        record = &stack;
+            // An army without a hero has no hero slot.
+            if ( hero != nullptr ) {
                 const int32_t heroSlot = record != nullptr && record->heroSlot >= 0 && record->heroSlot < 7 ? record->heroSlot : 0;
-                army[static_cast<size_t>( heroSlot )].hero = true;
+                state.army[static_cast<size_t>( heroSlot )].hero = true;
+                state.army[static_cast<size_t>( heroSlot )].heroIndex = static_cast<int32_t>( hero - map.heroes.data() );
             }
             if ( record != nullptr ) {
                 for ( size_t i = 0; i < record->creatures.size(); ++i ) {
                     size_t slot = i < record->slots.size() ? record->slots[i] : 7;
-                    if ( slot >= 7 || !army[slot].empty() ) // no place of its own: the first free one
-                        for ( slot = 0; slot < 7 && !army[slot].empty(); ++slot ) {
+                    if ( slot >= 7 || !state.army[slot].empty() ) // no place of its own: the first free one
+                        for ( slot = 0; slot < 7 && !state.army[slot].empty(); ++slot ) {
                         }
                     if ( slot < 7 && record->creatures[i].second > 0 )
-                        army[slot] = { false, record->creatures[i].first, record->creatures[i].second };
+                        state.army[slot] = { false, record->creatures[i].first, record->creatures[i].second };
                 }
             }
-        }
+        };
+        if ( heroPlayer < kingdom.heroes.size() )
+            fillArmy( kingdom.heroes[heroPlayer], heroPlayed ? &startingHero : nullptr, playingArmy ? &map.armies[*kingdom.activeArmy] : nullptr );
+        // Hero slots from before heroes had an index of their own are the played hero's.
+        if ( heroPlayed )
+            for ( ArmySlotInfo & slot : army )
+                if ( slot.hero && slot.heroIndex < 0 )
+                    slot.heroIndex = static_cast<int32_t>( kingdom.activeHero );
+        // A hero slot's hero (map.heroes index), its state (the played hero's is in
+        // kingdom.heroes, every other one's in `parked`) and its 52 px portrait.
+        const auto slotHero = [&]( const ArmySlotInfo & slot ) -> int32_t {
+            return !slot.hero ? -1 : slot.heroIndex >= 0 ? slot.heroIndex : heroPlayed ? static_cast<int32_t>( kingdom.activeHero ) : -1;
+        };
+        const auto heroStateOf = [&]( const int32_t index ) -> Kingdom::HeroState * {
+            if ( index < 0 || static_cast<size_t>( index ) >= map.heroes.size() )
+                return nullptr;
+            if ( heroPlayed && static_cast<size_t>( index ) == kingdom.activeHero )
+                return heroPlayer < kingdom.heroes.size() ? &kingdom.heroes[heroPlayer] : nullptr;
+            if ( kingdom.parked.size() < map.heroes.size() )
+                kingdom.parked.resize( map.heroes.size() );
+            return &kingdom.parked[static_cast<size_t>( index )];
+        };
+        std::map<int32_t, engine4heroes::Sprite> slotHeroPortraits;
+        const auto slotHeroPortrait = [&]( const ArmySlotInfo & slot ) -> const engine4heroes::Sprite * {
+            const int32_t index = slotHero( slot );
+            if ( index < 0 || static_cast<size_t>( index ) >= map.heroes.size() || ( heroPlayed && static_cast<size_t>( index ) == kingdom.activeHero ) )
+                return &heroPortrait52Art;
+            auto found = slotHeroPortraits.find( index );
+            if ( found == slotHeroPortraits.end() )
+                found = slotHeroPortraits.emplace( index, heroPortrait52( heroKeyword( map.heroes[static_cast<size_t>( index )], map.gameSeed ) ) ).first;
+            return &found->second;
+        };
         // The ring's movement: what is left today, but 0 when the next step of the army's path costs
         // more than that (FUN_00541830 against FUN_00523220) - the army cannot go on today.
         const auto ringMovement = [&]() {
@@ -2915,11 +3213,16 @@ namespace Game
         // +0x74), a hero's is (level + 1) x 100 (FUN_00730890, t_hero +0x6A0).
         const auto armyStrength = [&]() {
             int64_t strength = 0;
-            if ( heroPlayer < kingdom.heroes.size() )
+            if ( playingArmy && heroPlayer < kingdom.heroes.size() )
                 strength += static_cast<int64_t>( levelOfExperience( kingdom.heroes[heroPlayer].experience ) + 1 ) * 100;
-            for ( const ArmySlotInfo & slot : army )
-                if ( !slot.hero && slot.count > 0 )
+            for ( const ArmySlotInfo & slot : army ) {
+                if ( slot.hero ) {
+                    const Kingdom::HeroState * state = heroStateOf( slotHero( slot ) );
+                    strength += static_cast<int64_t>( levelOfExperience( state != nullptr ? state->experience : 0 ) + 1 ) * 100;
+                }
+                else if ( slot.count > 0 )
                     strength += static_cast<int64_t>( slot.count ) * AdvActor::creatureStrength( slot.creature );
+            }
             return static_cast<int32_t>( std::min<int64_t>( strength, std::numeric_limits<int32_t>::max() ) );
         };
         // How many pixels of each bar show, from the bottom. Movement: height x left / 1500, at most
@@ -2958,6 +3261,8 @@ namespace Game
         // and its army's strength from its seven slots, or from the map's army record until it
         // has been played (as the played hero's army is first filled, above).
         const auto activeRing = [&]() -> int {
+            if ( idle )
+                return -1;
             if ( playingArmy ) {
                 for ( size_t i = 0; i < ownArmies.size(); ++i )
                     if ( ownArmies[i] == *kingdom.activeArmy )
@@ -2990,7 +3295,7 @@ namespace Game
         };
         std::vector<engine4heroes::Sprite> ringPortraits;
         for ( const size_t index : ownHeroes )
-            ringPortraits.push_back( !playingArmy && index == kingdom.activeHero ? heroPortrait : scaledSprite( heroPortrait52( heroKeyword( map.heroes[index], map.gameSeed ) ), ringScale ) );
+            ringPortraits.push_back( heroPlayed && index == kingdom.activeHero ? heroPortrait : scaledSprite( heroPortrait52( heroKeyword( map.heroes[index], map.gameSeed ) ), ringScale ) );
         // The player's armies without a hero (map.armies indices) follow the heroes in the list, each
         // shown by its strongest stack's creature (🟡 the original's choice of leader is not
         // traced). The engine cannot play them yet: a click brings the view to one.
@@ -3036,17 +3341,25 @@ namespace Game
         // More heroes than rings: the list scrolls - the wheel over it, or the arrows of the
         // scrollbar at the "army_scrollbar" marker (the town list's control). Ring i shows
         // ownHeroes[armyListOffset + i]; the screen opens with the played hero in view.
-        size_t armyListOffset = 0;
+        size_t armyListOffset = kingdom.armyListOffset;
         int32_t armyScrollHeld = 0; // the arrow held down: -1 up, 1 down (drawVerticalScrollbar)
+        bool armyThumbDragged = false; // the thumb is being dragged (scrollTrack)
         const auto armyListMaximumOffset = [&]() {
             const size_t rings = ringRects().size();
             return listCount > rings ? listCount - rings : 0;
         };
+        // Where the list was, moved only as far as needed to show the played army.
         {
+            armyListOffset = std::min( armyListOffset, armyListMaximumOffset() );
             const int active = activeRing();
             const size_t rings = ringRects().size();
-            if ( active >= 0 && rings > 0 && static_cast<size_t>( active ) >= rings )
-                armyListOffset = std::min( static_cast<size_t>( active ) - rings + 1, armyListMaximumOffset() );
+            if ( active >= 0 && rings > 0 ) {
+                if ( static_cast<size_t>( active ) < armyListOffset )
+                    armyListOffset = static_cast<size_t>( active );
+                else if ( static_cast<size_t>( active ) >= armyListOffset + rings )
+                    armyListOffset = std::min( static_cast<size_t>( active ) - rings + 1, armyListMaximumOffset() );
+            }
+            kingdom.armyListOffset = armyListOffset;
         }
         const auto armyScrollMarker = adventureFrame.named.find( "army_scrollbar" );
         const engine4heroes::Rect armyScrollBox = armyScrollMarker == adventureFrame.named.end()
@@ -3351,7 +3664,7 @@ namespace Game
         const auto armyHolderIcons = [&]( const ArmySlotInfo & slot ) {
             std::vector<std::pair<int32_t, std::string>> icons;
             if ( slot.hero ) {
-                for ( const auto & [skill, mastery] : panelSkillOrder( startingSkills( startingHero ) ) )
+                for ( const auto & [skill, mastery] : panelSkillOrder( startingSkills( slotHero( slot ) >= 0 ? map.heroes[static_cast<size_t>( slotHero( slot ) )] : startingHero ) ) )
                     icons.emplace_back( skill * 5 + mastery, skillKeywords[static_cast<size_t>( skill )] );
             }
             else {
@@ -3380,6 +3693,10 @@ namespace Game
                     engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
             }
             const std::vector<ArmySlotInfo> slots = armySlots();
+            // No army played (the screen runs without one, Kingdom::noArmy): the frame as heroes4.exe
+            // shows it then - the four stat icons without values, the empty holders and the seven
+            // empty rings, none of them selected - and no name, stats, morale or luck.
+            const bool emptyArmy = std::all_of( slots.begin(), slots.end(), []( const ArmySlotInfo & s ) { return s.empty(); } );
             // An empty slot shows nothing: fall back to the hero's, or the first stack.
             if ( selectedArmySlot < 0 || selectedArmySlot >= static_cast<int32_t>( slots.size() ) || slots[static_cast<size_t>( selectedArmySlot )].empty() ) {
                 const auto hero = std::find_if( slots.begin(), slots.end(), []( const ArmySlotInfo & s ) { return s.hero; } );
@@ -3390,6 +3707,10 @@ namespace Game
             const Kingdom::HeroState * hero = heroPlayer < kingdom.heroes.size() ? &kingdom.heroes[heroPlayer] : nullptr;
             const int32_t movement = hero != nullptr ? hero->movement : 0;
             shownArmyInfo = { selectedArmySlot, movement, hero != nullptr ? hero->experience : 0 };
+            // A hero slot shows that hero: the played one, or one riding along in the army.
+            const int32_t shownIndex = slotHero( slot );
+            const H4Map::Hero & shownHero = shownIndex >= 0 ? map.heroes[static_cast<size_t>( shownIndex )] : startingHero;
+            const Kingdom::HeroState * heroShown = slot.hero ? heroStateOf( shownIndex ) : hero;
 
             // The hidden art, shown now there is an army.
             for ( const char * name : { "creature icon holders", "health_icon", "damage_icon", "move_icon", "mana_icon" } )
@@ -3425,16 +3746,19 @@ namespace Game
             // bonus (a t_artifact visitor over the equipped slots); a creature gets 0. ❓ Not yet:
             // artifacts are carried but not equipped, so it is 0 here too.
             std::string name, classLine, health, damage, mana;
-            const std::vector<std::pair<int32_t, std::string>> holderIcons = armyHolderIcons( slot );
-            if ( slot.hero ) {
-                const int32_t level = hero != nullptr ? levelOfExperience( hero->experience ) : 1;
-                name = heroDisplayName( startingHero, map.gameSeed );
+            const std::vector<std::pair<int32_t, std::string>> holderIcons = emptyArmy ? std::vector<std::pair<int32_t, std::string>>{} : armyHolderIcons( slot );
+            if ( emptyArmy ) {
+                // Nothing to name or count.
+            }
+            else if ( slot.hero ) {
+                const int32_t level = heroShown != nullptr ? levelOfExperience( heroShown->experience ) : 1;
+                name = heroDisplayName( shownHero, map.gameSeed );
                 classLine = "Level " + std::to_string( level )
-                            + ( startingHero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[startingHero.mainClass] : std::string() );
+                            + ( shownHero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[shownHero.mainClass] : std::string() );
                 health = std::to_string( ( 100 * ( ( 100 * level - 100 ) / 10 + 100 ) ) / 100 );
                 damage = std::to_string( 16 + ( 16 * level - 16 ) / 10 ) + "-" + std::to_string( 24 + ( 24 * level - 24 ) / 10 );
-                const std::vector<std::pair<int32_t, int32_t>> skills = startingSkills( startingHero );
-                int32_t spellPoints = 10 + ( hero != nullptr ? hero->spellPoints : 0 );
+                const std::vector<std::pair<int32_t, int32_t>> skills = startingSkills( shownHero );
+                int32_t spellPoints = 10 + ( heroShown != nullptr ? heroShown->spellPoints : 0 );
                 for ( const auto & [skill, mastery] : skills )
                     if ( skill == 21 || skill == 24 || skill == 27 || skill == 30 || skill == 33 )
                         spellPoints += ( mastery * 5 + 5 ) * 2;
@@ -3471,13 +3795,14 @@ namespace Game
             write( "hero_class", classLine, engine4heroes::FontSize::SMALL );
             write( "creature_health", health, engine4heroes::FontSize::SMALL, 2 );
             write( "creature_damage", damage, engine4heroes::FontSize::SMALL, 2 );
-            write( "creature_move", std::to_string( movement / 100 ) + " / " + std::to_string( dailyLandMovement / 100 ), engine4heroes::FontSize::SMALL, 2 );
+            if ( !emptyArmy )
+                write( "creature_move", std::to_string( movement / 100 ) + " / " + std::to_string( dailyLandMovement / 100 ), engine4heroes::FontSize::SMALL, 2 );
             write( "creature_mana", mana, engine4heroes::FontSize::SMALL, 2 );
             // Morale and luck: 0 with nothing to change them. ❓ Not yet: what changes them.
             for ( const auto & [marker, icon] : { std::pair<const char *, const char *>{ "morale", "0 morale" }, { "luck", "0 luck" } } ) {
                 const engine4heroes::Sprite * piece = namedPiece( marker );
                 const auto found = moraleIcons.find( icon );
-                if ( piece != nullptr && found != moraleIcons.end() )
+                if ( !emptyArmy && piece != nullptr && found != moraleIcons.end() )
                     engine4heroes::Blit( found->second, display, piece->x() + ( piece->width() - found->second.width() ) / 2,
                                          piece->y() + ( piece->height() - found->second.height() ) / 2 );
             }
@@ -3490,12 +3815,12 @@ namespace Game
                     // The piece's origin: its own point less its offset in the layer.
                     const int32_t originX = x - place.piece->x(), originY = y - place.piece->y();
                     if ( i < slots.size() && !slots[i].empty() && static_cast<int32_t>( i ) != liftedArmySlot ) {
-                        const engine4heroes::Sprite * portrait = slots[i].hero ? &heroPortrait52Art : creatureIcon( slots[i].creature );
+                        const engine4heroes::Sprite * portrait = slots[i].hero ? slotHeroPortrait( slots[i] ) : creatureIcon( slots[i].creature );
                         if ( portrait != nullptr && !portrait->empty() )
                             engine4heroes::Blit( *portrait, display, originX + creatureRingArt.portrait.x, originY + creatureRingArt.portrait.y );
                     }
                     const engine4heroes::Sprite & ring
-                        = static_cast<int32_t>( i ) == selectedArmySlot && place.highlight != nullptr ? *place.highlight : *place.piece;
+                        = !emptyArmy && static_cast<int32_t>( i ) == selectedArmySlot && place.highlight != nullptr ? *place.highlight : *place.piece;
                     engine4heroes::Blit( ring, display, originX + ring.x(), originY + ring.y() );
                 }
             }
@@ -3656,7 +3981,7 @@ namespace Game
         // wherever it has walked to. Skipping its current tile instead left the start-tile army
         // drawn as a second, frozen hero after re-entering this screen (settings dialog, level
         // change) - and, had it walked onto another army, would have hidden that one.
-        ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel ? startingHero.row : -1, viewLevel == heroLevel ? startingHero.col : -1 );
+        ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel && !idle ? startingHero.row : -1, viewLevel == heroLevel && !idle ? startingHero.col : -1 );
         ObjectRenderer::Scene objectScene = baseScene;
 
         // The map rectangle: the straight-cut map edge on three sides, 255 px of sky above the
@@ -4033,6 +4358,7 @@ namespace Game
         size_t townListMaximumOffset = townSelectionChoices.size() > townListVisible ? townSelectionChoices.size() - townListVisible : 0;
         size_t townListOffset = 0;
         int32_t townScrollHeld = 0; // the arrow held down: -1 up, 1 down (drawVerticalScrollbar)
+        bool townThumbDragged = false;
         std::array<engine4heroes::Rect, 3> townSelectionHitRects{};
         std::vector<std::string> scrollNames;
         std::vector<engine4heroes::Sprite> townScrollArt;
@@ -4287,7 +4613,7 @@ namespace Game
         // - most of them do, the game rolls it at start - falls back to the coloured marker.
         // A played heroless army walks as its leading creature (the adventure map's own creature
         // actor, as ObjectRenderer::addArmies draws a stack without a hero).
-        const std::string heroActor = playingArmy ? AdvActor::creatureResource( armyLeader )
+        const std::string heroActor = idle ? std::string() : playingArmy ? AdvActor::creatureResource( armyLeader )
                                                   : AdvActor::heroResource( startingHero.mainClass, startingHero.gender, startingHero.portrait );
 
         // How the hero is animated (ADVENTURE_MAP.md 43f). A hero actor has six action groups -
@@ -4477,7 +4803,7 @@ namespace Game
         // everything. Empty when it is on the other level or has no actor art.
         const auto heroEntries = [&]() {
             std::vector<ObjectRenderer::Entry> entries;
-            if ( viewLevel != heroLevel || heroModel == nullptr )
+            if ( idle || viewLevel != heroLevel || heroModel == nullptr )
                 return entries;
             ObjectRenderer::Entry & entry = heroScene.entries.front();
             entry.model = heroModel;
@@ -4509,7 +4835,7 @@ namespace Game
         };
         // Only for a hero without actor art: the coloured marker, drawn over the finished view.
         const auto drawHero = [&]() {
-            if ( viewLevel != heroLevel || heroModel != nullptr )
+            if ( idle || viewLevel != heroLevel || heroModel != nullptr )
                 return;
             const engine4heroes::Rect r = heroMarkerRect();
             const int32_t left = std::max( r.x, 0 ), top = std::max( r.y, 0 );
@@ -4673,7 +4999,7 @@ namespace Game
         // materials panel and what can be heard.
         const auto refreshAfterVisit = [&]() {
             baseScene = ObjectRenderer::prepare( map, viewLevel );
-            ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel ? startingHero.row : -1, viewLevel == heroLevel ? startingHero.col : -1 );
+            ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel && !idle ? startingHero.row : -1, viewLevel == heroLevel && !idle ? startingHero.col : -1 );
             buildArrowScene( pendingPath );
             drawMaterials( true );
             sceneChanged = true;
@@ -5287,7 +5613,7 @@ namespace Game
                 objectBlocked.erase( cell );
             }
             baseScene = ObjectRenderer::prepare( map, viewLevel );
-            ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel ? startingHero.row : -1, viewLevel == heroLevel ? startingHero.col : -1 );
+            ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel && !idle ? startingHero.row : -1, viewLevel == heroLevel && !idle ? startingHero.col : -1 );
             buildArrowScene( pendingPath );
             if ( !campfire && !treasure ) {
                 // The pile's tile, raised to its terrain height like the pile itself.
@@ -5409,6 +5735,14 @@ namespace Game
             const auto enterObjectIfNext = [&]() {
                 if ( pendingPath.empty() )
                     return false;
+                // The next step is onto another of the player's armies: stop and meet it.
+                if ( const auto other = friendAt.find( pendingPath.front() ); other != friendAt.end() ) {
+                    heroFacing = facingOf( pendingPath.front().row - heroRow, pendingPath.front().col - heroCol );
+                    armyToMeet = other->second;
+                    pendingPath.clear();
+                    buildArrowScene( pendingPath );
+                    return true;
+                }
                 const auto visitable = visitableAt.find( pendingPath.front() );
                 if ( visitable == visitableAt.end() )
                     return false;
@@ -5848,6 +6182,7 @@ namespace Game
         constexpr int32_t cursorPointer = -1;
         constexpr int32_t cursorMove = -3;
         constexpr int32_t cursorActivate = -4; // the rearing horse: the path ends by visiting an object
+        constexpr int32_t cursorExchange = -6; // the path ends by meeting another of the player's armies
         int32_t shownCursor = -2;
         int32_t shownCursorTurns = 1;
         // A stack being dragged in the army strip: the pressed slot (-1 for none), whether the
@@ -5864,7 +6199,7 @@ namespace Game
                 if ( shownCursor == cursorDrag )
                     return;
                 const ArmySlotInfo & stack = army[static_cast<size_t>( armyDragFrom )];
-                const engine4heroes::Sprite * portrait = stack.hero ? &heroPortrait52Art : creatureIcon( stack.creature );
+                const engine4heroes::Sprite * portrait = stack.hero ? slotHeroPortrait( stack ) : creatureIcon( stack.creature );
                 if ( portrait != nullptr && !portrait->empty() ) {
                     shownCursor = cursorDrag;
                     Cursor::Get().setCustomImage( *portrait, { portrait->width() / 2, portrait->height() / 2 } );
@@ -5875,6 +6210,8 @@ namespace Game
             int32_t wanted = cursorPointer;
             if ( overBorder && scrollCursors.valid() && ( step.x != 0 || step.y != 0 ) )
                 wanted = ( step.y + 1 ) * 3 + ( step.x + 1 );
+            else if ( exchangeCursor.valid() && !hoverPath.empty() && friendAt.count( hoverTile ) != 0 )
+                wanted = cursorExchange;
             else if ( activateCursor.valid() && !hoverPath.empty() && visitableAt.count( hoverTile ) != 0 )
                 wanted = cursorActivate;
             else if ( moveCursor.valid() && !hoverPath.empty() )
@@ -5883,7 +6220,7 @@ namespace Game
             // 2, 3, 4+): the path walked day by day with today's movement left and 1500 each day
             // after, every step paid in full or ending the day (ADVENTURE_MAP.md 49).
             int32_t turns = 1;
-            if ( wanted == cursorMove || wanted == cursorActivate ) {
+            if ( wanted == cursorMove || wanted == cursorActivate || wanted == cursorExchange ) {
                 int32_t left = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].movement : dailyLandMovement;
                 TileCoord previous{ heroRow, heroCol };
                 for ( const TileCoord & tile : hoverPath ) {
@@ -5902,8 +6239,8 @@ namespace Game
                 return;
             shownCursor = wanted;
             shownCursorTurns = turns;
-            if ( wanted == cursorMove || wanted == cursorActivate ) {
-                const MoveCursor & cursor = wanted == cursorMove ? moveCursor : activateCursor;
+            if ( wanted == cursorMove || wanted == cursorActivate || wanted == cursorExchange ) {
+                const MoveCursor & cursor = wanted == cursorMove ? moveCursor : wanted == cursorExchange ? exchangeCursor : activateCursor;
                 const engine4heroes::Sprite * horse = cursor.forTurns( turns );
                 if ( horse != nullptr ) {
                     Cursor::Get().setCustomImage( *horse, { cursor.hotspot.x - horse->x(), cursor.hotspot.y - horse->y() } );
@@ -6113,7 +6450,17 @@ namespace Game
         //   - the buttons: ok_button closes it, dismiss removes the selected stack.
         // ❓ Not yet: the army list on the right, equipping artifacts, the spell book, the
         // formation and move-army buttons, the Split button (Shift-drag splits), the biography.
-        const auto showArmyScreen = [&]( const std::string & previewPath ) {
+        // Set when the army screen left the lower row to set off as a new army: its tile and slots.
+        std::optional<std::pair<TileCoord, std::array<ArmySlotInfo, 7>>> armySplit;
+        // Another of the player's armies met on the map: its slots fill the screen's lower row, and
+        // its hero (none for an army without one) is shown for that row.
+        struct ArmyMeeting
+        {
+            std::array<ArmySlotInfo, 7> * slots{ nullptr };
+            const H4Map::Hero * hero{ nullptr };
+            Kingdom::HeroState * state{ nullptr };
+        };
+        const auto showArmyScreen = [&]( const std::string & previewPath, ArmyMeeting * meeting = nullptr ) {
             const std::map<std::string, engine4heroes::Sprite> layout = layerByName( "layers.dialog.army.layout.h4d" );
             if ( layout.empty() )
                 return;
@@ -6132,44 +6479,88 @@ namespace Game
                 if ( const engine4heroes::Sprite * piece = part( name ) )
                     engine4heroes::Blit( *piece, display, ox + piece->x(), oy + piece->y() );
             };
-            // The doll: the class's alignment and kind, and the hero's gender.
+            // What the screen shows of a hero: the doll (the class's alignment and kind, and the
+            // hero's gender) and the 82 px portrait. When two armies meet, the lower row's hero is
+            // another one than the played hero.
             static constexpr std::array<const char *, 11> dollNames{ "life_might",  "life_magic",   "order_might", "order_magic",  "death_might", "death_magic",
                                                                      "chaos_might", "chaos_magic", "nature_might", "nature_magic", "might_might" };
-            const std::map<std::string, engine4heroes::Sprite> doll
-                = startingHero.mainClass < dollNames.size()
-                      ? layerByName( std::string( "layers.dialog.army." ) + dollNames[startingHero.mainClass] + ( startingHero.gender == 1 ? "_male" : "_female" ) + ".h4d" )
-                      : std::map<std::string, engine4heroes::Sprite>{};
-            engine4heroes::Sprite heroPortrait82 = heroPortrait52( heroKeyword( startingHero, map.gameSeed ), 82 );
-            const engine4heroes::Rect portraitBox = area( "creature_portrait" );
             const engine4heroes::Rect portraitBorder = area( "Portrait_Border" );
-            const int32_t portraitX = portraitBorder.x + ( portraitBorder.width - heroPortrait82.width() ) / 2;
-            const int32_t portraitY = portraitBorder.y + ( portraitBorder.height - heroPortrait82.height() ) / 2;
-            if ( const engine4heroes::Sprite * border = part( "Portrait_Border" ); border != nullptr && !heroPortrait82.empty() ) {
-                // The 82 px portrait reaches beneath the translucent gold rim. Clip it to the
-                // border's opening so bright portrait edges do not show through the rim.
-                for ( int32_t y = 0; y < heroPortrait82.height(); ++y ) {
-                    const int32_t by = portraitY + y - portraitBorder.y;
-                    for ( int32_t x = 0; x < heroPortrait82.width(); ++x ) {
-                        const int32_t bx = portraitX + x - portraitBorder.x;
-                        if ( bx < 0 || by < 0 || bx >= border->width() || by >= border->height() )
-                            continue;
-                        uint32_t & pixel = heroPortrait82.image()[y * heroPortrait82.width() + x];
-                        const uint32_t borderAlpha = border->image()[by * border->width() + bx] >> 24;
-                        const uint32_t alpha = ( ( pixel >> 24 ) * ( 255 - borderAlpha ) ) / 255;
-                        pixel = ( pixel & 0x00ffffff ) | ( alpha << 24 );
+            struct HeroView
+            {
+                const H4Map::Hero * hero{ nullptr };
+                const Kingdom::HeroState * state{ nullptr };
+                std::map<std::string, engine4heroes::Sprite> doll;
+                engine4heroes::Sprite portrait82;
+                engine4heroes::Sprite portrait52;
+                int32_t portraitX{ 0 };
+                int32_t portraitY{ 0 };
+            };
+            const auto heroView = [&]( const H4Map::Hero & hero, const Kingdom::HeroState * state ) {
+                HeroView view;
+                view.hero = &hero;
+                view.state = state;
+                if ( hero.mainClass < dollNames.size() )
+                    view.doll = layerByName( std::string( "layers.dialog.army." ) + dollNames[hero.mainClass] + ( hero.gender == 1 ? "_male" : "_female" ) + ".h4d" );
+                view.portrait82 = heroPortrait52( heroKeyword( hero, map.gameSeed ), 82 );
+                view.portraitX = portraitBorder.x + ( portraitBorder.width - view.portrait82.width() ) / 2;
+                view.portraitY = portraitBorder.y + ( portraitBorder.height - view.portrait82.height() ) / 2;
+                if ( const engine4heroes::Sprite * border = part( "Portrait_Border" ); border != nullptr && !view.portrait82.empty() ) {
+                    // The 82 px portrait reaches beneath the translucent gold rim. Clip it to the
+                    // border's opening so bright portrait edges do not show through the rim.
+                    for ( int32_t y = 0; y < view.portrait82.height(); ++y ) {
+                        const int32_t by = view.portraitY + y - portraitBorder.y;
+                        for ( int32_t x = 0; x < view.portrait82.width(); ++x ) {
+                            const int32_t bx = view.portraitX + x - portraitBorder.x;
+                            if ( bx < 0 || by < 0 || bx >= border->width() || by >= border->height() )
+                                continue;
+                            uint32_t & pixel = view.portrait82.image()[y * view.portrait82.width() + x];
+                            const uint32_t borderAlpha = border->image()[by * border->width() + bx] >> 24;
+                            const uint32_t alpha = ( ( pixel >> 24 ) * ( 255 - borderAlpha ) ) / 255;
+                            pixel = ( pixel & 0x00ffffff ) | ( alpha << 24 );
+                        }
                     }
                 }
-            }
+                return view;
+            };
+            Kingdom::HeroState * heroState = heroPlayer < kingdom.heroes.size() ? &kingdom.heroes[heroPlayer] : nullptr;
+            // The views of the heroes in the rings, by map.heroes index, built when first shown:
+            // an army can carry several heroes, and a meeting brings the other army's.
+            std::map<int32_t, HeroView> heroViews;
+            const auto heroViewOf = [&]( const int32_t index ) -> const HeroView & {
+                auto found = heroViews.find( index );
+                if ( found == heroViews.end() ) {
+                    const H4Map::Hero & hero = index >= 0 && static_cast<size_t>( index ) < map.heroes.size() ? map.heroes[static_cast<size_t>( index )] : startingHero;
+                    HeroView view = heroView( hero, heroStateOf( index ) );
+                    ArmySlotInfo slot;
+                    slot.hero = true;
+                    slot.heroIndex = index;
+                    view.portrait52 = *slotHeroPortrait( slot );
+                    found = heroViews.emplace( index, std::move( view ) ).first;
+                }
+                return found->second;
+            };
             engine4heroes::Image snapshot;
             engine4heroes::Copy( display, snapshot );
 
             // The screen's fourteen slots: 0-6 the army, 7-13 the lower row, where the original
             // gathers the troops that leave as a new army (FUN_00527E70 builds the screen over
-            // Double_Ring_Background when opened from the adventure map). The engine plays one
-            // army, so what is left in the lower row goes back up when the screen closes
-            // (returnLowerRow). ❓ Not yet: leaving the lower row on the map as a second army.
+            // Double_Ring_Background when opened from the adventure map). What is left in the
+            // lower row sets off as an army of its own when the screen closes (closeRows).
+            // When two of the player's armies meet (`meeting`), the lower row is the other army.
             std::array<ArmySlotInfo, 7> lower{};
+            if ( meeting != nullptr )
+                lower = *meeting->slots;
+            // Every hero ring names its hero, so heroes keep who they are as they change rows.
+            for ( ArmySlotInfo & slot : army )
+                if ( slot.hero && slot.heroIndex < 0 )
+                    slot.heroIndex = slotHero( slot );
+            if ( meeting != nullptr && meeting->hero != nullptr )
+                for ( ArmySlotInfo & slot : lower )
+                    if ( slot.hero && slot.heroIndex < 0 )
+                        slot.heroIndex = static_cast<int32_t>( meeting->hero - map.heroes.data() );
             const auto slotAt = [&]( const int32_t i ) -> ArmySlotInfo & { return i < 7 ? army[static_cast<size_t>( i )] : lower[static_cast<size_t>( i - 7 )]; };
+            // A ring's hero portrait.
+            const auto ringHeroPortrait = [&]( const int32_t i ) { return &heroViewOf( slotAt( i ).heroIndex ).portrait52; };
             int32_t selected = selectedArmySlot;
             int32_t lifted = -1;
             // The rings in two rows on Double_Ring_Background, from the corner of creature_circles:
@@ -6249,7 +6640,6 @@ namespace Game
             const engine4heroes::Rect potionArea = artSize( potionArt, "show_potions_released", area( "Hide_Potions_Button" ) );
             static constexpr std::array<const char *, 3> formationNames{ "loose", "tight", "square" };
             const auto formationArea = [&]( const size_t i ) { return area( ( std::string( formationNames[i] ) + "_Released" ).c_str() ); };
-            Kingdom::HeroState * heroState = heroPlayer < kingdom.heroes.size() ? &kingdom.heroes[heroPlayer] : nullptr;
             bool splitMode = false;
             const auto rowEmpty = [&]( const int32_t first ) {
                 for ( int32_t i = first; i < first + 7; ++i )
@@ -6339,21 +6729,22 @@ namespace Game
                 engine4heroes::Copy( snapshot, display );
                 blitPart( "Background" );
                 const ArmySlotInfo & slot = slotAt( selected );
-                const Kingdom::HeroState * state = heroState;
+                const HeroView & view = heroViewOf( slotAt( selected ).hero ? slotAt( selected ).heroIndex : slotHero( army[0] ) );
+                const Kingdom::HeroState * state = view.state;
                 std::map<std::string, std::string> values;
                 std::string name, classLine;
                 if ( slot.hero ) {
                     blitPart( "Hero_Background" );
                     blitPart( "Skill_Frame" );
                     const int32_t level = state != nullptr ? levelOfExperience( state->experience ) : 1;
-                    name = heroDisplayName( startingHero, map.gameSeed );
+                    name = heroDisplayName( *view.hero, map.gameSeed );
                     classLine = "Level " + std::to_string( level )
-                                + ( startingHero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[startingHero.mainClass] : std::string() );
-                    if ( !heroPortrait82.empty() ) {
-                        engine4heroes::Blit( heroPortrait82, display, portraitX, portraitY );
+                                + ( view.hero->mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[view.hero->mainClass] : std::string() );
+                    if ( !view.portrait82.empty() ) {
+                        engine4heroes::Blit( view.portrait82, display, view.portraitX, view.portraitY );
                     }
                     // Skills: the panel's order, four to a row (skill_1..4, then skill_row_2..5).
-                    const std::vector<std::pair<int32_t, int32_t>> all = startingSkills( startingHero );
+                    const std::vector<std::pair<int32_t, int32_t>> all = startingSkills( *view.hero );
                     const std::vector<std::pair<int32_t, int32_t>> ordered = panelSkillOrder( all );
                     for ( size_t i = 0; i < ordered.size() && i < 20; ++i ) {
                         const auto & [skill, mastery] = ordered[i];
@@ -6373,9 +6764,9 @@ namespace Game
                     }
                     // The doll and the backpack. ❓ Not yet: equipped artifacts - the hero carries
                     // what it found in the backpack.
-                    const auto dollBackground = doll.find( "background" );
+                    const auto dollBackground = view.doll.find( "background" );
                     const engine4heroes::Rect inventory = area( "hero_inventory" );
-                    if ( dollBackground != doll.end() )
+                    if ( dollBackground != view.doll.end() )
                         engine4heroes::Blit( dollBackground->second, display, inventory.x + dollBackground->second.x(), inventory.y + dollBackground->second.y() );
                     if ( state != nullptr ) {
                         // Sorting keeps the order but moves the potions ("artifacts.potions.*") last.
@@ -6514,7 +6905,7 @@ namespace Game
                     const int32_t originX = circles.x + place.x - place.piece->x(), originY = circles.y + place.y - place.piece->y();
                     const ArmySlotInfo & s = slotAt( static_cast<int32_t>( i ) );
                     if ( !s.empty() && static_cast<int32_t>( i ) != lifted ) {
-                        const engine4heroes::Sprite * portrait = s.hero ? &heroPortrait52Art : creatureIcon( s.creature );
+                        const engine4heroes::Sprite * portrait = s.hero ? ringHeroPortrait( static_cast<int32_t>( i ) ) : creatureIcon( s.creature );
                         if ( portrait != nullptr && !portrait->empty() )
                             engine4heroes::Blit( *portrait, display, originX + creatureRingArt.portrait.x, originY + creatureRingArt.portrait.y );
                     }
@@ -6641,15 +7032,52 @@ namespace Game
                         return { r, interfaceHelp( "army_screen", item ).second };
                 return { {}, {} };
             };
-            // Closing: the lower row goes back up (see `lower`). When the army cannot take it
-            // all, the screen stays open.
-            const auto returnLowerRow = [&]() {
+            // Closing: what is left in the lower row sets off as a new army on a free tile next to
+            // this one (settleArmies, after the screen). When the played hero was moved down and
+            // no other hero stays up, the rows swap, so the hero's army stays where it stands and
+            // the upper row's troops are the ones that leave. A lower row alone just moves up.
+            // When no tile around is free, the screen stays open.
+            // 🟡 Where heroes4.exe puts the new army is not traced; it stands next to the old one,
+            // as in the game.
+            // When two armies meet, the lower row is the other army's, as it was left.
+            const auto closeRows = [&]() {
+                if ( meeting != nullptr ) {
+                    *meeting->slots = lower;
+                    lower = {};
+                    return true;
+                }
+                const auto hasHero = []( const std::array<ArmySlotInfo, 7> & row, const std::optional<int32_t> which ) {
+                    return std::any_of( row.begin(), row.end(), [which]( const ArmySlotInfo & slot ) { return slot.hero && ( !which || slot.heroIndex == *which ); } );
+                };
+                if ( heroPlayed && hasHero( lower, static_cast<int32_t>( kingdom.activeHero ) ) && !hasHero( army, std::nullopt ) ) {
+                    std::swap( army, lower );
+                    selected = selected < 7 ? selected + 7 : selected - 7;
+                }
                 if ( rowEmpty( 7 ) )
                     return true;
-                if ( moveRow( 7, 0 ) )
-                    return true;
-                Game::showAdventureMessage( "", "There is no room in the army for all the troops in the lower row.", {} );
-                return false;
+                if ( rowEmpty( 0 ) )
+                    return moveRow( 7, 0 );
+                std::optional<TileCoord> place;
+                if ( viewLevel == heroLevel ) {
+                    const int32_t size = map.levels[static_cast<size_t>( heroLevel )].size();
+                    constexpr std::array<std::pair<int32_t, int32_t>, 8> around{
+                        { { 1, 0 }, { 0, 1 }, { 0, -1 }, { -1, 0 }, { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 } } };
+                    for ( const auto & [dRow, dCol] : around ) {
+                        const TileCoord tile{ heroRow + dRow, heroCol + dCol };
+                        if ( tile.row < 0 || tile.col < 0 || tile.row >= size || tile.col >= size || visitableAt.count( tile ) != 0
+                             || !isPassable( map, heroLevel, tile.row, tile.col, occupied ) )
+                            continue;
+                        place = tile;
+                        break;
+                    }
+                }
+                if ( !place ) {
+                    Game::showAdventureMessage( "", "There is no room next to the army for the troops in the lower row.", {} );
+                    return false;
+                }
+                armySplit = { *place, lower };
+                lower = {};
+                return true;
             };
 
             int32_t dragFrom = -1;
@@ -6702,7 +7130,7 @@ namespace Game
                 };
                 if ( events.MouseClickLeft( okButton.area() ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER )
                      || events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) ) {
-                    if ( returnLowerRow() )
+                    if ( closeRows() )
                         break;
                     keepSelection();
                     paint();
@@ -6763,7 +7191,7 @@ namespace Game
                     if ( !dragMoved && down && ( std::abs( mouse.x - pressedAt.x ) > 3 || std::abs( mouse.y - pressedAt.y ) > 3 ) ) {
                         dragMoved = true;
                         const ArmySlotInfo & s = slotAt( dragFrom );
-                        const engine4heroes::Sprite * portrait = s.hero ? &heroPortrait52Art : creatureIcon( s.creature );
+                        const engine4heroes::Sprite * portrait = s.hero ? ringHeroPortrait( dragFrom ) : creatureIcon( s.creature );
                         if ( portrait != nullptr && !portrait->empty() )
                             Cursor::Get().setCustomImage( *portrait, { portrait->width() / 2, portrait->height() / 2 } );
                         if ( !dragSplit ) {
@@ -6799,6 +7227,248 @@ namespace Game
                     selectedArmySlot = static_cast<int32_t>( i );
             engine4heroes::Copy( snapshot, display );
             display.render();
+        };
+        // A played army without a hero whose last stack was dismissed is gone: its record leaves
+        // the map (no creatures, no level, so nothing draws, blocks or lists it) and another of the
+        // player's armies is played - the first hero, else the next heroless army. True when the
+        // screen must hand over (-7).
+        const auto disbandIfEmpty = [&]() -> bool {
+            if ( !playingArmy || std::any_of( army.begin(), army.end(), []( const ArmySlotInfo & slot ) { return !slot.empty(); } ) )
+                return false;
+            H4Map::ArmyStack & stack = map.armies[*kingdom.activeArmy];
+            stack.creatures.clear();
+            stack.level = -1;
+            kingdom.parkedArmies.erase( *kingdom.activeArmy );
+            if ( !ownHeroes.empty() ) {
+                kingdom.requestedHero = ownHeroes.front();
+                return true;
+            }
+            for ( const size_t other : ownArmies )
+                if ( other != *kingdom.activeArmy && !map.armies[other].creatures.empty() ) {
+                    kingdom.requestedArmy = other;
+                    return true;
+                }
+            goIdle(); // the player's last army: nothing is left to play (🟡 defeat is not modelled)
+            return true;
+        };
+        // An army without a hero's map record, from its slots: what draws it, leads it and lists it.
+        const auto syncArmyRecord = [&]( H4Map::ArmyStack & stack, const std::array<ArmySlotInfo, 7> & slots ) {
+            stack.creatures.clear();
+            stack.slots.clear();
+            for ( size_t i = 0; i < slots.size(); ++i ) {
+                if ( slots[i].empty() || slots[i].hero )
+                    continue;
+                stack.creatures.emplace_back( static_cast<uint16_t>( slots[i].creature ), static_cast<uint16_t>( slots[i].count ) );
+                stack.slots.push_back( static_cast<uint8_t>( i ) );
+            }
+        };
+        // One of the two rows the army screen leaves behind: its slots, the tile its army stands on,
+        // and the army it was when the screen opened - a hero's (`hero`) or one without a hero
+        // (`army`), or none for troops splitting off - with the movement that army had left and
+        // its slots then (`before`).
+        struct SettledRow
+        {
+            std::array<ArmySlotInfo, 7> slots{};
+            TileCoord tile{};
+            std::optional<size_t> hero;
+            std::optional<size_t> army;
+            int32_t movement{ 0 };
+            std::array<ArmySlotInfo, 7> before{};
+        };
+        // Turns the two rows into armies on the map (a split, or two armies meeting). A row with
+        // heroes is led by its old hero if that one is still in it, else by the played hero, else
+        // by its first hero; the leader stands on the row's tile and holds the slots, the other
+        // heroes ride along off the map. A row of creatures only is an army without a hero (its old
+        // record, or a new one). An empty row's army leaves the map. A row that changed moves as
+        // far as the slower of the two armies still can (🟡 heroes4.exe gives each creature its
+        // own movement). Then the played hero's army is played on - else the upper row's - and the
+        // screen returns -6 (the map rebuilt) or -7 (another army played).
+        const auto settleArmies = [&]( std::array<SettledRow, 2> rows ) -> int32_t {
+            if ( kingdom.parked.size() < map.heroes.size() )
+                kingdom.parked.resize( map.heroes.size() );
+            const std::optional<size_t> playedHero = heroPlayed ? std::optional<size_t>( kingdom.activeHero ) : std::nullopt;
+            // The played army's record goes where it walked to, and its state joins the others.
+            if ( playedHero ) {
+                placeHero( *playedHero, heroRow, heroCol, heroLevel );
+                kingdom.parked[*playedHero] = kingdom.heroes[heroPlayer];
+            }
+            else {
+                map.armies[*kingdom.activeArmy].row = heroRow;
+                map.armies[*kingdom.activeArmy].col = heroCol;
+                kingdom.parkedArmies[*kingdom.activeArmy] = kingdom.heroes[heroPlayer];
+            }
+            const int32_t slower = std::min( rows[0].movement, rows[1].movement );
+            // Every hero in the rows goes off the map first (each to a place of its own), so no two
+            // records share a tile while the leaders are put back.
+            std::array<std::vector<size_t>, 2> heroes;
+            for ( size_t r = 0; r < 2; ++r )
+                for ( const ArmySlotInfo & slot : rows[r].slots )
+                    if ( slot.hero && slot.heroIndex >= 0 && static_cast<size_t>( slot.heroIndex ) < map.heroes.size() ) {
+                        heroes[r].push_back( static_cast<size_t>( slot.heroIndex ) );
+                        hideHero( static_cast<size_t>( slot.heroIndex ) );
+                    }
+            std::array<std::optional<size_t>, 2> leader, heroless;
+            for ( size_t r = 0; r < 2; ++r ) {
+                SettledRow & row = rows[r];
+                bool changed = false;
+                for ( size_t i = 0; i < row.slots.size(); ++i ) {
+                    const ArmySlotInfo & now = row.slots[i];
+                    const ArmySlotInfo & was = row.before[i];
+                    changed = changed || now.hero != was.hero || now.heroIndex != was.heroIndex || now.creature != was.creature || now.count != was.count;
+                }
+                const int32_t movement = changed ? slower : row.movement;
+                const bool anyStack = std::any_of( row.slots.begin(), row.slots.end(), []( const ArmySlotInfo & slot ) { return !slot.empty(); } );
+                const auto has = [&]( const std::optional<size_t> which ) {
+                    return which.has_value() && std::find( heroes[r].begin(), heroes[r].end(), *which ) != heroes[r].end();
+                };
+                if ( !heroes[r].empty() ) {
+                    leader[r] = has( row.hero ) ? *row.hero : has( playedHero ) ? *playedHero : heroes[r].front();
+                    placeHero( *leader[r], row.tile.row, row.tile.col, heroLevel );
+                    Kingdom::HeroState & state = kingdom.parked[*leader[r]];
+                    state.army = row.slots;
+                    state.armyFilled = true;
+                    state.movement = movement;
+                }
+                else if ( anyStack ) {
+                    if ( row.army ) {
+                        H4Map::ArmyStack & stack = map.armies[*row.army];
+                        syncArmyRecord( stack, row.slots );
+                        stack.row = row.tile.row;
+                        stack.col = row.tile.col;
+                        stack.level = heroLevel;
+                        Kingdom::HeroState & state = kingdom.parkedArmies[*row.army];
+                        state.army = row.slots;
+                        state.armyFilled = true;
+                        state.movement = movement;
+                        heroless[r] = *row.army;
+                    }
+                    else {
+                        Game::TownArmy troops{};
+                        for ( size_t i = 0; i < troops.size(); ++i )
+                            troops[i] = { false, row.slots[i].creature, row.slots[i].count, -1 };
+                        heroless[r] = addHeroless( troops, row.tile.row, row.tile.col, heroLevel, movement );
+                    }
+                }
+                // An army without a hero that no longer holds this row leaves the map.
+                if ( row.army && heroless[r] != row.army ) {
+                    H4Map::ArmyStack & stack = map.armies[*row.army];
+                    stack.creatures.clear();
+                    stack.slots.clear();
+                    stack.level = -1;
+                    kingdom.parkedArmies.erase( *row.army );
+                }
+            }
+            savedViewCenter = viewCenter;
+            // The army played on: the played hero's, wherever it went, else the upper row's.
+            std::optional<size_t> nextHero, nextArmy;
+            for ( size_t r = 0; r < 2 && playedHero && !nextHero; ++r )
+                if ( std::find( heroes[r].begin(), heroes[r].end(), *playedHero ) != heroes[r].end() )
+                    nextHero = leader[r];
+            for ( size_t r = 0; r < 2 && !nextHero && !nextArmy; ++r ) {
+                nextHero = leader[r];
+                if ( !nextHero )
+                    nextArmy = heroless[r];
+            }
+            if ( playedHero && nextHero == playedHero ) {
+                kingdom.heroes[heroPlayer] = kingdom.parked[*playedHero];
+                heroRow = map.heroes[*playedHero].row;
+                heroCol = map.heroes[*playedHero].col;
+                return -6;
+            }
+            if ( !playedHero && nextArmy == kingdom.activeArmy ) {
+                kingdom.heroes[heroPlayer] = kingdom.parkedArmies[*kingdom.activeArmy];
+                kingdom.parkedArmies.erase( *kingdom.activeArmy );
+                return -6;
+            }
+            // Another army is played. The hand-over (-7) parks the one played until now from
+            // kingdom.heroes and the hero's place: give it its settled state and tile.
+            if ( playedHero ) {
+                kingdom.heroes[heroPlayer] = kingdom.parked[*playedHero];
+                if ( map.heroes[*playedHero].level >= 0 ) {
+                    heroRow = map.heroes[*playedHero].row;
+                    heroCol = map.heroes[*playedHero].col;
+                }
+            }
+            else if ( const auto parked = kingdom.parkedArmies.find( *kingdom.activeArmy ); parked != kingdom.parkedArmies.end() )
+                kingdom.heroes[heroPlayer] = parked->second;
+            if ( nextHero )
+                kingdom.requestedHero = *nextHero;
+            else if ( nextArmy )
+                kingdom.requestedArmy = *nextArmy;
+            else if ( !requestAnotherArmy( playedHero, kingdom.activeArmy ) )
+                goIdle(); // nothing is left to play
+            return -7;
+        };
+        // The played army as the upper row.
+        const auto playedRow = [&]() {
+            SettledRow row;
+            row.slots = army;
+            row.before = army;
+            row.tile = TileCoord{ heroRow, heroCol };
+            if ( playingArmy )
+                row.army = *kingdom.activeArmy;
+            else
+                row.hero = kingdom.activeHero;
+            row.movement = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].movement : dailyLandMovement;
+            return row;
+        };
+        // The army screen left troops in its lower row (armySplit): they set off from their tile
+        // with the movement the army had left.
+        const auto splitArmy = [&]() -> int32_t {
+            SettledRow upper = playedRow(), lower;
+            upper.before = upper.slots; // what stayed up keeps its own movement
+            lower.slots = armySplit->second;
+            lower.tile = armySplit->first;
+            lower.movement = upper.movement;
+            lower.before = lower.slots;
+            armySplit.reset();
+            return settleArmies( { upper, lower } );
+        };
+        // The played army meets another of the player's (armyToMeet): the army screen with the other
+        // army in the lower row, where stacks and heroes change armies as they change slots
+        // (settleArmies).
+        // 🟡 heroes4.exe's meeting (FUN_00522560, same owner) is not traced past its entry; the two
+        // rows are the army screen's, as the game shows them.
+        const auto meetArmy = [&]( const FriendArmy & other ) -> int32_t {
+            Kingdom::HeroState * state = nullptr;
+            const H4Map::Hero * otherHero = nullptr;
+            TileCoord tile{};
+            if ( other.hero ) {
+                if ( kingdom.parked.size() < map.heroes.size() )
+                    kingdom.parked.resize( map.heroes.size() );
+                otherHero = &map.heroes[*other.hero];
+                tile = TileCoord{ otherHero->row, otherHero->col };
+                state = &kingdom.parked[*other.hero];
+                // A hero not played yet starts from what the map gives it, as the played one does.
+                if ( !state->started ) {
+                    state->started = true;
+                    state->experience = std::max( state->experience, experienceForLevel( otherHero->startLevel ) );
+                    state->damage += otherHero->attackBonus;
+                    state->defense += otherHero->defenseBonus;
+                    state->speed += otherHero->speedBonus;
+                    state->spellPoints += otherHero->spellPointsBonus;
+                }
+                fillArmy( *state, otherHero, nullptr );
+                for ( ArmySlotInfo & slot : state->army )
+                    if ( slot.hero && slot.heroIndex < 0 )
+                        slot.heroIndex = static_cast<int32_t>( *other.hero );
+            }
+            else {
+                tile = TileCoord{ map.armies[*other.army].row, map.armies[*other.army].col };
+                state = &kingdom.parkedArmies[*other.army];
+                fillArmy( *state, nullptr, &map.armies[*other.army] );
+            }
+            SettledRow upper = playedRow(), lower;
+            lower.hero = other.hero;
+            lower.army = other.army;
+            lower.tile = tile;
+            lower.movement = state->movement;
+            lower.before = state->army;
+            ArmyMeeting meeting{ &state->army, otherHero, state };
+            showArmyScreen( {}, &meeting );
+            upper.slots = army;
+            lower.slots = state->army;
+            return settleArmies( { upper, lower } );
         };
 
         // Diagnostic capture (Game::setAdventureCapture, engine4heroes.cpp --shot-map): scroll
@@ -6872,7 +7542,7 @@ namespace Game
                         std::cout << " " << after[material] - before[material];
                     std::cout << " (gold wood ore crystal sulfur mercury gems)" << std::endl;
                     baseScene = ObjectRenderer::prepare( map, viewLevel );
-                    ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel ? startingHero.row : -1, viewLevel == heroLevel ? startingHero.col : -1 );
+                    ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel && !idle ? startingHero.row : -1, viewLevel == heroLevel && !idle ? startingHero.col : -1 );
                 }
             }
             else if ( name == "tile" && colon != std::string::npos ) {
@@ -7050,6 +7720,148 @@ namespace Game
         auto lastFrame = std::chrono::steady_clock::now();
         auto nextFrame = lastFrame + frameInterval;
         auto lastRateCheck = lastFrame;
+        // Opens a town's screen with its army rows (TOWN_SCREEN.md 4h). The army at the town's gate
+        // is the visiting army: the played one when it stands there (always so when it walked in,
+        // `playedAtGate`); otherwise, if the gate tile is free, an empty row whose stacks form a new
+        // army there. Returns the screen's return code when the played army changed (-7: another
+        // is played) or the map must be rebuilt (-6), else nothing.
+        const auto openTown = [&]( const Town & town, bool playedAtGate ) -> std::optional<int32_t> {
+            const H4Map::PlacedObject & object = map.objects[town.object];
+            std::optional<TileCoord> gate;
+            for ( const Visitable & visitable : visitables )
+                if ( visitable.town >= 0 && &towns[static_cast<size_t>( visitable.town )] == &town && !visitable.gates.empty() )
+                    gate = visitable.gates.front().first;
+            if ( !idle && !playedAtGate && gate && object.level == heroLevel && gate->row == heroRow && gate->col == heroCol )
+                playedAtGate = true;
+            bool gateFree = false;
+            if ( !playedAtGate && gate ) {
+                gateFree = true;
+                for ( const H4Map::Hero & hero : map.heroes )
+                    gateFree = gateFree && !( hero.level == object.level && hero.row == gate->row && hero.col == gate->col );
+                for ( const H4Map::ArmyStack & stack : map.armies )
+                    gateFree = gateFree && !( stack.level == object.level && stack.row == gate->row && stack.col == gate->col );
+                gateFree = gateFree && !( !idle && heroLevel == object.level && heroRow == gate->row && heroCol == gate->col );
+            }
+            Kingdom::HeroState * visiting = playedAtGate && heroPlayer < kingdom.heroes.size() ? &kingdom.heroes[heroPlayer] : nullptr;
+            const int32_t playedHero = heroPlayed ? static_cast<int32_t>( kingdom.activeHero ) : -1;
+            Game::TownArmy visitors = visiting != nullptr ? toTownArmy( *visiting, playedHero ) : Game::TownArmy{};
+            Game::TownContext context{ &map.objects[town.object], heroPlayer < kingdom.materials.size() ? &kingdom.materials[heroPlayer] : nullptr, heroPlayer };
+            context.visitors = visiting != nullptr || gateFree ? &visitors : nullptr;
+            context.visitorsOwned = true;
+            // Every army may go in, the last one too (the screen then runs without one: goIdle).
+            context.visitorsMustRemain = false;
+            std::map<int32_t, engine4heroes::Sprite> portraits;
+            context.heroPortrait = [&]( const int32_t index ) -> const engine4heroes::Sprite * {
+                if ( index == playedHero )
+                    return &heroPortrait52Art;
+                if ( index < 0 || static_cast<size_t>( index ) >= map.heroes.size() )
+                    return nullptr;
+                auto found = portraits.find( index );
+                if ( found == portraits.end() )
+                    found = portraits.emplace( index, heroPortrait52( heroKeyword( map.heroes[static_cast<size_t>( index )], map.gameSeed ) ) ).first;
+                return &found->second;
+            };
+            const std::string modelBefore = map.objects[town.object].name;
+            Game::showTownScreen( town.faction, town.terrain, town.name, context );
+            // A fort, citadel or castle bought changes the town's model on the map (Town::refreshModel,
+            // its footprint and gate too): the map is rebuilt around it (-6).
+            const auto townRebuilt = [&]() -> std::optional<int32_t> {
+                if ( map.objects[town.object].name == modelBefore )
+                    return std::nullopt;
+                savedViewCenter = viewCenter;
+                return -6;
+            };
+            const int32_t heroNow = heroIn( visitors, playedHero );
+            if ( visiting == nullptr ) {
+                // Stacks moved out to an empty gate form a new army there: with a hero, the hero's
+                // (it waits parked until picked in the army list); without, an army of its own.
+                // 🟡 They set off with a full day's movement.
+                if ( !gateFree || !anyStack( visitors ) )
+                    return townRebuilt();
+                std::optional<size_t> newArmy;
+                if ( heroNow >= 0 ) {
+                    placeHero( static_cast<size_t>( heroNow ), gate->row, gate->col, object.level );
+                    if ( kingdom.parked.size() < map.heroes.size() )
+                        kingdom.parked.resize( map.heroes.size() );
+                    fromTownArmy( visitors, kingdom.parked[static_cast<size_t>( heroNow )] );
+                }
+                else {
+                    newArmy = addHeroless( visitors, gate->row, gate->col, object.level, dailyLandMovement );
+                }
+                savedViewCenter = viewCenter;
+                // With no army on the map until now, the new one is played.
+                if ( idle ) {
+                    if ( heroNow >= 0 )
+                        kingdom.requestedHero = static_cast<size_t>( heroNow );
+                    else
+                        kingdom.requestedArmy = newArmy;
+                    return -7;
+                }
+                return -6;
+            }
+            if ( heroNow == playedHero && anyStack( visitors ) ) {
+                fromTownArmy( visitors, *visiting ); // the same army, rearranged
+                return townRebuilt();
+            }
+            // The army played until now leaves the map: the played hero into the garrison, or an
+            // army without a hero emptied or joined by a hero.
+            if ( playedHero >= 0 )
+                hideHero( static_cast<size_t>( playedHero ) );
+            else {
+                H4Map::ArmyStack & stack = map.armies[*kingdom.activeArmy];
+                stack.creatures.clear();
+                stack.level = -1;
+                kingdom.parkedArmies.erase( *kingdom.activeArmy );
+            }
+            if ( heroNow >= 0 ) {
+                // A hero came out of the garrison: it leads the army at the gate.
+                placeHero( static_cast<size_t>( heroNow ), heroRow, heroCol, heroLevel );
+                if ( kingdom.parked.size() < map.heroes.size() )
+                    kingdom.parked.resize( map.heroes.size() );
+                Kingdom::HeroState & state = kingdom.parked[static_cast<size_t>( heroNow )];
+                fromTownArmy( visitors, state );
+                kingdom.requestedHero = static_cast<size_t>( heroNow );
+            }
+            else if ( anyStack( visitors ) ) {
+                // The hero stayed in; its creatures wait at the gate on their own.
+                kingdom.requestedArmy = addHeroless( visitors, heroRow, heroCol, heroLevel, visiting->movement );
+            }
+            else {
+                // Everything went in: play another of the player's armies, or none is left.
+                if ( !requestAnotherArmy( playedHero >= 0 ? std::optional<size_t>( playedHero ) : std::nullopt, kingdom.activeArmy ) )
+                    goIdle();
+            }
+            savedViewCenter = viewCenter;
+            return -7;
+        };
+
+        // Opens a town's screen from the town list or a double click on the town, then brings the
+        // map back as it was. Returns the screen's return code when the map has to be left.
+        const auto showTown = [&]( const Town & town ) -> std::optional<int32_t> {
+            Cursor::Get().SetThemes( Cursor::POINTER, true );
+            AudioManager::setAmbientSounds( {} );
+            if ( const std::optional<int32_t> code = openTown( town, false ) )
+                return code;
+            updateAmbientSounds();
+            shownCursor = -2;
+            hoverTile = TileCoord{ -1, -1 };
+            hoverPath.clear();
+            drawFrame();
+            drawArmyList( false );
+            drawArmyInfo( false );
+            drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+            redraw();
+            lastFrame = std::chrono::steady_clock::now();
+            nextFrame = lastFrame + frameInterval;
+            return std::nullopt;
+        };
+        // A click on one of the player's own towns on the map (its town list index and when), to
+        // tell a double click from two single ones. 🟡 500 ms, the Windows default double-click
+        // time; heroes4.exe's own test is not traced.
+        int32_t lastTownClick = -1;
+        uint32_t lastTownClickMs = 0;
+        constexpr uint32_t doubleClickMs = 500;
+
         while ( events.HandleEvents( true, true ) ) {
             if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) )
                 return -1;
@@ -7305,7 +8117,7 @@ namespace Game
                 if ( shownRingFill != std::make_pair( moveFill( ringMovement() ), strengthFill( armyStrength() ) ) )
                     drawArmyList( true );
                 // ... and the info area its movement and the hero's level.
-                if ( heroPlayer < kingdom.heroes.size()
+                if ( !idle && heroPlayer < kingdom.heroes.size()
                      && shownArmyInfo != std::make_tuple( selectedArmySlot, kingdom.heroes[heroPlayer].movement, kingdom.heroes[heroPlayer].experience ) )
                     drawArmyInfo( true );
 
@@ -7338,7 +8150,10 @@ namespace Game
                     Cursor::Get().SetThemes( Cursor::POINTER, true );
                     // The town screen has no adventure-map ambience; it comes back after.
                     AudioManager::setAmbientSounds( {} );
-                    Game::showTownScreen( town.faction, town.terrain, town.name );
+                    // The army at the gate is the town's visiting army: its stacks can change places
+                    // with the garrison's (TOWN_SCREEN.md 4h), and come back here after.
+                    if ( const std::optional<int32_t> code = openTown( town, true ) )
+                        return *code;
                     updateAmbientSounds();
                     shownCursor = -2;
                     hoverTile = TileCoord{ -1, -1 };
@@ -7350,6 +8165,13 @@ namespace Game
                     redraw();
                     lastFrame = std::chrono::steady_clock::now();
                     nextFrame = lastFrame + frameInterval;
+                }
+                // The army has stopped next to another of the player's armies: they meet.
+                if ( armyToMeet && heroPhase == HeroPhase::Stand ) {
+                    const FriendArmy other = *armyToMeet;
+                    armyToMeet.reset();
+                    Cursor::Get().SetThemes( Cursor::POINTER, true );
+                    return meetArmy( other );
                 }
                 // The hero has stopped at a campfire or a treasure object: its dialog, over the map with
                 // the object already gone.
@@ -7446,7 +8268,7 @@ namespace Game
                          && armyCanMove( heroLevel, TileCoord{ heroRow, heroCol }, kingdom.heroes[heroPlayer].movement, &shownPath ) )
                         return true;
                     for ( const size_t index : ownHeroes ) {
-                        if ( !playingArmy && index == kingdom.activeHero )
+                        if ( heroPlayed && index == kingdom.activeHero )
                             continue;
                         const H4Map::Hero & hero = map.heroes[index];
                         if ( armyCanMove( hero.level, TileCoord{ hero.row, hero.col }, kingdom.parked[index].movement, nullptr ) )
@@ -7571,6 +8393,37 @@ namespace Game
                     drawTownSelections( true );
                 }
             }
+            // A scrollbar's track: the thumb drags (the offset follows the pointer along the track)
+            // and a click beside it moves a page (the rings shown). The arrows are handled below.
+            // Track and thumb as drawVerticalScrollbar lays them out.
+            const auto scrollTrack = [&]( const engine4heroes::Rect & box, size_t & offset, const size_t maximum, const size_t page, bool & dragging ) {
+                if ( box.width <= 0 || maximum == 0 ) {
+                    dragging = false;
+                    return false;
+                }
+                const int32_t trackTop = box.y + 50, trackBottom = box.y + box.height - 56;
+                const int32_t travel = std::max( 1, trackBottom - trackTop - 27 );
+                const int32_t thumbY = trackTop + static_cast<int32_t>( std::min( offset, maximum ) * static_cast<size_t>( travel ) / maximum );
+                const engine4heroes::Rect track{ box.x - 4, trackTop, box.width + 8, trackBottom - trackTop };
+                const engine4heroes::Rect thumb{ box.x - 4, thumbY, box.width + 8, 27 };
+                const engine4heroes::Point pointer = events.getMouseCursorPos();
+                size_t next = offset;
+                if ( !events.isMouseLeftButtonPressed() )
+                    dragging = false;
+                else if ( !dragging && events.isMouseLeftButtonPressedInArea( thumb ) )
+                    dragging = true;
+                if ( dragging ) {
+                    const int32_t along = std::clamp( pointer.y - trackTop - 13, 0, travel );
+                    next = ( static_cast<size_t>( along ) * maximum + static_cast<size_t>( travel ) / 2 ) / static_cast<size_t>( travel );
+                }
+                else if ( events.MouseClickLeft( track ) ) {
+                    next = pointer.y < thumbY ? ( offset > page ? offset - page : 0 ) : std::min( maximum, offset + page );
+                }
+                if ( next == offset )
+                    return false;
+                offset = next;
+                return true;
+            };
             if ( const size_t maximumOffset = armyListMaximumOffset(); maximumOffset > 0 ) {
                 const engine4heroes::Rect & column = adventureFrame.heroList;
                 int32_t step = 0;
@@ -7579,9 +8432,11 @@ namespace Game
                 else if ( events.isMouseWheelDownInArea( column )
                           || events.MouseClickLeft( { armyScrollBox.x, armyScrollBox.y + armyScrollBox.height - 56, armyScrollBox.width, 56 } ) )
                     step = 1;
-                const size_t next = static_cast<size_t>( std::clamp<int64_t>( static_cast<int64_t>( armyListOffset ) + step, 0, static_cast<int64_t>( maximumOffset ) ) );
-                if ( step != 0 && next != armyListOffset ) {
+                size_t next = static_cast<size_t>( std::clamp<int64_t>( static_cast<int64_t>( armyListOffset ) + step, 0, static_cast<int64_t>( maximumOffset ) ) );
+                const bool tracked = step == 0 && scrollTrack( armyScrollBox, next, maximumOffset, ringRects().size(), armyThumbDragged );
+                if ( ( step != 0 || tracked ) && next != armyListOffset ) {
                     armyListOffset = next;
+                    kingdom.armyListOffset = armyListOffset;
                     drawArmyList( true );
                     continue;
                 }
@@ -7592,6 +8447,11 @@ namespace Game
                     townListScrolled = townSelectionScroll( -1 );
                 else if ( events.isMouseWheelDownInArea( townListBox ) || events.MouseClickLeft( { townScrollBox.x, townScrollBox.y + townScrollBox.height - 56, townScrollBox.width, 56 } ) )
                     townListScrolled = townSelectionScroll( 1 );
+                else {
+                    size_t next = townListOffset;
+                    if ( scrollTrack( townScrollBox, next, townListMaximumOffset, townListVisible, townThumbDragged ) )
+                        townListScrolled = townSelectionScroll( static_cast<int32_t>( next ) - static_cast<int32_t>( townListOffset ) );
+                }
                 if ( townListScrolled ) {
                     drawTownSelections( true );
                     continue;
@@ -7631,20 +8491,8 @@ namespace Game
                     drawTownSelections( true );
                     break;
                 }
-                Cursor::Get().SetThemes( Cursor::POINTER, true );
-                AudioManager::setAmbientSounds( {} );
-                Game::showTownScreen( town.faction, town.terrain, town.name );
-                updateAmbientSounds();
-                shownCursor = -2;
-                hoverTile = TileCoord{ -1, -1 };
-                hoverPath.clear();
-                drawFrame();
-                drawArmyList( false );
-                drawArmyInfo( false );
-                drawMenuButtons( hoveredMenuButton, pressedMenuButton );
-                redraw();
-                lastFrame = std::chrono::steady_clock::now();
-                nextFrame = lastFrame + frameInterval;
+                if ( const std::optional<int32_t> code = showTown( town ) )
+                    return *code;
                 break;
             }
             if ( townSelectionClick )
@@ -7705,6 +8553,14 @@ namespace Game
                             cameraGlide.active = false;
                             viewCenter = target;
                             showArmyScreen( {} );
+                            if ( disbandIfEmpty() ) {
+                                savedViewCenter = viewCenter;
+                                return -7;
+                            }
+                            if ( armySplit ) {
+                                savedViewCenter = viewCenter;
+                                return splitArmy(); // the new army joins the map
+                            }
                             drawFrame();
                             drawArmyList( false );
                             drawArmyInfo( false );
@@ -7793,13 +8649,58 @@ namespace Game
                     dragMoved = false;
                     continue;
                 }
+                // A click on one of the player's own towns (anywhere but its gate cells, where the
+                // played army is sent in as to any object - planPath) selects it, as its ring in the
+                // town list does; a double click opens its town screen.
+                // 🟡 heroes4.exe's click handling on towns is not traced.
+                if ( viewport & events.getMouseCursorPos() ) {
+                    const TileCoord clicked = screenToTile( events.getMouseCursorPos() );
+                    const auto visited = visitableAt.find( clicked );
+                    const bool gateCell = visited != visitableAt.end()
+                                          && std::any_of( visitables[visited->second].gates.begin(), visitables[visited->second].gates.end(),
+                                                          [&clicked]( const auto & gate ) { return gate.second == clicked; } );
+                    const int32_t townIndex = visited != visitableAt.end() && !gateCell ? visitables[visited->second].town : -1;
+                    const auto choice = townIndex >= 0 ? std::find( townSelectionChoices.begin(), townSelectionChoices.end(), static_cast<size_t>( townIndex ) )
+                                                       : townSelectionChoices.end();
+                    if ( choice != townSelectionChoices.end() ) {
+                        const int32_t index = static_cast<int32_t>( choice - townSelectionChoices.begin() );
+                        const uint32_t now = SDL_GetTicks();
+                        const bool doubleClick = lastTownClick == index && now - lastTownClickMs <= doubleClickMs;
+                        lastTownClick = doubleClick ? -1 : index;
+                        lastTownClickMs = now;
+                        if ( selectedTown != index ) {
+                            selectedTown = index;
+                            drawArmyList( true );
+                            drawTownSelections( true );
+                        }
+                        if ( doubleClick ) {
+                            if ( const std::optional<int32_t> code = showTown( towns[static_cast<size_t>( townIndex )] ) )
+                                return *code;
+                        }
+                        continue;
+                    }
+                    else
+                        lastTownClick = -1;
+                }
                 if ( viewLevel != heroLevel )
                     continue; // The selected hero is on the other level.
+                // Only a click inside the map opening picks a destination: one on the side panel,
+                // the frame or a dead spot between its buttons must not send the hero anywhere.
+                if ( !( viewport & events.getMouseCursorPos() ) )
+                    continue;
                 const TileCoord target = screenToTile( events.getMouseCursorPos() );
                 // A click on the hero itself opens its army screen. 🟡 Not traced in heroes4.exe's
                 // adventure map click handling; it is how the game behaves.
-                if ( target.row == heroRow && target.col == heroCol ) {
+                if ( !idle && target.row == heroRow && target.col == heroCol ) {
                     showArmyScreen( {} );
+                    if ( disbandIfEmpty() ) {
+                        savedViewCenter = viewCenter;
+                        return -7;
+                    }
+                    if ( armySplit ) {
+                        savedViewCenter = viewCenter;
+                        return splitArmy(); // the new army joins the map
+                    }
                     drawFrame();
                     drawArmyList( false );
                     drawArmyInfo( false );
@@ -7884,8 +8785,12 @@ namespace Game
                 // players' heroes to the front (keeping the file order otherwise) makes it that one.
                 std::stable_partition( map.heroes.begin(), map.heroes.end(), [&isHuman]( const H4Map::Hero & hero ) { return isHuman( hero.player ); } );
             }
+            // Who each hero is, settled now so it does not change as heroes move (resolveHeroKeywords).
+            resolveHeroKeywords( map );
             // Towns the map leaves unnamed get one from the game's list (TOWN_SCREEN.md 1a).
             Game::assignTownNames( map );
+            // Every town's starting buildings and creatures (TOWN_SCREEN.md 4a).
+            Game::Town::initializeTowns( map );
             // Logged so a game (and a bug in it) can be replayed with --play-map <map> <seed>.
             std::cout << "Starting " << h4cPath.filename().string() << " with game seed " << map.gameSeed << std::endl;
             initializePatches( map );
@@ -7935,6 +8840,19 @@ namespace Game
                     break;
                 }
             }
+            // Diagnostic capture "...@idle": no army played (Kingdom::noArmy), as after the player's
+            // last army went into a garrison; the first hero stays on the map as one not played.
+            if ( captureCorner.find( "@idle" ) != std::string::npos ) {
+                kingdom.noArmy = true;
+                kingdom.idlePlayer = startingHero.player;
+                if ( startingHero.player < kingdom.heroes.size() ) {
+                    Kingdom::HeroState nothing;
+                    nothing.armyFilled = true;
+                    nothing.started = true;
+                    nothing.movement = 0;
+                    kingdom.heroes[startingHero.player] = nothing;
+                }
+            }
             std::optional<engine4heroes::Point> viewCenter;
             bool restart = false;
             while ( !restart && viewLevel >= 0 && viewLevel < static_cast<int32_t>( map.levels.size() ) ) {
@@ -7963,13 +8881,17 @@ namespace Game
                     kingdom.requestedHero.reset();
                     kingdom.requestedArmy.reset();
                     const bool armyNow = kingdom.activeArmy.has_value() && *kingdom.activeArmy < map.armies.size();
-                    const bool validHero = nextHero.has_value() && *nextHero < map.heroes.size() && ( armyNow || *nextHero != kingdom.activeHero );
+                    const bool validHero = nextHero.has_value() && *nextHero < map.heroes.size() && ( armyNow || kingdom.noArmy || *nextHero != kingdom.activeHero );
                     const bool validArmy = nextArmy.has_value() && *nextArmy < map.armies.size() && !( armyNow && *nextArmy == *kingdom.activeArmy );
                     if ( !validHero && !validArmy )
                         continue;
-                    // Park what was played.
+                    // Park what was played (nothing, when no army was).
                     uint8_t player = 0;
-                    if ( armyNow ) {
+                    if ( kingdom.noArmy ) {
+                        kingdom.noArmy = false;
+                        player = kingdom.idlePlayer;
+                    }
+                    else if ( armyNow ) {
                         H4Map::ArmyStack & stack = map.armies[*kingdom.activeArmy];
                         stack.row = heroRow;
                         stack.col = heroCol;
@@ -7979,14 +8901,17 @@ namespace Game
                     }
                     else {
                         H4Map::Hero & previous = map.heroes[kingdom.activeHero];
-                        for ( H4Map::ArmyStack & stack : map.armies )
-                            if ( stack.hasHero && stack.level == previous.level && stack.row == previous.row && stack.col == previous.col ) {
-                                stack.row = heroRow;
-                                stack.col = heroCol;
-                                break;
-                            }
-                        previous.row = heroRow;
-                        previous.col = heroCol;
+                        // A hero that went into a town's garrison stays off the map (level -1).
+                        if ( previous.level >= 0 ) {
+                            for ( H4Map::ArmyStack & stack : map.armies )
+                                if ( stack.hasHero && stack.level == previous.level && stack.row == previous.row && stack.col == previous.col ) {
+                                    stack.row = heroRow;
+                                    stack.col = heroCol;
+                                    break;
+                                }
+                            previous.row = heroRow;
+                            previous.col = heroCol;
+                        }
                         player = previous.player;
                         if ( kingdom.parked.size() < map.heroes.size() )
                             kingdom.parked.resize( map.heroes.size() );

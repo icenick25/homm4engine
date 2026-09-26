@@ -640,10 +640,26 @@ namespace
             if ( out != nullptr )
                 out->garrisonHero = hasHero;
         }
-        if ( in.get() == 1 ) // has custom buildings
-            in.skip( 12 ); // 6 bytes constructed mask + 6 bytes banned mask
-        else
-            in.get(); // has fort
+        // The buildings (heroes4.exe FUN_00417C10, TOWN_SCREEN.md 4a): bit N of each 6-byte mask,
+        // LSB first, is t_town_building N. The second mask is the allowed one (the community
+        // reference calls it "banned", but the game stores it as what may be built).
+        const auto mask48 = [&in]() {
+            uint64_t mask = 0;
+            for ( int32_t i = 0; i < 6; ++i )
+                mask |= static_cast<uint64_t>( in.get() ) << ( 8 * i );
+            return mask;
+        };
+        if ( in.get() == 1 ) { // has custom buildings
+            const uint64_t built = mask48();
+            const uint64_t allowed = mask48();
+            if ( out != nullptr ) {
+                out->townCustomBuildings = true;
+                out->townBuilt = built;
+                out->townAllowed = allowed;
+            }
+        }
+        else if ( in.get() != 0 && out != nullptr ) // has fort
+            out->townBuilt = uint64_t{ 1 } << 3;
         skipObjectEvents( in, 4 ); // Attacked, Captured, Victorious, Entered
         if ( in.get() == 1 ) // has custom skills
             in.skip( 12 );
