@@ -1066,8 +1066,17 @@ int main( int argc, char ** argv )
                     std::cout << name << ": no model" << std::endl;
                     continue;
                 }
-                std::cout << model->footprintHeight << "x" << model->footprintWidth << " " << model->majorType << "/" << model->minorType << "  " << name
-                          << std::endl;
+                std::cout << model->footprintHeight << "x" << model->footprintWidth << " " << model->majorType << "/" << model->minorType << "  " << name;
+                // The blocked cells (dx,dy) and the entrances (outside -> inside), ADVENTURE_MAP.md 43j/43v.
+                std::cout << "  blocked:";
+                for ( int32_t dx = 0; dx < model->footprintHeight; ++dx )
+                    for ( int32_t dy = 0; dy < model->footprintWidth; ++dy )
+                        if ( model->blocksCell( dx, dy ) )
+                            std::cout << " " << dx << "," << dy;
+                std::cout << "  entrances:";
+                for ( const AdvObject::Model::Entrance & e : model->entrances() )
+                    std::cout << " " << e.outsideDx << "," << e.outsideDy << "->" << e.insideDx << "," << e.insideDy;
+                std::cout << std::endl;
             }
             return EXIT_SUCCESS;
         }
@@ -2625,6 +2634,11 @@ int main( int argc, char ** argv )
         }
         if ( argc == 2 && std::string( argv[1] ) == "--preview-artifact-dialog" ) {
             Game::previewArtifactDialog();
+            return EXIT_SUCCESS;
+        }
+        if ( argc == 2 && std::string( argv[1] ) == "--preview-object-dialogs" ) {
+            // The portal picker and the skill teachers' dialogs, saved as <name>-dialog-preview.png.
+            Game::previewObjectDialogs();
             return EXIT_SUCCESS;
         }
         if ( argc == 2 && std::string( argv[1] ) == "--preview-stat-dialog" ) {

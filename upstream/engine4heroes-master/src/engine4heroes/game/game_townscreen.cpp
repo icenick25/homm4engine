@@ -44,6 +44,7 @@
 #include "h4c_map_data.h"
 #include "h4d_file.h"
 #include "image.h"
+#include "image_tool.h"
 #include "localevent.h"
 #include "resource_id.h"
 #include "screen.h"
@@ -262,7 +263,7 @@ namespace
         static std::map<std::string, std::vector<Piece>> cache;
         static const std::map<std::string, std::string> kinds{ { "buy_button", "buy" },     { "cancel_button", "cancel" }, { "close_button", "close" },
                                                                { "ok_button", "ok" },       { "purchase_all_button", "max" }, { "max_button", "max" },
-                                                               { "castle_close_button", "ok" } };
+                                                               { "castle_close_button", "ok" }, { "sell_button", "buy" } };
         const auto kind = kinds.find( name );
         if ( kind == kinds.end() )
             return nullptr;
@@ -2824,6 +2825,12 @@ namespace Game
                 purchaseBuilding();
                 return;
             }
+            if ( std::string( actionId ) == "marketplace" && purchase.materials != nullptr ) {
+                // The town's marketplace trades at factor 3 (FUN_004BFF30 -> FUN_006C3B40).
+                Game::showMarketplaceDialog( "Marketplace", "", *purchase.materials, 3 );
+                redraw();
+                return;
+            }
             if ( const TownAction * action = findAction( actionId ) )
                 runDialog( faction, action->dialog );
             redraw();
@@ -3163,5 +3170,510 @@ namespace Game
             }
         }
         return -1;
+    }
+
+    std::string & objectDialogPreviewPath()
+    {
+        static std::string path;
+        return path;
+    }
+
+    void setObjectDialogPreview( const std::string & path )
+    {
+        objectDialogPreviewPath() = path;
+    }
+
+    // After a dialog's first draw: in preview mode, save it and say so (the dialog then returns).
+    bool savedObjectDialogPreview( engine4heroes::Image & display, const engine4heroes::Image & under )
+    {
+        if ( objectDialogPreviewPath().empty() )
+            return false;
+        engine4heroes::save( display, objectDialogPreviewPath() );
+        objectDialogPreviewPath().clear();
+        engine4heroes::Copy( under, display );
+        return true;
+    }
+
+    int32_t showTeleporterDialog( const std::string & title, const std::string & text, const std::vector<TeleportDestination> & destinations,
+                                  const engine4heroes::Sprite & smallMap )
+    {
+        if ( destinations.empty() )
+            return -1;
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        DialogView view;
+        if ( !prepareDialog( view, "", "teleporter", display.width(), display.height() ) )
+            return destinations.size() == 1 ? 0 : -1;
+        // What FUN_006F89E0 builds itself rather than draws as it is: the rows (mini_map_%d, name_%d),
+        // the moving selection frame, the marker, the slide bar, the text boxes.
+        const auto own = []( const std::string & name ) {
+            return name.rfind( "mini_map", 0 ) == 0 || name.rfind( "name_", 0 ) == 0 || name == "marker" || name == "slide_bar" || name == "text" || name == "title";
+        };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
+                               view.layout.art.end() );
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        const Piece * frame = findPiece( view.layout.pieces, "mini_map_frame" );
+        const Piece * nameBackground = findPiece( view.layout.pieces, "name_background" );
+        const Piece * marker = findPiece( view.layout.pieces, "marker" );
+        const std::array<std::optional<engine4heroes::Rect>, 3> maps{ areaOf( "mini_map_1" ), areaOf( "mini_map_2" ), areaOf( "mini_map_3" ) };
+        const std::array<std::optional<engine4heroes::Rect>, 3> names{ areaOf( "name_1" ), areaOf( "name_2" ), areaOf( "name_3" ) };
+        // The slide bar only past three destinations (FUN_006F89E0: count > 3).
+        const size_t maximumOffset = destinations.size() > 3 ? destinations.size() - 3 : 0;
+        const std::optional<engine4heroes::Rect> bar = maximumOffset > 0 ? areaOf( "slide_bar" ) : std::nullopt;
+        size_t offset = 0;
+        size_t selected = 0;
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            if ( const auto area = areaOf( "title" ) )
+                drawCentred( title, *area, engine4heroes::FontSize::LARGE, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "text" ) )
+                drawCentred( text, *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            for ( size_t row = 0; row < 3; ++row ) {
+                const size_t index = offset + row;
+                if ( index >= destinations.size() || !maps[row] || !names[row] || !maps[0] || !names[0] )
+                    continue;
+                const int32_t shift = maps[row]->y - maps[0]->y;
+                if ( nameBackground != nullptr )
+                    engine4heroes::Blit( nameBackground->sprite, display, nameBackground->sprite.x() + view.offsetX,
+                                         nameBackground->sprite.y() + view.offsetY + ( names[row]->y - names[0]->y ) );
+                const engine4heroes::Rect & window = *maps[row];
+                engine4heroes::Fill( display, window.x, window.y, window.width, window.height, 0xFF000000u );
+                if ( !smallMap.empty() ) {
+                    const int32_t mapX = window.x + ( window.width - smallMap.width() ) / 2;
+                    const int32_t mapY = window.y + ( window.height - smallMap.height() ) / 2;
+                    engine4heroes::Blit( smallMap, 0, 0, display, mapX, mapY, std::min( smallMap.width(), window.width ), std::min( smallMap.height(), window.height ) );
+                    const engine4heroes::Point at = destinations[index].marker;
+                    if ( marker != nullptr && at.x >= 0 )
+                        engine4heroes::Blit( marker->sprite, display, mapX + at.x - marker->sprite.width() / 2, mapY + at.y - marker->sprite.height() / 2 );
+                }
+                // The frame marks the chosen one.
+                if ( index == selected && frame != nullptr )
+                    engine4heroes::Blit( frame->sprite, display, frame->sprite.x() + view.offsetX, frame->sprite.y() + view.offsetY + shift );
+                drawCentred( destinations[index].name, *names[row], engine4heroes::FontSize::NORMAL,
+                             index == selected ? engine4heroes::FontColor::YELLOW : engine4heroes::FontColor::GRAY, display );
+            }
+            if ( bar )
+                drawTownListScrollbar( display, *bar, offset, maximumOffset, &events );
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return -1;
+        const auto buttonArea = [&view]( const Button & b ) {
+            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        };
+        int32_t chosen = -1;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
+                break;
+            const Button * ok = view.layout.button( "ok_button" );
+            const Button * cancel = view.layout.button( "cancel_button" );
+            if ( cancel != nullptr && clickSound( events, buttonArea( *cancel ) ) )
+                break;
+            if ( ( ok != nullptr && clickSound( events, buttonArea( *ok ) ) ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) {
+                chosen = static_cast<int32_t>( selected );
+                break;
+            }
+            bool changed = false;
+            for ( size_t row = 0; row < 3; ++row ) {
+                const size_t index = offset + row;
+                if ( index >= destinations.size() || !maps[row] || !names[row] )
+                    continue;
+                const engine4heroes::Rect rowArea{ names[row]->x, maps[row]->y, names[row]->width, names[row]->y + names[row]->height - maps[row]->y };
+                if ( events.MouseClickLeft( rowArea ) && selected != index ) {
+                    selected = index;
+                    changed = true;
+                }
+            }
+            if ( bar ) {
+                const engine4heroes::Rect up{ bar->x, bar->y, bar->width, 50 };
+                const engine4heroes::Rect down{ bar->x, bar->y + bar->height - 56, bar->width, 56 };
+                if ( ( events.MouseClickLeft( up ) || events.isMouseWheelUp() ) && offset > 0 ) {
+                    --offset;
+                    changed = true;
+                }
+                if ( ( events.MouseClickLeft( down ) || events.isMouseWheelDown() ) && offset < maximumOffset ) {
+                    ++offset;
+                    changed = true;
+                }
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const Button & b : view.layout.buttons )
+                if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
+                    hover = buttonArea( b );
+            if ( bar )
+                for ( const engine4heroes::Rect arrow : { engine4heroes::Rect{ bar->x, bar->y, bar->width, 50 }, engine4heroes::Rect{ bar->x, bar->y + bar->height - 56, bar->width, 56 } } )
+                    if ( events.isMouseCursorPosInArea( arrow ) )
+                        hover = arrow;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return chosen;
+    }
+
+    int32_t showTeacherDialog( const std::string & dialog, const std::string & title, const std::string & text, const std::vector<TeacherOffer> & offers,
+                               const std::string & gold, const std::function<std::string( int32_t )> & statusOf )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        DialogView view;
+        if ( !prepareDialog( view, "", dialog, display.width(), display.height() ) )
+            return offers.size() == 1 ? 0 : -1;
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        const auto firstArea = [&]( std::initializer_list<const char *> names ) -> std::optional<engine4heroes::Rect> {
+            for ( const char * name : names )
+                if ( const auto area = areaOf( name ) )
+                    return area;
+            return std::nullopt;
+        };
+        // The offers' places: icon_1..4 (university, schools), else the one skill_icon / icon.
+        std::vector<engine4heroes::Rect> iconAreas, captionAreas;
+        for ( int32_t i = 1; i <= 4; ++i ) {
+            const auto icon = areaOf( "icon_" + std::to_string( i ) );
+            if ( !icon )
+                break;
+            iconAreas.push_back( *icon );
+            captionAreas.push_back( areaOf( "text_icon_" + std::to_string( i ) ).value_or( engine4heroes::Rect{ icon->x, icon->y + icon->height, icon->width, 30 } ) );
+        }
+        if ( iconAreas.empty() ) {
+            if ( const auto icon = firstArea( { "skill_icon", "icon" } ) ) {
+                iconAreas.push_back( *icon );
+                captionAreas.push_back( firstArea( { "skill_text", "icon_text" } ).value_or( engine4heroes::Rect{ icon->x, icon->y + icon->height, icon->width, 30 } ) );
+            }
+        }
+        // What the dialog draws itself: the offers, the texts, the gold and the buttons without art.
+        const auto own = []( const std::string & name ) {
+            return name.rfind( "icon", 0 ) == 0 || name.rfind( "text_", 0 ) == 0 || name == "text" || name == "title" || name == "skill_icon" || name == "skill_text"
+                   || name == "gold_icon" || name.find( "purchase" ) != std::string::npos || name == "hero_portraits" || name == "hero_ring_portraits"
+                   || name == "hero_rings";
+        };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
+                               view.layout.art.end() );
+        // Buy / Learn / OK: a marked place drawn from the stand-alone button art (layers.button.buy /
+        // learn / ok), or a button of the layout's own.
+        const std::optional<engine4heroes::Rect> buyArea = firstArea( { "purchase_button", "purchase_icon", "learn_button", "ok_button" } );
+        const std::string buyArt = areaOf( "learn_button" ) ? "learn" : areaOf( "ok_button" ) && !areaOf( "purchase_button" ) && !areaOf( "purchase_icon" ) ? "ok" : "buy";
+        const std::optional<engine4heroes::Rect> closeArea = firstArea( { "close_button", "cancel_button" } );
+        static std::map<std::string, std::vector<Piece>> buttonArt;
+        const auto buttonLooks = [&]( const std::string & kind ) -> const std::vector<Piece> & {
+            auto found = buttonArt.find( kind );
+            if ( found == buttonArt.end() )
+                found = buttonArt.emplace( kind, loadPieces( "layers.button." + kind + ".h4d" ) ).first;
+            return found->second;
+        };
+        const auto drawButtonAt = [&]( const std::string & kind, const engine4heroes::Rect & area, const bool enabled ) {
+            const bool hovered = events.isMouseCursorPosInArea( area );
+            const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( area );
+            const std::vector<Piece> & looks = buttonLooks( kind );
+            const Piece * look = findPiece( looks, !enabled ? "disabled" : pressed ? "pressed" : hovered ? "highlighted" : "released" );
+            if ( look == nullptr )
+                look = findPiece( looks, "released" );
+            if ( look != nullptr )
+                engine4heroes::Blit( look->sprite, display, area.x + ( area.width - look->sprite.width() ) / 2, area.y + ( area.height - look->sprite.height() ) / 2 );
+        };
+        const bool buyIsLayoutButton = view.layout.button( "ok_button" ) != nullptr && buyArt == "ok";
+        const bool closeIsLayoutButton = view.layout.button( "close_button" ) != nullptr || view.layout.button( "cancel_button" ) != nullptr;
+
+        // One offer, or none (a guild's fee alone), is chosen from the start.
+        int32_t selected = offers.size() <= 1 ? 0 : -1;
+        std::string shownText = text;
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            if ( const auto area = firstArea( { "text_title", "title" } ) )
+                drawCentred( title, *area, engine4heroes::FontSize::LARGE, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = firstArea( { "text_dialog", "text" } ) )
+                drawCentred( shownText, *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            for ( size_t i = 0; i < offers.size() && i < iconAreas.size(); ++i ) {
+                const engine4heroes::Rect & box = iconAreas[i];
+                const engine4heroes::Sprite & icon = offers[i].icon;
+                if ( !icon.empty() )
+                    engine4heroes::Blit( icon, display, box.x + ( box.width - icon.width() ) / 2, box.y + ( box.height - icon.height() ) / 2 );
+                // The chosen one framed in yellow.
+                if ( static_cast<int32_t>( i ) == selected && offers.size() > 1 ) {
+                    const engine4heroes::Rect f{ box.x + ( box.width - icon.width() ) / 2 - 2, box.y + ( box.height - icon.height() ) / 2 - 2, icon.width() + 4, icon.height() + 4 };
+                    for ( int32_t t = 0; t < 2; ++t ) {
+                        engine4heroes::Fill( display, f.x, f.y + t, f.width, 1, 0xFFFFD700u );
+                        engine4heroes::Fill( display, f.x, f.y + f.height - 1 - t, f.width, 1, 0xFFFFD700u );
+                        engine4heroes::Fill( display, f.x + t, f.y, 1, f.height, 0xFFFFD700u );
+                        engine4heroes::Fill( display, f.x + f.width - 1 - t, f.y, 1, f.height, 0xFFFFD700u );
+                    }
+                }
+                drawCentred( offers[i].caption, captionAreas[i], engine4heroes::FontSize::SMALL,
+                             static_cast<int32_t>( i ) == selected && offers.size() > 1 ? engine4heroes::FontColor::YELLOW : engine4heroes::FontColor::GRAY, display );
+            }
+            if ( !gold.empty() ) {
+                if ( const auto area = areaOf( "gold_icon" ) )
+                    if ( const engine4heroes::Sprite * icon = materialIcons()[0] )
+                        engine4heroes::Blit( *icon, display, area->x + ( area->width - icon->width() ) / 2, area->y + ( area->height - icon->height() ) / 2 );
+                if ( const auto area = areaOf( "text_gold" ) )
+                    drawCentred( gold, *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            }
+            if ( buyArea && !buyIsLayoutButton )
+                drawButtonAt( buyArt, *buyArea, selected >= 0 );
+            if ( closeArea && !closeIsLayoutButton )
+                drawButtonAt( "close", *closeArea, true );
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return -1;
+        int32_t chosen = -1;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
+                break;
+            if ( closeArea && clickSound( events, *closeArea ) )
+                break;
+            if ( ( ( buyArea && clickSound( events, *buyArea ) ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) && selected >= 0 ) {
+                chosen = selected;
+                break;
+            }
+            bool changed = false;
+            for ( size_t i = 0; i < offers.size() && i < iconAreas.size(); ++i ) {
+                if ( !events.MouseClickLeft( iconAreas[i] ) )
+                    continue;
+                selected = static_cast<int32_t>( i );
+                if ( statusOf )
+                    shownText = statusOf( selected );
+                changed = true;
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const std::optional<engine4heroes::Rect> & area : { buyArea, closeArea } )
+                if ( area && events.isMouseCursorPosInArea( *area ) )
+                    hover = *area;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return chosen;
+    }
+
+    void showMarketplaceDialog( const std::string & title, const std::string & text, std::array<int32_t, H4Map::MATERIAL_COUNT> & owned, const int32_t factor )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        DialogView view;
+        if ( !prepareDialog( view, "", "marketplace", display.width(), display.height() ) )
+            return;
+        static constexpr std::array<const char *, H4Map::MATERIAL_COUNT> keys{ "gold", "wood", "ore", "crystal", "sulfur", "mercury", "gems" };
+        // FUN_006C6280: each material's worth (the dwords at 0x0098C3A0).
+        static constexpr std::array<int32_t, H4Map::MATERIAL_COUNT> worth{ 1, 125, 125, 250, 250, 250, 250 };
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        // The 64 px material icons (layers.icons.materials.64, named after the material).
+        static const std::vector<Piece> bigIcons = loadPieces( "layers.icons.materials.64.h4d" );
+        const auto bigIcon = []( const int32_t material ) -> const engine4heroes::Sprite * {
+            const Piece * piece = findPiece( bigIcons, keys[static_cast<size_t>( material )] );
+            return piece != nullptr && !piece->sprite.empty() ? &piece->sprite : materialIcons()[static_cast<size_t>( material )];
+        };
+        // What the dialog draws itself.
+        const auto own = []( const std::string & name ) {
+            return name.find( "_icon" ) != std::string::npos || name.find( "_exchange" ) != std::string::npos || name.rfind( "kingdom_", 0 ) == 0 || name == "frame"
+                   || name.rfind( "qty_", 0 ) == 0 || name == "exchange_rate" || name == "scrollbar" || name == "text" || name == "title";
+        };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
+                               view.layout.art.end() );
+        // "Trade" (bottom left) is the caravan/kingdom trade of the original: not here.
+        view.layout.buttons.erase( std::remove_if( view.layout.buttons.begin(), view.layout.buttons.end(), []( const Button & b ) { return b.name == "trade_button"; } ),
+                                   view.layout.buttons.end() );
+        const Piece * frame = findPiece( view.layout.pieces, "frame" );
+        const std::optional<engine4heroes::Rect> woodIcon = areaOf( "wood_icon" );
+
+        int32_t selling = -1, buying = -1;
+        // One trade unit: `give` of the sold material for `take` of the bought one (FUN_006C6280: the
+        // worths reduced by their greatest common divisor, gold bought in whole coins per unit sold).
+        const auto unit = [&]( const int32_t sell, const int32_t buy, int32_t & give, int32_t & take ) {
+            int32_t s = worth[static_cast<size_t>( sell )];
+            int32_t b = worth[static_cast<size_t>( buy )] * factor;
+            int32_t a = s, c = b;
+            while ( c != 0 ) {
+                const int32_t t = a % c;
+                a = c;
+                c = t;
+            }
+            s /= a;
+            b /= a;
+            if ( buy == 0 ) {
+                // Selling for gold: whole coins for one of the material.
+                give = 1;
+                take = s / b;
+            }
+            else {
+                give = b;
+                take = s;
+            }
+        };
+        Slider slider;
+        if ( const auto bar = areaOf( "scrollbar" ) )
+            slider.bar = *bar;
+        const auto resetSlider = [&]() {
+            slider.value = 0;
+            slider.maximum = 0;
+            if ( selling < 0 || buying < 0 || selling == buying )
+                return;
+            int32_t give = 0, take = 0;
+            unit( selling, buying, give, take );
+            slider.maximum = give > 0 && take > 0 ? owned[static_cast<size_t>( selling )] / give : 0;
+        };
+        const auto rateText = [&]( const int32_t sell, const int32_t buy ) -> std::string {
+            if ( sell == buy )
+                return "n/a";
+            int32_t give = 0, take = 0;
+            unit( sell, buy, give, take );
+            if ( buy == 0 )
+                return std::to_string( take );
+            return std::to_string( take ) + "/" + std::to_string( give );
+        };
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            if ( const auto area = areaOf( "title" ) )
+                drawCentred( title, *area, engine4heroes::FontSize::LARGE, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "text" ) )
+                drawCentred( text, *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            const auto blitIcon = [&]( const int32_t material, const engine4heroes::Rect & box ) {
+                if ( const engine4heroes::Sprite * icon = bigIcon( material ) )
+                    engine4heroes::Blit( *icon, display, box.x + ( box.width - icon->width() ) / 2, box.y + ( box.height - icon->height() ) / 2 );
+            };
+            const auto frameAt = [&]( const engine4heroes::Rect & box ) {
+                if ( frame != nullptr && woodIcon )
+                    engine4heroes::Blit( frame->sprite, display, box.x + ( frame->sprite.x() + view.offsetX - woodIcon->x ), box.y + ( frame->sprite.y() + view.offsetY - woodIcon->y ) );
+            };
+            for ( int32_t m = 0; m < H4Map::MATERIAL_COUNT; ++m ) {
+                const std::string key = keys[static_cast<size_t>( m )];
+                if ( const auto box = areaOf( key + "_icon" ) ) {
+                    blitIcon( m, *box );
+                    if ( m == selling )
+                        frameAt( *box );
+                }
+                if ( const auto box = areaOf( key + "_icon_2" ) ) {
+                    blitIcon( m, *box );
+                    if ( m == buying )
+                        frameAt( *box );
+                }
+                if ( const auto box = areaOf( "kingdom_" + key ) )
+                    drawCentred( withCommas( owned[static_cast<size_t>( m )] ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                if ( const auto box = areaOf( key + "_exchange" ) ) {
+                    if ( selling >= 0 )
+                        drawCentred( rateText( selling, m ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                }
+            }
+            if ( selling >= 0 )
+                if ( const auto box = areaOf( "selling_icon" ) )
+                    blitIcon( selling, *box );
+            if ( buying >= 0 )
+                if ( const auto box = areaOf( "buying_icon" ) )
+                    blitIcon( buying, *box );
+            if ( selling >= 0 && buying >= 0 && selling != buying ) {
+                int32_t give = 0, take = 0;
+                unit( selling, buying, give, take );
+                if ( const auto box = areaOf( "qty_selling" ) )
+                    drawCentred( withCommas( slider.value * give ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                if ( const auto box = areaOf( "exchange_rate" ) )
+                    drawCentred( withCommas( slider.value * take ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                if ( const auto box = areaOf( "qty_trade" ) )
+                    drawCentred( rateText( selling, buying ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                slider.draw( display, &events );
+            }
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return;
+        const auto buttonArea = [&view]( const Button & b ) {
+            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        };
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
+                break;
+            const Button * close = view.layout.button( "close_button" );
+            if ( close != nullptr && clickSound( events, buttonArea( *close ) ) )
+                break;
+            bool changed = false;
+            for ( int32_t m = 0; m < H4Map::MATERIAL_COUNT; ++m ) {
+                const std::string key = keys[static_cast<size_t>( m )];
+                if ( const auto box = areaOf( key + "_icon" ); box && events.MouseClickLeft( *box ) ) {
+                    selling = m;
+                    resetSlider();
+                    changed = true;
+                }
+                if ( const auto box = areaOf( key + "_icon_2" ); box && events.MouseClickLeft( *box ) ) {
+                    buying = m;
+                    resetSlider();
+                    changed = true;
+                }
+            }
+            if ( slider.maximum > 0 && slider.handle( events ) )
+                changed = true;
+            if ( const Button * max = view.layout.button( "max_button" ); max != nullptr && clickSound( events, buttonArea( *max ) ) ) {
+                slider.value = slider.maximum;
+                changed = true;
+            }
+            if ( const Button * sell = view.layout.button( "sell_button" ); sell != nullptr && clickSound( events, buttonArea( *sell ) ) && slider.value > 0 ) {
+                int32_t give = 0, take = 0;
+                unit( selling, buying, give, take );
+                owned[static_cast<size_t>( selling )] -= slider.value * give;
+                owned[static_cast<size_t>( buying )] += slider.value * take;
+                std::cout << "Traded " << slider.value * give << " " << keys[static_cast<size_t>( selling )] << " for " << slider.value * take << " "
+                          << keys[static_cast<size_t>( buying )] << std::endl;
+                resetSlider();
+                changed = true;
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const Button & b : view.layout.buttons )
+                if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
+                    hover = buttonArea( b );
+            const bool held = events.isMouseLeftButtonPressedInArea( hover ) || slider.dragging;
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
     }
 }

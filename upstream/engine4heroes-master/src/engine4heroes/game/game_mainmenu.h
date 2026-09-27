@@ -59,7 +59,16 @@ namespace Game
         std::string icon;
         int32_t amount{};
         std::string caption;
+        // The whole line under the icon when the plain "%+i caption" does not fit it (FUN_0055B530's
+        // "%+i%% damage", a luck icon's bare "%+i").
+        std::string label;
+        // Another icon set than layers.icons.stats.44 to find `icon` in by image name
+        // ("layers.icons.morale.44.h4d" for "1 Luck" / "2 Morale").
+        std::string iconSet;
     };
+    // The luck or morale icon of that value with "%+i" under it (FUN_0055D680 / FUN_0055D770).
+    AdventureStat luckStat( int32_t amount );
+    AdventureStat moraleStat( int32_t amount );
     // The adventure message with those statistics under the text (a Learning Stone's +1000
     // experience, an Arena's +3 Melee Defense).
     void showAdventureStatMessage( const std::string & title, const std::string & message, const std::vector<AdventureStat> & stats,
@@ -67,6 +76,9 @@ namespace Game
     // The same dialog asking a question (a vein's "build a mine here?"): Okay and Cancel, true for Okay.
     bool askAdventureQuestion( const std::string & title, const std::string & message, const std::vector<std::pair<int32_t, int32_t>> & materials = {},
                                const std::function<void()> & updateBackground = {} );
+    // The question with statistics under it (a Mana Vortex offering to double a hero's spell points).
+    bool askAdventureStatQuestion( const std::string & title, const std::string & message, const std::vector<AdventureStat> & stats,
+                                   const std::function<void()> & updateBackground = {} );
     // Right-click help (heroes4.exe t_window vtable +0x50, FUN_007200A0 -> FUN_00845290 ->
     // FUN_00844FD0): the t_basic_dialog with the text alone - no title, no button - its top centre
     // at the anchor (the clicked element's bottom centre), kept on the screen. It stays while the

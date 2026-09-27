@@ -144,6 +144,45 @@ namespace Game
     // caller puts them in the army and takes them from the dwelling.
     int32_t showRecruitDialog( int32_t creatureId, int32_t available, std::array<int32_t, H4Map::MATERIAL_COUNT> & owned, int32_t discount = 0 );
 
+    // One place a portal can take the army to: its name and where it lies on `smallMap` (x < 0: not
+    // on it, another level).
+    struct TeleportDestination
+    {
+        std::string name;
+        engine4heroes::Point marker{ -1, -1 };
+    };
+    // The destination picker of a one-way portal entrance or a two-way portal (heroes4.exe
+    // FUN_006F8690 / FUN_006F89E0, layers.dialog.teleporter): the object's name and text, three
+    // destinations at a time - each the map with its place marked and its name - a slide bar
+    // past three, OK and Cancel. Returns the chosen index, or -1 for Cancel.
+    int32_t showTeleporterDialog( const std::string & title, const std::string & text, const std::vector<TeleportDestination> & destinations,
+                                  const engine4heroes::Sprite & smallMap );
+
+    // One thing a skill teacher offers: its icon and the name under it.
+    struct TeacherOffer
+    {
+        engine4heroes::Sprite icon;
+        std::string caption;
+    };
+    // The skill teachers' dialogs (layers.dialog.<dialog>: magic_university - four offers, a
+    // Purchase button and Close; school_of_magic - two; war_institute - the fee and Learn;
+    // beastmaster - one skill and Learn; altars - one skill, OK and Cancel). Clicking an offer
+    // selects it and shows `statusOf(index)` in the text box; the buy/learn/OK button returns the
+    // selected offer's index (the only one when there is one), Close/Cancel/Escape -1.
+    // `gold`: the fee shown by the gold icon (empty: none).
+    int32_t showTeacherDialog( const std::string & dialog, const std::string & title, const std::string & text, const std::vector<TeacherOffer> & offers,
+                               const std::string & gold, const std::function<std::string( int32_t )> & statusOf = {} );
+
+    // Diagnostic: the next teleporter or teacher dialog saves the screen to `path` once drawn and
+    // returns -1 at once (--preview-object-dialogs).
+    void setObjectDialogPreview( const std::string & path );
+
+    // The marketplace (heroes4.exe FUN_006C3940 / FUN_006C3B40, layers.dialog.marketplace): sell one
+    // material for another at worth[sold] / (worth[bought] x factor) - gold 1, wood and ore 125, the
+    // rest 250 (0x0098C3A0) - in whole units; factor 2 at a Trading Post, 3 in a town or from the
+    // adventure screen. Trades straight out of `owned`.
+    void showMarketplaceDialog( const std::string & title, const std::string & text, std::array<int32_t, H4Map::MATERIAL_COUNT> & owned, int32_t factor );
+
     // Paints the town screen's art onto any surface, which is what showTownScreen draws with. Kept
     // separate so the "--shot-town" diagnostic can render it headlessly, without a window.
     // `built` is the town's built mask (Game::Town bits); the buildings drawn are those it shows.

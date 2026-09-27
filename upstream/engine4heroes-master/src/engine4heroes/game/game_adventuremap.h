@@ -100,6 +100,10 @@ namespace Game
     // Diagnostic: the decorative frame layout picked for a window size, and the map opening in it.
     void printFrameInfo( int32_t width, int32_t height );
 
+    // Saves the portal destination picker and the skill teachers' dialogs with sample content as
+    // <name>-dialog-preview.png (--preview-object-dialogs).
+    void previewObjectDialogs();
+
     // Diagnostic: makes the next showAdventureMap() scroll straight into one corner of the map,
     // save the whole screen to `path` and return instead of entering its event loop. `corner` is
     // "topleft", "topright", "bottomleft" or "bottomright". This is how the map edge, the map

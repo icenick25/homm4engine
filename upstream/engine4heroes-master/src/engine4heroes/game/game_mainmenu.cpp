@@ -482,6 +482,34 @@ namespace
         return {};
     }
 
+    // An image of any layers resource by its name, matched loosely ("6 LUck" is spelled that way in
+    // layers.icons.morale.44).
+    engine4heroes::Sprite findNamedIcon( const std::string & resource, const std::string & name )
+    {
+        static std::map<std::string, std::pair<std::vector<std::string>, std::vector<engine4heroes::Sprite>>> sets;
+        auto found = sets.find( resource );
+        if ( found == sets.end() ) {
+            std::pair<std::vector<std::string>, std::vector<engine4heroes::Sprite>> result;
+            const std::vector<uint8_t> data = Assets::getRawResource( resource );
+            if ( !data.empty() )
+                result.second = File::getImages( resource, data, &result.first );
+            found = sets.emplace( resource, std::move( result ) ).first;
+        }
+        // Exactly (but for case) first: the loose key drops the sign, so "-1 Luck" and "1 Luck" meet.
+        const auto lower = []( std::string text ) {
+            std::transform( text.begin(), text.end(), text.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+            return text;
+        };
+        const auto & [names, images] = found->second;
+        for ( size_t i = 0; i < names.size() && i < images.size(); ++i )
+            if ( lower( names[i] ) == lower( name ) )
+                return images[i];
+        for ( size_t i = 0; i < names.size() && i < images.size(); ++i )
+            if ( looseKey( names[i] ) == looseKey( name ) && ( names[i].find( '-' ) != std::string::npos ) == ( name.find( '-' ) != std::string::npos ) )
+                return images[i];
+        return {};
+    }
+
     // A "layers" frame resource (dialog.generic, text_background.*) drawn as a 9-slice around an
     // area of any size, the way the original's t_bitmap_layer frame window does (FUN_008CD470 /
     // FUN_008CD890). Every such resource names its images in the same order: 0 Background,
@@ -664,7 +692,8 @@ namespace
             items.push_back( { findArtifactIcon( artifact ), 44, 44, Game::artifactDisplayName( artifact ) } );
         // A hero statistic: its 44 px icon over "%+i <caption>" (FUN_0055B850).
         for ( const Game::AdventureStat & stat : stats )
-            items.push_back( { findStatIcon( stat.icon ), 44, 44, ( stat.amount >= 0 ? "+" : "" ) + std::to_string( stat.amount ) + " " + stat.caption } );
+            items.push_back( { stat.iconSet.empty() ? findStatIcon( stat.icon ) : findNamedIcon( stat.iconSet, stat.icon ), 44, 44,
+                               !stat.label.empty() ? stat.label : ( stat.amount >= 0 ? "+" : "" ) + std::to_string( stat.amount ) + " " + stat.caption } );
         int32_t cellWidth = 0;
         int32_t iconRowHeight = 0;
         int32_t captionRowHeight = 0;
@@ -3006,6 +3035,26 @@ namespace Game
                                    const std::function<void()> & updateBackground )
     {
         showMaterialsDialog( title, message, {}, {}, false, updateBackground, false, stats );
+    }
+
+    bool askAdventureStatQuestion( const std::string & title, const std::string & message, const std::vector<AdventureStat> & stats,
+                                   const std::function<void()> & updateBackground )
+    {
+        return showMaterialsDialog( title, message, {}, {}, false, updateBackground, true, stats );
+    }
+
+    // 🟡 FUN_0075D210 builds the icon in a 52 px window (FUN_007A2FB0 picks the set by that height);
+    // the 44 px set is used here, the size every other message icon has.
+    AdventureStat luckStat( const int32_t amount )
+    {
+        const int32_t shown = std::clamp( amount, -10, 10 );
+        return { std::to_string( shown ) + " Luck", amount, "", ( amount >= 0 ? "+" : "" ) + std::to_string( amount ), "layers.icons.morale.44.h4d" };
+    }
+
+    AdventureStat moraleStat( const int32_t amount )
+    {
+        const int32_t shown = std::clamp( amount, -10, 10 );
+        return { std::to_string( shown ) + " Morale", amount, "", ( amount >= 0 ? "+" : "" ) + std::to_string( amount ), "layers.icons.morale.44.h4d" };
     }
 
     bool askAdventureQuestion( const std::string & title, const std::string & message, const std::vector<std::pair<int32_t, int32_t>> & materials,

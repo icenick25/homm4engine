@@ -23,6 +23,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -254,6 +255,17 @@ namespace H4Map
         // H4MagicShrine's allowed-spell mask: bit i (LSB first) is spell id i. All 0xFF - the
         // editor's default - means any spell (SKILLS.md 6e). Empty unless the object is a shrine.
         std::vector<uint8_t> spellMask;
+
+        // A school's skills mask (H4SkillEnhancer: 11 bytes, bit i = skill id i; ADVENTURE_MAP.md 54) or a
+        // random altar's allowable trees (H4RandomAltar, 2 bytes, bit i = primary skill i). 0: none read.
+        uint64_t skillMask{ 0 };
+        // The skills a school offers, rolled on its first visit (heroes4.exe rolls them at game start,
+        // vtable +0x70); empty until then.
+        std::vector<int32_t> offeredSkills;
+        // The spell a shrine teaches (a spell id), rolled on its first visit; -1 until then.
+        int32_t taughtSpell{ -1 };
+        // A prison's hero (H4Prison: an H4HeroParser record); freed by the first visit.
+        std::optional<Hero> prisoner;
 
         // A material pile's material (MATERIAL_GOLD..MATERIAL_GEMS) and the amount it gives, rolled
         // at game start as heroes4.exe's t_material_pile does (SKILLS.md 6d); -1 / 0 otherwise.

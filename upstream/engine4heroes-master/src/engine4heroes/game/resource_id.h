@@ -207,6 +207,36 @@ namespace AudioId
         MISCELLANEOUS_TOWN_BUILD,
         // Visiting a creature dwelling (🟡 taken for FUN_005022A0's 0x12, which FUN_0043CF10 plays).
         DIALOGUE_RECRUIT,
+        // The rest of FUN_005022A0's dialog table (ADVENTURE_MAP.md 43z table A) and FUN_005020A0's
+        // miscellaneous sounds, for the other objects' visits (ADVENTURE_MAP.md 52..).
+        DIALOGUE_ABANDONED_MINE,
+        DIALOGUE_ARTIFACT,
+        DIALOGUE_CREATURE_BANK,
+        DIALOGUE_KINGDOM_OVERVIEW,
+        DIALOGUE_LEVEL_UP,
+        DIALOGUE_LUCK,
+        DIALOGUE_MAGI,
+        DIALOGUE_MANA,
+        DIALOGUE_MARKETPLACE,
+        DIALOGUE_MILITARY,
+        DIALOGUE_MORALE,
+        DIALOGUE_NEW_CLASS,
+        DIALOGUE_NEW_MONTH,
+        DIALOGUE_PORTAL,
+        DIALOGUE_PUZZLE,
+        DIALOGUE_QUEST,
+        DIALOGUE_SANCTUARY,
+        DIALOGUE_SHIPYARD,
+        DIALOGUE_SHRINE,
+        DIALOGUE_STABLES,
+        DIALOGUE_TAVERN,
+        DIALOGUE_THIEVES_GUILD,
+        DIALOGUE_TOWER,
+        DIALOGUE_UNIVERSITY,
+        DIALOGUE_VIEW_WORLD,
+        MISCELLANEOUS_DIG,
+        MISCELLANEOUS_TELEPORT_IN,
+        MISCELLANEOUS_TELEPORT_OUT,
 
         // WARNING!!!
         // Put all entries above this line.

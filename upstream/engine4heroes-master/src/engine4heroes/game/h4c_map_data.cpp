@@ -594,10 +594,12 @@ namespace
     }
 
     // H4RandomAltar: a "random_teacher" placeholder (skill/spell-teaching structure).
-    void skipRandomAltar( ROStreamBuf & in )
+    void skipRandomAltar( ROStreamBuf & in, H4Map::PlacedObject * out = nullptr )
     {
-        in.skip( 2 ); // allowable mask
-        skipLinkageObject( in );
+        const uint16_t allowable = readU16( in ); // bit i: primary skill tree i may be rolled
+        if ( out != nullptr )
+            out->skillMask = allowable;
+        skipLinkageObject( in, out );
     }
 
     // H4RandomMoraleLuck: a "random_temple*" placeholder (morale/luck-boosting structure).
@@ -607,10 +609,13 @@ namespace
     }
 
     // H4SkillEnhancer: a "school" (skill-teaching structure).
-    void skipSkillEnhancer( ROStreamBuf & in )
+    void skipSkillEnhancer( ROStreamBuf & in, H4Map::PlacedObject * out = nullptr )
     {
         in.get(); // unknown
-        in.skip( 11 ); // skills mask
+        const std::vector<uint8_t> mask = in.getRaw( 11 ); // skills mask: bit i = skill id i
+        if ( out != nullptr )
+            for ( size_t i = 0; i < mask.size() && i < 8; ++i )
+                out->skillMask |= static_cast<uint64_t>( mask[i] ) << ( 8 * i );
     }
 
     // H4MagicShrine: a shrine that teaches a spell.
@@ -809,7 +814,7 @@ namespace
             return;
         }
         if ( majorType == "random_teacher" ) {
-            skipRandomAltar( in );
+            skipRandomAltar( in, out );
             return;
         }
         if ( majorType.rfind( "random_temple", 0 ) == 0 ) {
@@ -817,7 +822,7 @@ namespace
             return;
         }
         if ( majorType == "school" ) {
-            skipSkillEnhancer( in );
+            skipSkillEnhancer( in, out );
             return;
         }
         if ( majorType == "shrine" || majorType == "random_shrine" ) {
@@ -829,7 +834,10 @@ namespace
             return;
         }
         if ( majorType == "prison" ) {
-            skipHeroParser( in, nullptr ); // an imprisoned hero, not a free-roaming one for this slice
+            H4Map::Hero prisoner;
+            skipHeroParser( in, &prisoner ); // the imprisoned hero, freed by a visit (ADVENTURE_MAP.md 56)
+            if ( out != nullptr )
+                out->prisoner = prisoner;
             return;
         }
         if ( majorType == "carryover_hero" ) {
@@ -2428,6 +2436,51 @@ namespace H4Map
             object.resolvedFromRandom = true;
         }
 
+        // Random altars (t_random_altar, vtable +0x70 FUN_0042E800 builds t_adv_altar from its tree at
+        // +0x68) and random temples (t_random_temple, FUN_00473C00 builds t_adv_temple from its
+        // alignment at +0x48), ADVENTURE_MAP.md 54. 🟡 Where the original rolls those two values
+        // (its constructors only set the defaults: every tree allowed, 0x1FF) is not traced: a tree
+        // among the allowed ones, and an alignment of the five temples, are rolled here from the game
+        // seed and the tile.
+        for ( PlacedObject & object : map.objects ) {
+            const bool altar = object.majorType == "random_teacher";
+            const bool temple = object.majorType.rfind( "random_temple", 0 ) == 0;
+            if ( !altar && !temple )
+                continue;
+            const uint32_t roll = mixSeed( map.gameSeed + static_cast<uint32_t>( object.row ) * 40503u + static_cast<uint32_t>( object.col ) * 29u );
+            if ( altar ) {
+                static constexpr std::array<std::pair<const char *, const char *>, 9> altars{ { { "Tactician", "tactician" },
+                                                                                              { "Combat", "trainer" },
+                                                                                              { "Scout", "scout" },
+                                                                                              { "Noble", "noble" },
+                                                                                              { "Priest", "priest" },
+                                                                                              { "Scholar", "scholar" },
+                                                                                              { "Lich", "lich" },
+                                                                                              { "Sorcerer", "sorcerer" },
+                                                                                              { "Druid", "druid" } } };
+                std::vector<size_t> trees;
+                for ( size_t tree = 0; tree < altars.size(); ++tree )
+                    if ( object.skillMask == 0 || ( object.skillMask >> tree & 1u ) != 0 )
+                        trees.push_back( tree );
+                if ( trees.empty() )
+                    for ( size_t tree = 0; tree < altars.size(); ++tree )
+                        trees.push_back( tree );
+                const size_t tree = trees[( roll >> 9 ) % trees.size()];
+                object.name = std::string( "Scholars." ) + altars[tree].first;
+                object.majorType = "teacher";
+                object.minorType = altars[tree].second;
+            }
+            else {
+                static constexpr std::array<std::pair<const char *, const char *>, 5> temples{
+                    { { "Light", "life" }, { "Order", "order" }, { "Darkness", "death" }, { "Chaos", "chaos" }, { "Nature", "nature" } } };
+                const auto & picked = temples[( roll >> 11 ) % temples.size()];
+                object.name = std::string( "moral-luck boosters.Temple of " ) + picked.first;
+                object.majorType = "temple";
+                object.minorType = picked.second;
+            }
+            object.resolvedFromRandom = true;
+        }
+
         // Every material pile - placed or rolled above - gets its amount at game start: the map file
         // stores none. heroes4.exe's t_material_pile constructor (FUN_00790FC0 / FUN_007912B0) draws
         // it from the global LCG: gold (r % 5 + 4) * 100, wood and ore r % 5 + 4, the four rare
@@ -2500,6 +2553,8 @@ namespace H4Map
                 artifactLevel = ITEM;
             else if ( object.majorType == "corpse" )
                 artifactLevel = TREASURE;
+            else if ( object.majorType == "shipwreck_survivor" )
+                artifactLevel = TREASURE; // 🟡 its roll is not found (t_adv_shipwreck_survivor shares the visit FUN_00443E20)
             else if ( object.majorType == "treasure" && lowerName == "resources.mage's chest" )
                 artifactLevel = MINOR;
             const bool wagon = object.majorType == "medicine_wagon";
