@@ -96,5 +96,4 @@ target_include_directories(
 target_link_libraries(
 	engine4heroes
 	engine
-	${USE_SDL_VERSION}::${USE_SDL_VERSION}main
 	)

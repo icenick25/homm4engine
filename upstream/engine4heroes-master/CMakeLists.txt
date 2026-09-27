@@ -45,11 +45,11 @@ option(ENABLE_TOOLS "Enable the build of additional tools" OFF)
 # Available only on macOS
 cmake_dependent_option(MACOS_APP_BUNDLE "Create a Mac app bundle" OFF "APPLE" OFF)
 
-set(USE_SDL_VERSION SDL2 CACHE STRING "Version of the SDL library used")
+set(USE_SDL_VERSION SDL3 CACHE STRING "Version of the SDL library used")
 set(ENGINE4HEROES_DATA ${CMAKE_INSTALL_DATADIR}/${PROJECT_NAME} CACHE STRING "Path to the engine4heroes data directory (relative to CMAKE_INSTALL_PREFIX)")
 
 # For ComboBox in CMake GUI
-set_property(CACHE USE_SDL_VERSION PROPERTY STRINGS SDL2)
+set_property(CACHE USE_SDL_VERSION PROPERTY STRINGS SDL3)
 
 #
 # Library & feature detection

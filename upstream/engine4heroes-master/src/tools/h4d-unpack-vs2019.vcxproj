@@ -1,20 +1,20 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" ToolsVersion="14.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
-    <ProjectConfiguration Include="Debug-SDL2|Win32">
-      <Configuration>Debug-SDL2</Configuration>
+    <ProjectConfiguration Include="Debug-SDL3|Win32">
+      <Configuration>Debug-SDL3</Configuration>
       <Platform>Win32</Platform>
     </ProjectConfiguration>
-    <ProjectConfiguration Include="Debug-SDL2|x64">
-      <Configuration>Debug-SDL2</Configuration>
+    <ProjectConfiguration Include="Debug-SDL3|x64">
+      <Configuration>Debug-SDL3</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
-    <ProjectConfiguration Include="Release-SDL2|Win32">
-      <Configuration>Release-SDL2</Configuration>
+    <ProjectConfiguration Include="Release-SDL3|Win32">
+      <Configuration>Release-SDL3</Configuration>
       <Platform>Win32</Platform>
     </ProjectConfiguration>
-    <ProjectConfiguration Include="Release-SDL2|x64">
-      <Configuration>Release-SDL2</Configuration>
+    <ProjectConfiguration Include="Release-SDL3|x64">
+      <Configuration>Release-SDL3</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
   </ItemGroup>
@@ -37,13 +37,13 @@
     <Import Project="..\..\VisualStudio\tools\h4d-unpack\common.props" />
     <Import Project="..\..\VisualStudio\tools\h4d-unpack\sources.props" />
   </ImportGroup>
-  <ImportGroup Condition="'$(Configuration)'=='Debug-SDL2'" Label="PropertySheets">
+  <ImportGroup Condition="'$(Configuration)'=='Debug-SDL3'" Label="PropertySheets">
     <Import Project="..\..\VisualStudio\Debug.props" />
-    <Import Project="..\..\VisualStudio\SDL2.props" />
+    <Import Project="..\..\VisualStudio\SDL3.props" />
   </ImportGroup>
-  <ImportGroup Condition="'$(Configuration)'=='Release-SDL2'" Label="PropertySheets">
+  <ImportGroup Condition="'$(Configuration)'=='Release-SDL3'" Label="PropertySheets">
     <Import Project="..\..\VisualStudio\Release.props" />
-    <Import Project="..\..\VisualStudio\SDL2.props" />
+    <Import Project="..\..\VisualStudio\SDL3.props" />
   </ImportGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

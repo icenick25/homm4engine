@@ -57,17 +57,13 @@
 #pragma GCC diagnostic ignored "-Wswitch-default"
 #endif
 
-#include <SDL_touch.h>
-#include <SDL_version.h>
+#include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_stdinc.h>
+#include <SDL3/SDL_touch.h>
 
 #if defined( ANDROID )
-#include <SDL_error.h>
-#include <SDL_system.h>
-#endif
-
-#if SDL_VERSION_ATLEAST( 2, 0, 1 ) && ( !defined( __linux__ ) || defined( ANDROID ) )
-#include <SDL_filesystem.h>
-#include <SDL_stdinc.h>
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_system.h>
 #endif
 
 // Managing compiler warnings for SDL headers
@@ -85,7 +81,7 @@ namespace
 #elif defined( ANDROID )
         (void)appName;
 
-        if ( const char * storagePath = SDL_AndroidGetExternalStoragePath(); storagePath != nullptr ) {
+        if ( const char * storagePath = SDL_GetAndroidExternalStoragePath(); storagePath != nullptr ) {
             return storagePath;
         }
 
@@ -111,11 +107,9 @@ namespace
             return System::concatPath( dataEnvPath, appName );
         }
 
-#if SDL_VERSION_ATLEAST( 2, 0, 1 )
         if ( const std::unique_ptr<char, void ( * )( void * )> path( SDL_GetPrefPath( "", System::encLocalToUTF8( std::string{ appName } ).c_str() ), SDL_free ); path ) {
             return System::encUTF8ToLocal( path.get() );
         }
-#endif
 
         return {};
     }
@@ -275,7 +269,11 @@ bool System::isHandheldDevice()
 
 bool System::isTouchInputAvailable()
 {
-    return SDL_GetNumTouchDevices() > 0;
+    int count = 0;
+    SDL_TouchID * devices = SDL_GetTouchDevices( &count );
+    SDL_free( devices );
+
+    return count > 0;
 }
 
 bool System::isVirtualKeyboardSupported()

@@ -41,17 +41,17 @@
 #pragma GCC diagnostic ignored "-Wswitch-default"
 #endif
 
-#include <SDL_error.h>
-#include <SDL_events.h>
-#include <SDL_hints.h>
-#include <SDL_mouse.h>
-#include <SDL_pixels.h>
-#include <SDL_rect.h>
-#include <SDL_render.h>
-#include <SDL_stdinc.h>
-#include <SDL_surface.h>
-#include <SDL_version.h>
-#include <SDL_video.h>
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_mouse.h>
+#include <SDL3/SDL_pixels.h>
+#include <SDL3/SDL_rect.h>
+#include <SDL3/SDL_render.h>
+#include <SDL3/SDL_stdinc.h>
+#include <SDL3/SDL_surface.h>
+#include <SDL3/SDL_version.h>
+#include <SDL3/SDL_video.h>
 
 // Managing compiler warnings for SDL headers
 #if defined( __GNUC__ )
@@ -246,15 +246,14 @@ namespace
         {
             assert( surface != nullptr && !image.empty() );
 
-            if ( surface->format->BitsPerPixel != 32 ) {
+            if ( SDL_BYTESPERPIXEL( surface->format ) != 4 ) {
                 assert( 0 );
                 return;
             }
 
             if ( SDL_MUSTLOCK( surface ) ) {
-                const int returnCode = SDL_LockSurface( surface );
-                if ( returnCode < 0 ) {
-                    ERROR_LOG( "Failed to lock surface. The error value: " << returnCode << ", description: " << SDL_GetError() )
+                if ( !SDL_LockSurface( surface ) ) {
+                    ERROR_LOG( "Failed to lock surface. The error description: " << SDL_GetError() )
                 }
             }
 
@@ -293,7 +292,7 @@ namespace
                 return nullptr;
             }
 
-            SDL_Surface * surface = SDL_CreateRGBSurface( 0, icon.width(), icon.height(), 32, 0xFF, 0xFF00, 0xFF0000, 0xFF000000 );
+            SDL_Surface * surface = SDL_CreateSurface( icon.width(), icon.height(), SDL_PIXELFORMAT_RGBA32 );
             if ( surface == nullptr ) {
                 ERROR_LOG( "Failed to create a surface of " << icon.width() << " x " << icon.height() << " size for cursor. The error: " << SDL_GetError() )
                 return nullptr;
@@ -309,6 +308,13 @@ namespace
             return surface;
         }
     };
+
+    void setSystemCursorVisible( const bool show )
+    {
+        if ( !( show ? SDL_ShowCursor() : SDL_HideCursor() ) ) {
+            ERROR_LOG( "Failed to " << ( show ? "show" : "hide" ) << " the system cursor. The error description: " << SDL_GetError() )
+        }
+    }
 
     class RenderCursor final : public engine4heroes::Cursor
     {
@@ -327,10 +333,7 @@ namespace
             engine4heroes::Cursor::show( enable );
 
             if ( !_emulation ) {
-                const int returnCode = SDL_ShowCursor( _show ? SDL_ENABLE : SDL_DISABLE );
-                if ( returnCode < 0 ) {
-                    ERROR_LOG( "Failed to set cursor. The error value: " << returnCode << ", description: " << SDL_GetError() )
-                }
+                setSystemCursorVisible( _show );
             }
         }
 
@@ -340,7 +343,7 @@ namespace
                 return engine4heroes::Cursor::isVisible();
             }
 
-            return engine4heroes::Cursor::isVisible() && ( SDL_ShowCursor( SDL_QUERY ) == SDL_ENABLE );
+            return engine4heroes::Cursor::isVisible() && SDL_CursorVisible();
         }
 
         void update( const engine4heroes::Image & image, int32_t offsetX, int32_t offsetY ) override
@@ -356,7 +359,7 @@ namespace
                 return;
             }
 
-            SDL_Surface * surface = SDL_CreateRGBSurface( 0, image.width(), image.height(), 32, 0xFF, 0xFF00, 0xFF0000, 0xFF000000 );
+            SDL_Surface * surface = SDL_CreateSurface( image.width(), image.height(), SDL_PIXELFORMAT_RGBA32 );
             if ( surface == nullptr ) {
                 ERROR_LOG( "Failed to create a surface of " << image.width() << " x " << image.height() << " size for cursor. The error: " << SDL_GetError() )
                 return;
@@ -377,11 +380,8 @@ namespace
                 SDL_SetCursor( tempCursor );
             }
 
-            const int returnCode = SDL_ShowCursor( _show ? SDL_ENABLE : SDL_DISABLE );
-            if ( returnCode < 0 ) {
-                ERROR_LOG( "Failed to set cursor state. The error value: " << returnCode << ", description: " << SDL_GetError() )
-            }
-            SDL_FreeSurface( surface );
+            setSystemCursorVisible( _show );
+            SDL_DestroySurface( surface );
 
             if ( tempCursor != nullptr ) {
                 clear();
@@ -398,18 +398,12 @@ namespace
             if ( enable ) {
                 clear();
 
-                const int returnCode = SDL_ShowCursor( SDL_DISABLE );
-                if ( returnCode < 0 ) {
-                    ERROR_LOG( "Failed to disable cursor. The error value: " << returnCode << ", description: " << SDL_GetError() )
-                }
+                setSystemCursorVisible( false );
 
                 _emulation = true;
             }
             else {
-                const int returnCode = SDL_ShowCursor( _show ? SDL_ENABLE : SDL_DISABLE );
-                if ( returnCode < 0 ) {
-                    ERROR_LOG( "Failed to set cursor state. The error value: " << returnCode << ", description: " << SDL_GetError() )
-                }
+                setSystemCursorVisible( _show );
 
                 _emulation = false;
             }
@@ -431,16 +425,13 @@ namespace
         {
             _emulation = false;
 
-            const int returnCode = SDL_ShowCursor( _show ? SDL_ENABLE : SDL_DISABLE );
-            if ( returnCode < 0 ) {
-                ERROR_LOG( "Failed to set cursor state. The error value: " << returnCode << ", description: " << SDL_GetError() )
-            }
+            setSystemCursorVisible( _show );
         }
 
         void clear()
         {
             if ( _cursor != nullptr ) {
-                SDL_FreeCursor( _cursor );
+                SDL_DestroyCursor( _cursor );
                 _cursor = nullptr;
             }
         }
@@ -451,18 +442,31 @@ namespace
         return engine4heroes::cursor().isSoftwareEmulation();
     }
 
+    std::vector<SDL_DisplayID> getDisplays()
+    {
+        int displayCount = 0;
+        SDL_DisplayID * displays = SDL_GetDisplays( &displayCount );
+        if ( displays == nullptr ) {
+            ERROR_LOG( "Failed to get the list of displays. The error description: " << SDL_GetError() )
+            return {};
+        }
+
+        std::vector<SDL_DisplayID> result( displays, displays + displayCount );
+        SDL_free( displays );
+        return result;
+    }
+
     std::optional<bool> isWindowInAnyDisplay( const engine4heroes::ResolutionInfo & resolutionInfo, const engine4heroes::Point & windowPos )
     {
-        const int numDisplays = SDL_GetNumVideoDisplays();
-        if ( numDisplays < 1 ) {
-            ERROR_LOG( "Failed to get the number of video displays. The error value: " << numDisplays << ", description: " << SDL_GetError() )
+        const std::vector<SDL_DisplayID> displays = getDisplays();
+        if ( displays.empty() ) {
             return std::nullopt;
         }
 
-        for ( int displayIndex = 0; displayIndex < numDisplays; ++displayIndex ) {
+        for ( const SDL_DisplayID displayId : displays ) {
             SDL_Rect displayBounds;
-            if ( SDL_GetDisplayBounds( displayIndex, &displayBounds ) != 0 ) {
-                ERROR_LOG( "Failed to get display bounds for display #" << displayIndex << ". The error: " << SDL_GetError() )
+            if ( !SDL_GetDisplayBounds( displayId, &displayBounds ) ) {
+                ERROR_LOG( "Failed to get display bounds for display #" << displayId << ". The error: " << SDL_GetError() )
                 continue;
             }
             const int displayMaxX = displayBounds.x + displayBounds.w;
@@ -495,29 +499,14 @@ namespace
                 return;
             }
 
-            uint32_t flags = SDL_GetWindowFlags( _window );
-            if ( flags & ( SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP ) ) {
-                flags &= ~( SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP );
-            }
-            else {
-#if defined( _WIN32 )
-                // We force fullscreen at desktop resolution for nearest scaling to disable hardware scaling of game resolution by the monitor.
-                if ( isNearestScaling() || engine4heroes::cursor().isSoftwareEmulation() ) {
-                    flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-                }
-                else {
-                    flags |= SDL_WINDOW_FULLSCREEN;
-                }
-#else
-                flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-#endif
-
+            const bool enableFullScreen = !isFullScreen();
+            if ( enableFullScreen ) {
                 // Update the window position, in case we get queried for it
                 SDL_GetWindowPosition( _window, &_prevWindowPos.x, &_prevWindowPos.y );
 
                 // If the window size has been manually changed to one that does not match any of the resolutions supported by the display, then after switching
                 // to full-screen mode, the in-game display area may not occupy the entire screen, and black bars will remain on the sides of the screen. In this
-                // case, even if it is specified to use the SDL_WINDOW_FULLSCREEN, the SDL_WINDOW_FULLSCREEN_DESKTOP will still be used under the hood. To avoid
+                // case, even if an exclusive full-screen mode is requested, the desktop full-screen mode will still be used under the hood. To avoid
                 // this, we need to remember the window size (to restore it later when turning off full-screen mode) and then set the window size to the size of
                 // the in-game display area before switching to the full-screen mode.
                 SDL_GetWindowSize( _window, &_windowedSize.width, &_windowedSize.height );
@@ -529,9 +518,7 @@ namespace
                 }
             }
 
-            if ( const int returnCode = SDL_SetWindowFullscreen( _window, flags ); returnCode < 0 ) {
-                ERROR_LOG( "Failed to set fullscreen mode flags. The error value: " << returnCode << ", description: " << SDL_GetError() )
-            }
+            _setFullScreen( enableFullScreen, engine4heroes::Display::instance().screenSize() );
 
             _syncFullScreen();
 
@@ -550,44 +537,32 @@ namespace
                 return BaseRenderEngine::isFullScreen();
             }
 
-            const uint32_t flags = SDL_GetWindowFlags( _window );
-            return ( flags & ( SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP ) );
+            return ( SDL_GetWindowFlags( _window ) & SDL_WINDOW_FULLSCREEN ) != 0;
         }
 
         std::vector<engine4heroes::ResolutionInfo> getAvailableResolutions() const override
         {
             std::set<engine4heroes::ResolutionInfo> resolutionSet;
 
-            const int displayCount = SDL_GetNumVideoDisplays();
-            if ( displayCount >= 1 ) {
-                for ( int displayId = 0; displayId < displayCount; ++displayId ) {
-                    const int displayModeCount = SDL_GetNumDisplayModes( displayId );
-                    if ( displayModeCount >= 1 ) {
-                        for ( int i = 0; i < displayModeCount; ++i ) {
-                            SDL_DisplayMode videoMode;
-                            const int returnCode = SDL_GetDisplayMode( displayId, i, &videoMode );
-                            if ( returnCode != 0 ) {
-                                ERROR_LOG( "Failed to get display mode on display " << displayId << ". The error value: " << returnCode
-                                                                                    << ", description: " << SDL_GetError() )
-                            }
-                            else {
-                                resolutionSet.emplace( videoMode.w, videoMode.h );
-                            }
-                        }
-                    }
-                    else {
-                        ERROR_LOG( "Failed to get the number of display modes for display" << displayId << ". The error value: " << displayModeCount
-                                                                                           << ", description: " << SDL_GetError() )
-                    }
+            const std::vector<SDL_DisplayID> displays = getDisplays();
+            for ( const SDL_DisplayID displayId : displays ) {
+                int displayModeCount = 0;
+                SDL_DisplayMode ** displayModes = SDL_GetFullscreenDisplayModes( displayId, &displayModeCount );
+                if ( displayModes == nullptr ) {
+                    ERROR_LOG( "Failed to get display modes for display " << displayId << ". The error description: " << SDL_GetError() )
+                    continue;
                 }
-            }
-            else {
-                ERROR_LOG( "Failed to get the number of displays. The error value: " << displayCount << ", description: " << SDL_GetError() )
+
+                for ( int i = 0; i < displayModeCount; ++i ) {
+                    resolutionSet.emplace( displayModes[i]->w, displayModes[i]->h );
+                }
+
+                SDL_free( displayModes );
             }
 
             resolutionSet = FilterResolutions( resolutionSet );
 
-            if ( displayCount < 1 ) {
+            if ( displays.empty() ) {
                 return std::vector<engine4heroes::ResolutionInfo>{ resolutionSet.rbegin(), resolutionSet.rend() };
             }
 
@@ -601,20 +576,17 @@ namespace
             // to avoid ending up having application window which is bigger than the screen resolution.
             SDL_DisplayMode maxDisplayMode{};
 
-            for ( int displayId = 0; displayId < displayCount; ++displayId ) {
-                SDL_DisplayMode displayMode;
-
-                const int returnValue = SDL_GetCurrentDisplayMode( displayId, &displayMode );
-                if ( returnValue < 0 ) {
-                    ERROR_LOG( "Failed to retrieve the current display mode for display " << displayId << ". The error value: " << returnValue
-                                                                                          << ", description: " << SDL_GetError() )
+            for ( const SDL_DisplayID displayId : displays ) {
+                const SDL_DisplayMode * displayMode = SDL_GetCurrentDisplayMode( displayId );
+                if ( displayMode == nullptr ) {
+                    ERROR_LOG( "Failed to retrieve the current display mode for display " << displayId << ". The error description: " << SDL_GetError() )
                     continue;
                 }
 
                 // There is no an ideal formula of how to choose the biggest resolution among multiple displays
                 // so let's use a simple and well-known approach.
-                maxDisplayMode.w = std::max( maxDisplayMode.w, displayMode.w );
-                maxDisplayMode.h = std::max( maxDisplayMode.h, displayMode.h );
+                maxDisplayMode.w = std::max( maxDisplayMode.w, displayMode->w );
+                maxDisplayMode.h = std::max( maxDisplayMode.h, displayMode->h );
             }
 
             if ( maxDisplayMode.w == 0 || maxDisplayMode.h == 0 ) {
@@ -658,7 +630,7 @@ namespace
 
             SDL_SetWindowIcon( _window, surface );
 
-            SDL_FreeSurface( surface );
+            SDL_DestroySurface( surface );
         }
 
         engine4heroes::Rect getActiveWindowROI() const override
@@ -692,12 +664,12 @@ namespace
             if ( _window == nullptr ) {
                 return 0;
             }
-            const int displayIndex = SDL_GetWindowDisplayIndex( _window );
-            SDL_DisplayMode mode;
-            if ( displayIndex < 0 || SDL_GetCurrentDisplayMode( displayIndex, &mode ) != 0 ) {
+            const SDL_DisplayID displayId = SDL_GetDisplayForWindow( _window );
+            const SDL_DisplayMode * mode = ( displayId == 0 ) ? nullptr : SDL_GetCurrentDisplayMode( displayId );
+            if ( mode == nullptr ) {
                 return 0;
             }
-            return mode.refresh_rate;
+            return static_cast<int32_t>( std::lround( mode->refresh_rate ) );
         }
 
         engine4heroes::Point getWindowPos() const override
@@ -728,7 +700,6 @@ namespace
         SDL_Surface * _surface{ nullptr };
         SDL_Renderer * _renderer{ nullptr };
         SDL_Texture * _texture{ nullptr };
-        int _driverIndex{ -1 };
 
         std::string _previousWindowTitle;
         engine4heroes::Point _prevWindowPos{ SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED };
@@ -765,11 +736,10 @@ namespace
             }
 
             if ( _surface != nullptr ) {
-                SDL_FreeSurface( _surface );
+                SDL_DestroySurface( _surface );
                 _surface = nullptr;
             }
 
-            _driverIndex = -1;
             _windowedSize = {};
         }
 
@@ -785,9 +755,8 @@ namespace
 
             const bool fullFrame = ( roi.width == display.width() ) && ( roi.height == display.height() );
             if ( fullFrame ) {
-                const int returnCode = SDL_UpdateTexture( _texture, nullptr, _surface->pixels, _surface->pitch );
-                if ( returnCode < 0 ) {
-                    ERROR_LOG( "Failed to update texture. The error value: " << returnCode << ", description: " << SDL_GetError() )
+                if ( !SDL_UpdateTexture( _texture, nullptr, _surface->pixels, _surface->pitch ) ) {
+                    ERROR_LOG( "Failed to update texture. The error description: " << SDL_GetError() )
                 }
             }
             else {
@@ -797,21 +766,18 @@ namespace
                 area.w = roi.width;
                 area.h = roi.height;
 
-                const int returnCode = SDL_UpdateTexture( _texture, &area, _surface->pixels, _surface->pitch );
-                if ( returnCode < 0 ) {
-                    ERROR_LOG( "Failed to update texture. The error value: " << returnCode << ", description: " << SDL_GetError() )
+                if ( !SDL_UpdateTexture( _texture, &area, _surface->pixels, _surface->pitch ) ) {
+                    ERROR_LOG( "Failed to update texture. The error description: " << SDL_GetError() )
                 }
             }
 
-            int returnCode = SDL_RenderClear( _renderer );
-            if ( returnCode < 0 ) {
-                ERROR_LOG( "Failed to clear renderer. The error value: " << returnCode << ", description: " << SDL_GetError() )
+            if ( !SDL_RenderClear( _renderer ) ) {
+                ERROR_LOG( "Failed to clear renderer. The error description: " << SDL_GetError() )
                 return;
             }
 
-            returnCode = SDL_RenderCopy( _renderer, _texture, nullptr, nullptr );
-            if ( returnCode < 0 ) {
-                ERROR_LOG( "Failed to copy render.The error value: " << returnCode << ", description: " << SDL_GetError() )
+            if ( !SDL_RenderTexture( _renderer, _texture, nullptr, nullptr ) ) {
+                ERROR_LOG( "Failed to copy render. The error description: " << SDL_GetError() )
                 return;
             }
 
@@ -837,25 +803,10 @@ namespace
 
 #if defined( ANDROID ) || defined( __IPHONEOS__ )
             // Same as ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            if ( SDL_SetHint( SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight" ) == SDL_FALSE ) {
+            if ( !SDL_SetHint( SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight" ) ) {
                 ERROR_LOG( "Failed to set the " SDL_HINT_ORIENTATIONS " hint." )
             }
 #endif
-
-            uint32_t flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
-            if ( isFullScreen ) {
-#if defined( _WIN32 )
-                // We force fullscreen at desktop resolution for nearest scaling to disable hardware scaling of game resolution by the monitor.
-                if ( isNearestScaling() || engine4heroes::cursor().isSoftwareEmulation() ) {
-                    flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-                }
-                else {
-                    flags |= SDL_WINDOW_FULLSCREEN;
-                }
-#else
-                flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-#endif
-            }
 
             std::optional<bool> isInDisplay = isWindowInAnyDisplay( resolutionInfo, _prevWindowPos );
 
@@ -865,8 +816,25 @@ namespace
                 _prevWindowPos = { SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED };
             }
 
-            _window = SDL_CreateWindow( System::encLocalToUTF8( _previousWindowTitle ).c_str(), _prevWindowPos.x, _prevWindowPos.y, resolutionInfo.screenWidth,
-                                        resolutionInfo.screenHeight, flags );
+            // Setting this hint prevents the window to regain focus after losing it in fullscreen mode.
+            // It also fixes issues when SDL_UpdateTexture() calls fail because of refocusing.
+            if ( !SDL_SetHint( SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0" ) ) {
+                ERROR_LOG( "Failed to set the " SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS " hint." )
+            }
+
+            // The window is created hidden so that it is shown only once it has its final position and full-screen state.
+            const SDL_PropertiesID windowProperties = SDL_CreateProperties();
+            SDL_SetStringProperty( windowProperties, SDL_PROP_WINDOW_CREATE_TITLE_STRING, System::encLocalToUTF8( _previousWindowTitle ).c_str() );
+            SDL_SetNumberProperty( windowProperties, SDL_PROP_WINDOW_CREATE_X_NUMBER, _prevWindowPos.x );
+            SDL_SetNumberProperty( windowProperties, SDL_PROP_WINDOW_CREATE_Y_NUMBER, _prevWindowPos.y );
+            SDL_SetNumberProperty( windowProperties, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, resolutionInfo.screenWidth );
+            SDL_SetNumberProperty( windowProperties, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, resolutionInfo.screenHeight );
+            SDL_SetBooleanProperty( windowProperties, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true );
+            SDL_SetBooleanProperty( windowProperties, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true );
+
+            _window = SDL_CreateWindowWithProperties( windowProperties );
+            SDL_DestroyProperties( windowProperties );
+
             if ( _window == nullptr ) {
                 ERROR_LOG( "Failed to create an application window of " << resolutionInfo.screenWidth << " x " << resolutionInfo.screenHeight
                                                                         << " size. The error: " << SDL_GetError() )
@@ -874,50 +842,19 @@ namespace
                 return false;
             }
 
+            if ( isFullScreen ) {
+                _setFullScreen( true, { resolutionInfo.screenWidth, resolutionInfo.screenHeight } );
+            }
+
+            if ( !SDL_ShowWindow( _window ) ) {
+                ERROR_LOG( "Failed to show the application window. The error: " << SDL_GetError() )
+            }
+            SDL_SyncWindow( _window );
+
             _syncFullScreen();
 
-            SDL_RendererInfo rendererInfo;
-            _driverIndex = -1;
-
-            if ( const int driverCount = SDL_GetNumRenderDrivers(); driverCount >= 0 ) {
-                const uint32_t requiredFlags = SDL_RENDERER_ACCELERATED;
-
-                for ( int driverId = 0; driverId < driverCount; ++driverId ) {
-                    const int returnCode = SDL_GetRenderDriverInfo( driverId, &rendererInfo );
-                    if ( returnCode < 0 ) {
-                        ERROR_LOG( "Failed to get renderer driver info. The error value: " << returnCode << ", description: " << SDL_GetError() )
-                        continue;
-                    }
-
-                    if ( ( rendererInfo.flags & requiredFlags ) != requiredFlags ) {
-                        continue;
-                    }
-
-                    bool isProperFormatFound{ false };
-
-                    for ( uint32_t i = 0; i < rendererInfo.num_texture_formats; ++i ) {
-                        if ( rendererInfo.texture_formats[i] == SDL_PIXELFORMAT_RGBA8888 ) {
-                            // Bingo! This is the best driver and format.
-                            _driverIndex = driverId;
-                            isProperFormatFound = true;
-                            break;
-                        }
-                    }
-
-                    if ( isProperFormatFound ) {
-                        break;
-                    }
-
-                    if ( _driverIndex < 0 ) {
-                        _driverIndex = driverId;
-                    }
-                }
-            }
-            else {
-                ERROR_LOG( "Failed to get the number of render drivers. The error value: " << driverCount << ", description: " << SDL_GetError() )
-            }
-
-            _surface = SDL_CreateRGBSurface( 0, resolutionInfo.gameWidth, resolutionInfo.gameHeight, 32, 0xFF, 0xFF00, 0xFF0000, 0 );
+            // The surface has no alpha channel: memory byte order R,G,B,X.
+            _surface = SDL_CreateSurface( resolutionInfo.gameWidth, resolutionInfo.gameHeight, SDL_PIXELFORMAT_XBGR8888 );
             if ( _surface == nullptr ) {
                 ERROR_LOG( "Failed to create a surface of " << resolutionInfo.gameWidth << " x " << resolutionInfo.gameHeight << " size. The error: " << SDL_GetError() )
                 clear();
@@ -929,7 +866,8 @@ namespace
                 return false;
             }
 
-            _renderer = SDL_CreateRenderer( _window, _driverIndex, SDL_RENDERER_ACCELERATED );
+            // Let SDL pick the best available renderer (all SDL3 renderers but "software" are hardware accelerated).
+            _renderer = SDL_CreateRenderer( _window, nullptr );
             if ( _renderer == nullptr ) {
                 ERROR_LOG( "Failed to create a window renderer of " << resolutionInfo.gameWidth << " x " << resolutionInfo.gameHeight
                                                                     << " size. The error: " << SDL_GetError() )
@@ -937,27 +875,18 @@ namespace
                 return false;
             }
 
-            if ( const int returnCode = SDL_SetRenderDrawColor( _renderer, 0, 0, 0, SDL_ALPHA_OPAQUE ); returnCode < 0 ) {
-                ERROR_LOG( "Failed to set default color for renderer. The error value: " << returnCode << ", description: " << SDL_GetError() )
+            if ( !SDL_SetRenderDrawColor( _renderer, 0, 0, 0, SDL_ALPHA_OPAQUE ) ) {
+                ERROR_LOG( "Failed to set default color for renderer. The error description: " << SDL_GetError() )
             }
 
-            if ( const int returnCode = SDL_SetRenderTarget( _renderer, nullptr ); returnCode < 0 ) {
-                ERROR_LOG( "Failed to set render target to window. The error value: " << returnCode << ", description: " << SDL_GetError() )
+            if ( !SDL_SetRenderTarget( _renderer, nullptr ) ) {
+                ERROR_LOG( "Failed to set render target to window. The error description: " << SDL_GetError() )
             }
 
-            if ( SDL_SetHint( SDL_HINT_RENDER_SCALE_QUALITY, ( isNearestScaling() ? "nearest" : "linear" ) ) == SDL_FALSE ) {
-                ERROR_LOG( "Failed to set the " SDL_HINT_RENDER_SCALE_QUALITY " hint." )
-            }
-
-            // Setting this hint prevents the window to regain focus after losing it in fullscreen mode.
-            // It also fixes issues when SDL_UpdateTexture() calls fail because of refocusing.
-            if ( SDL_SetHint( SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0" ) == SDL_FALSE ) {
-                ERROR_LOG( "Failed to set the " SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS " hint." )
-            }
-
-            if ( const int returnCode = SDL_RenderSetLogicalSize( _renderer, resolutionInfo.gameWidth, resolutionInfo.gameHeight ); returnCode < 0 ) {
+            // Letterboxed scaling of the game canvas to the window, as SDL_RenderSetLogicalSize() did in SDL2.
+            if ( !SDL_SetRenderLogicalPresentation( _renderer, resolutionInfo.gameWidth, resolutionInfo.gameHeight, SDL_LOGICAL_PRESENTATION_LETTERBOX ) ) {
                 ERROR_LOG( "Failed to create logical size of " << resolutionInfo.gameWidth << " x " << resolutionInfo.gameHeight
-                                                               << " size. The error value: " << returnCode << ", description: " << SDL_GetError() )
+                                                               << " size. The error description: " << SDL_GetError() )
                 clear();
                 return false;
             }
@@ -967,7 +896,7 @@ namespace
             // one-time conversion done only at texture creation. Every later frame instead calls
             // SDL_UpdateTexture(), which does NOT convert - it raw-copies _surface->pixels
             // straight into the texture's buffer, assuming the two already share the same byte
-            // layout. Our surface's mask pattern (Rmask=0xFF, Gmask=0xFF00, Bmask=0xFF0000) is
+            // layout. Our surface's format (XBGR8888, the old SDL2 masks Rmask=0xFF, Gmask=0xFF00, Bmask=0xFF0000) is
             // memory byte order R,G,B,A - i.e. SDL_PIXELFORMAT_ABGR8888, not ARGB8888 - so that
             // per-frame raw copy silently swapped the R and B bytes of every pixel (G and any
             // pixel where R==B, e.g. white/gray, were unaffected - confirmed against a real
@@ -981,6 +910,11 @@ namespace
                                                              << " size. The error: " << SDL_GetError() )
                 clear();
                 return false;
+            }
+
+            // SDL3 sets the scaling filter per texture instead of through the SDL_HINT_RENDER_SCALE_QUALITY hint.
+            if ( !SDL_SetTextureScaleMode( _texture, isNearestScaling() ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR ) ) {
+                ERROR_LOG( "Failed to set the texture scale mode. The error description: " << SDL_GetError() )
             }
 
             if ( !_retrieveWindowInfo() ) {
@@ -1003,22 +937,20 @@ namespace
         {
             assert( _window != nullptr );
 
-            const int displayIndex = SDL_GetWindowDisplayIndex( _window );
-            if ( displayIndex < 0 ) {
-                ERROR_LOG( "Failed to get window display index. The error value: " << displayIndex << ", description: " << SDL_GetError() )
+            const SDL_DisplayID displayId = SDL_GetDisplayForWindow( _window );
+            if ( displayId == 0 ) {
+                ERROR_LOG( "Failed to get the window display. The error description: " << SDL_GetError() )
                 return false;
             }
 
-            SDL_DisplayMode displayMode;
-
-            const int returnCode = SDL_GetCurrentDisplayMode( displayIndex, &displayMode );
-            if ( returnCode < 0 ) {
-                ERROR_LOG( "Failed to retrieve current display mode. The error value: " << returnCode << ", description: " << SDL_GetError() )
+            const SDL_DisplayMode * displayMode = SDL_GetCurrentDisplayMode( displayId );
+            if ( displayMode == nullptr ) {
+                ERROR_LOG( "Failed to retrieve current display mode. The error description: " << SDL_GetError() )
                 return false;
             }
 
-            _currentScreenResolution.width = displayMode.w;
-            _currentScreenResolution.height = displayMode.h;
+            _currentScreenResolution.width = displayMode->w;
+            _currentScreenResolution.height = displayMode->h;
 
 #if defined( TARGET_NINTENDO_SWITCH )
             // On a Nintendo Switch the game is always fullscreen
@@ -1035,13 +967,8 @@ namespace
         {
             assert( _renderer != nullptr );
 
-#if !SDL_VERSION_ATLEAST( 2, 0, 18 )
-#error SDL_RenderSetVSync() is only supported since SDL 2.0.18
-#endif
-
-            if ( const int returnCode = SDL_RenderSetVSync( _renderer, _isVSyncEnabled ? SDL_ENABLE : SDL_DISABLE ); returnCode != 0 ) {
-                ERROR_LOG( "Failed to " << ( _isVSyncEnabled ? "enable" : "disable" ) << " vsync mode for renderer. The error value: " << returnCode
-                                        << ", description: " << SDL_GetError() )
+            if ( !SDL_SetRenderVSync( _renderer, _isVSyncEnabled ? 1 : SDL_RENDERER_VSYNC_DISABLED ) ) {
+                ERROR_LOG( "Failed to " << ( _isVSyncEnabled ? "enable" : "disable" ) << " vsync mode for renderer. The error description: " << SDL_GetError() )
             }
         }
 
@@ -1051,7 +978,46 @@ namespace
 
             // To properly support fullscreen mode on devices with multiple displays or devices with notch,
             // it is important to lock the mouse in the application window area.
-            SDL_SetWindowGrab( _window, isFullScreen() ? SDL_TRUE : SDL_FALSE );
+            SDL_SetWindowMouseGrab( _window, isFullScreen() );
+        }
+
+        void _setFullScreen( const bool enable, const engine4heroes::Size & screenSize )
+        {
+            assert( _window != nullptr );
+
+            if ( enable ) {
+                // A null mode means full-screen at desktop resolution (SDL2's SDL_WINDOW_FULLSCREEN_DESKTOP).
+                const SDL_DisplayMode * fullScreenMode = nullptr;
+
+#if defined( _WIN32 )
+                // We force fullscreen at desktop resolution for nearest scaling to disable hardware scaling of game resolution by the monitor.
+                // Otherwise switch the display to the mode closest to the screen size (SDL2's exclusive SDL_WINDOW_FULLSCREEN).
+                SDL_DisplayMode exclusiveMode;
+                if ( !isNearestScaling() && !engine4heroes::cursor().isSoftwareEmulation() && screenSize.width > 0 && screenSize.height > 0 ) {
+                    if ( SDL_GetClosestFullscreenDisplayMode( SDL_GetDisplayForWindow( _window ), screenSize.width, screenSize.height, 0.0f, false,
+                                                              &exclusiveMode ) ) {
+                        fullScreenMode = &exclusiveMode;
+                    }
+                    else {
+                        ERROR_LOG( "Failed to find a full-screen mode of " << screenSize.width << " x " << screenSize.height
+                                                                           << " size. The error description: " << SDL_GetError() )
+                    }
+                }
+#else
+                (void)screenSize;
+#endif
+
+                if ( !SDL_SetWindowFullscreenMode( _window, fullScreenMode ) ) {
+                    ERROR_LOG( "Failed to set the full-screen mode. The error description: " << SDL_GetError() )
+                }
+            }
+
+            if ( !SDL_SetWindowFullscreen( _window, enable ) ) {
+                ERROR_LOG( "Failed to " << ( enable ? "enter" : "leave" ) << " full-screen mode. The error description: " << SDL_GetError() )
+            }
+
+            // Full-screen changes are asynchronous in SDL3; wait for them so the window flags and size are up to date.
+            SDL_SyncWindow( _window );
         }
 
         void _syncFullScreen()

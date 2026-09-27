@@ -43,19 +43,20 @@
 #pragma GCC diagnostic ignored "-Wswitch-default"
 #endif
 
-#include <SDL_error.h>
-#include <SDL_events.h>
-#include <SDL_gamecontroller.h>
-#include <SDL_hints.h>
-#include <SDL_joystick.h>
-#include <SDL_keyboard.h>
-#include <SDL_keycode.h>
-#include <SDL_mouse.h>
-#include <SDL_stdinc.h>
-#include <SDL_timer.h>
-#include <SDL_touch.h>
-#include <SDL_version.h>
-#include <SDL_video.h>
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_gamepad.h>
+#include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_joystick.h>
+#include <SDL3/SDL_keyboard.h>
+#include <SDL3/SDL_keycode.h>
+#include <SDL3/SDL_mouse.h>
+#include <SDL3/SDL_render.h>
+#include <SDL3/SDL_stdinc.h>
+#include <SDL3/SDL_timer.h>
+#include <SDL3/SDL_touch.h>
+#include <SDL3/SDL_version.h>
+#include <SDL3/SDL_video.h>
 
 // Managing compiler warnings for SDL headers
 #if defined( __GNUC__ )
@@ -284,79 +285,66 @@ namespace EventProcessing
     public:
         static void initEvents()
         {
-            // The list below is based on event types which require SDL >= 2.0.5. Is there a reason why you want to compile with an older SDL version?
-#if !SDL_VERSION_ATLEAST( 2, 0, 5 )
-#error The event types used require at least SDL 2.0.5
-#endif
-
-            // Full list of events and their requirements can be found at https://wiki.libsdl.org/SDL_EventType
-            setEventProcessingState( SDL_QUIT, true );
+            // Full list of events can be found at https://wiki.libsdl.org/SDL3/SDL_EventType
+            setEventProcessingState( SDL_EVENT_QUIT, true );
             // This is a very serious situation and we should handle it.
-            setEventProcessingState( SDL_APP_LOWMEMORY, true );
-            setEventProcessingState( SDL_WINDOWEVENT, true );
-            setEventProcessingState( SDL_KEYDOWN, true );
-            setEventProcessingState( SDL_KEYUP, true );
-            // SDL_TEXTINPUT and SDL_TEXTEDITING are enabled and disabled by SDL_StartTextInput() and SDL_StopTextInput() functions.
+            setEventProcessingState( SDL_EVENT_LOW_MEMORY, true );
+            // SDL3 splits the old SDL_WINDOWEVENT into one event type per window event. Only the ones
+            // we act on are listed here; the rest are delivered and skipped like any unhandled event.
+            setEventProcessingState( SDL_EVENT_WINDOW_CLOSE_REQUESTED, true );
+            setEventProcessingState( SDL_EVENT_WINDOW_FOCUS_GAINED, true );
+            setEventProcessingState( SDL_EVENT_WINDOW_FOCUS_LOST, true );
+            setEventProcessingState( SDL_EVENT_WINDOW_RESIZED, true );
+            setEventProcessingState( SDL_EVENT_KEY_DOWN, true );
+            setEventProcessingState( SDL_EVENT_KEY_UP, true );
+            // SDL_EVENT_TEXT_INPUT and SDL_EVENT_TEXT_EDITING are enabled and disabled by SDL_StartTextInput() and SDL_StopTextInput() functions.
             // Do not enable them here.
-            setEventProcessingState( SDL_TEXTEDITING, false );
-            setEventProcessingState( SDL_TEXTINPUT, false );
-            setEventProcessingState( SDL_KEYMAPCHANGED, false ); // supported from SDL 2.0.4
-            setEventProcessingState( SDL_MOUSEMOTION, true );
-            setEventProcessingState( SDL_MOUSEBUTTONDOWN, true );
-            setEventProcessingState( SDL_MOUSEBUTTONUP, true );
-            setEventProcessingState( SDL_MOUSEWHEEL, true );
-            setEventProcessingState( SDL_JOYAXISMOTION, true );
-            setEventProcessingState( SDL_JOYBALLMOTION, true );
-            setEventProcessingState( SDL_JOYHATMOTION, true );
-            setEventProcessingState( SDL_JOYBUTTONDOWN, true );
-            setEventProcessingState( SDL_JOYBUTTONUP, true );
-            setEventProcessingState( SDL_JOYDEVICEADDED, true );
-            setEventProcessingState( SDL_JOYDEVICEREMOVED, true );
-            setEventProcessingState( SDL_CONTROLLERAXISMOTION, true );
-            setEventProcessingState( SDL_CONTROLLERBUTTONDOWN, true );
-            setEventProcessingState( SDL_CONTROLLERBUTTONUP, true );
-            setEventProcessingState( SDL_CONTROLLERDEVICEADDED, true );
-            setEventProcessingState( SDL_CONTROLLERDEVICEREMOVED, true );
-            setEventProcessingState( SDL_CONTROLLERDEVICEREMAPPED, true );
-            setEventProcessingState( SDL_FINGERDOWN, true );
-            setEventProcessingState( SDL_FINGERUP, true );
-            setEventProcessingState( SDL_FINGERMOTION, true );
+            setEventProcessingState( SDL_EVENT_TEXT_EDITING, false );
+            setEventProcessingState( SDL_EVENT_TEXT_INPUT, false );
+            setEventProcessingState( SDL_EVENT_KEYMAP_CHANGED, false );
+            setEventProcessingState( SDL_EVENT_MOUSE_MOTION, true );
+            setEventProcessingState( SDL_EVENT_MOUSE_BUTTON_DOWN, true );
+            setEventProcessingState( SDL_EVENT_MOUSE_BUTTON_UP, true );
+            setEventProcessingState( SDL_EVENT_MOUSE_WHEEL, true );
+            setEventProcessingState( SDL_EVENT_JOYSTICK_AXIS_MOTION, true );
+            setEventProcessingState( SDL_EVENT_JOYSTICK_BALL_MOTION, true );
+            setEventProcessingState( SDL_EVENT_JOYSTICK_HAT_MOTION, true );
+            setEventProcessingState( SDL_EVENT_JOYSTICK_BUTTON_DOWN, true );
+            setEventProcessingState( SDL_EVENT_JOYSTICK_BUTTON_UP, true );
+            setEventProcessingState( SDL_EVENT_JOYSTICK_ADDED, true );
+            setEventProcessingState( SDL_EVENT_JOYSTICK_REMOVED, true );
+            setEventProcessingState( SDL_EVENT_GAMEPAD_AXIS_MOTION, true );
+            setEventProcessingState( SDL_EVENT_GAMEPAD_BUTTON_DOWN, true );
+            setEventProcessingState( SDL_EVENT_GAMEPAD_BUTTON_UP, true );
+            setEventProcessingState( SDL_EVENT_GAMEPAD_ADDED, true );
+            setEventProcessingState( SDL_EVENT_GAMEPAD_REMOVED, true );
+            setEventProcessingState( SDL_EVENT_GAMEPAD_REMAPPED, true );
+            setEventProcessingState( SDL_EVENT_FINGER_DOWN, true );
+            setEventProcessingState( SDL_EVENT_FINGER_UP, true );
+            setEventProcessingState( SDL_EVENT_FINGER_MOTION, true );
             // We do not support clipboard within the engine.
-            setEventProcessingState( SDL_CLIPBOARDUPDATE, false );
+            setEventProcessingState( SDL_EVENT_CLIPBOARD_UPDATE, false );
             // We do not support drag and drop capability for the application.
-            setEventProcessingState( SDL_DROPFILE, false );
-            setEventProcessingState( SDL_DROPTEXT, false );
-            setEventProcessingState( SDL_DROPBEGIN, false ); // supported from SDL 2.0.5
-            setEventProcessingState( SDL_DROPCOMPLETE, false ); // supported from SDL 2.0.5
-            setEventProcessingState( SDL_RENDER_TARGETS_RESET, true ); // supported from SDL 2.0.2
-            setEventProcessingState( SDL_RENDER_DEVICE_RESET, true ); // supported from SDL 2.0.4
+            setEventProcessingState( SDL_EVENT_DROP_FILE, false );
+            setEventProcessingState( SDL_EVENT_DROP_TEXT, false );
+            setEventProcessingState( SDL_EVENT_DROP_BEGIN, false );
+            setEventProcessingState( SDL_EVENT_DROP_COMPLETE, false );
+            setEventProcessingState( SDL_EVENT_RENDER_TARGETS_RESET, true );
+            setEventProcessingState( SDL_EVENT_RENDER_DEVICE_RESET, true );
             // We do not support custom user events as of now.
-            setEventProcessingState( SDL_USEREVENT, false );
+            setEventProcessingState( SDL_EVENT_USER, false );
 
             // TODO: verify why we disabled processing of these events.
-            setEventProcessingState( SDL_SYSWMEVENT, false );
-            setEventProcessingState( SDL_DOLLARGESTURE, false );
-            setEventProcessingState( SDL_DOLLARRECORD, false );
-            setEventProcessingState( SDL_MULTIGESTURE, false );
-            setEventProcessingState( SDL_AUDIODEVICEADDED, false ); // supported from SDL 2.0.4
-            setEventProcessingState( SDL_AUDIODEVICEREMOVED, false ); // supported from SDL 2.0.4
-            setEventProcessingState( SDL_SENSORUPDATE, false );
+            setEventProcessingState( SDL_EVENT_AUDIO_DEVICE_ADDED, false );
+            setEventProcessingState( SDL_EVENT_AUDIO_DEVICE_REMOVED, false );
+            setEventProcessingState( SDL_EVENT_SENSOR_UPDATE, false );
 
             // TODO: we don't process these events. Add the logic.
-            setEventProcessingState( SDL_APP_TERMINATING, false );
-            setEventProcessingState( SDL_APP_WILLENTERBACKGROUND, false );
-            setEventProcessingState( SDL_APP_DIDENTERBACKGROUND, false );
-            setEventProcessingState( SDL_APP_WILLENTERFOREGROUND, false );
-            setEventProcessingState( SDL_APP_DIDENTERFOREGROUND, false );
-            setEventProcessingState( SDL_DISPLAYEVENT, false );
-
-            // SDL_LOCALECHANGED is supported from SDL 2.0.14
-            // SDL_CONTROLLERTOUCHPADDOWN is supported from SDL 2.0.14
-            // SDL_CONTROLLERTOUCHPADMOTION is supported from SDL 2.0.14
-            // SDL_CONTROLLERTOUCHPADUP is supported from SDL 2.0.14
-            // SDL_CONTROLLERSENSORUPDATE is supported from SDL 2.0.14
-            // SDL_TEXTEDITING_EXT is supported only from SDL 2.0.22
-            // SDL_POLLSENTINEL is supported from SDL 2.0.?
+            setEventProcessingState( SDL_EVENT_TERMINATING, false );
+            setEventProcessingState( SDL_EVENT_WILL_ENTER_BACKGROUND, false );
+            setEventProcessingState( SDL_EVENT_DID_ENTER_BACKGROUND, false );
+            setEventProcessingState( SDL_EVENT_WILL_ENTER_FOREGROUND, false );
+            setEventProcessingState( SDL_EVENT_DID_ENTER_FOREGROUND, false );
         }
 
         static int32_t getCurrentKeyModifiers()
@@ -366,18 +354,18 @@ namespace EventProcessing
 
         static void initTouchpad()
         {
-#if SDL_VERSION_ATLEAST( 2, 0, 10 )
-            if ( SDL_SetHint( SDL_HINT_MOUSE_TOUCH_EVENTS, "0" ) != SDL_TRUE ) {
+            if ( !SDL_SetHint( SDL_HINT_MOUSE_TOUCH_EVENTS, "0" ) ) {
                 ERROR_LOG( "Failed to set the " SDL_HINT_MOUSE_TOUCH_EVENTS " hint." )
             }
-#endif
-#if SDL_VERSION_ATLEAST( 2, 0, 6 )
-            if ( SDL_SetHint( SDL_HINT_TOUCH_MOUSE_EVENTS, "0" ) != SDL_TRUE ) {
+            if ( !SDL_SetHint( SDL_HINT_TOUCH_MOUSE_EVENTS, "0" ) ) {
                 ERROR_LOG( "Failed to set the " SDL_HINT_TOUCH_MOUSE_EVENTS " hint." )
             }
-#endif
 
-            if ( SDL_GetNumTouchDevices() <= 0 ) {
+            int touchDeviceCount = 0;
+            SDL_TouchID * touchDevices = SDL_GetTouchDevices( &touchDeviceCount );
+            SDL_free( touchDevices );
+
+            if ( touchDeviceCount <= 0 ) {
                 return;
             }
 
@@ -389,31 +377,32 @@ namespace EventProcessing
 
         void initController()
         {
-            const int joystickNumber = SDL_NumJoysticks();
-            if ( joystickNumber < 0 ) {
-                ERROR_LOG( "Failed to get the number of joysticks. The error value: " << joystickNumber << ", description: " << SDL_GetError() )
+            int gamepadCount = 0;
+            SDL_JoystickID * gamepads = SDL_GetGamepads( &gamepadCount );
+            if ( gamepads == nullptr ) {
+                ERROR_LOG( "Failed to get the list of gamepads. Error description: " << SDL_GetError() )
                 return;
             }
 
-            for ( int i = 0; i < joystickNumber; ++i ) {
-                if ( SDL_IsGameController( i ) == SDL_TRUE ) {
-                    _gameController = SDL_GameControllerOpen( i );
-                    if ( _gameController != nullptr ) {
-                        // We force enable the software-rendered mouse cursor to properly convert controller events to mouse events
-                        // and render the cursor especially if no hardware mouse device is present and the hardware cursor is disabled by OS.
-                        engine4heroes::cursor().enableSoftwareEmulation( true );
-                        break;
-                    }
-
-                    ERROR_LOG( "Failed to open a controller with ID " << i << ". Error description: " << SDL_GetError() )
+            for ( int i = 0; i < gamepadCount; ++i ) {
+                _gameController = SDL_OpenGamepad( gamepads[i] );
+                if ( _gameController != nullptr ) {
+                    // We force enable the software-rendered mouse cursor to properly convert controller events to mouse events
+                    // and render the cursor especially if no hardware mouse device is present and the hardware cursor is disabled by OS.
+                    engine4heroes::cursor().enableSoftwareEmulation( true );
+                    break;
                 }
+
+                ERROR_LOG( "Failed to open a controller with ID " << gamepads[i] << ". Error description: " << SDL_GetError() )
             }
+
+            SDL_free( gamepads );
         }
 
         void closeController()
         {
-            if ( SDL_GameControllerGetAttached( _gameController ) == SDL_TRUE ) {
-                SDL_GameControllerClose( _gameController );
+            if ( _gameController != nullptr && SDL_GamepadConnected( _gameController ) ) {
+                SDL_CloseGamepad( _gameController );
                 _gameController = nullptr;
             }
         }
@@ -435,21 +424,33 @@ namespace EventProcessing
             SDL_Event event;
 
             while ( SDL_PollEvent( &event ) ) {
+                // SDL3 reports pointer positions in window coordinates. Map them onto the logical game
+                // canvas (letterboxing and scaling included), as SDL2 did on its own for a logical size.
+                // Finger events stay normalized (0-1), which is what onTouchFingerEvent() expects.
+                const bool isFingerEvent
+                    = ( event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_MOTION );
+                if ( SDL_Window * window = isFingerEvent ? nullptr : SDL_GetWindowFromEvent( &event ); window != nullptr ) {
+                    if ( SDL_Renderer * renderer = SDL_GetRenderer( window ); renderer != nullptr ) {
+                        SDL_ConvertEventToRenderCoordinates( renderer, &event );
+                    }
+                }
+
                 // Most SDL events should be processed sequentially one event at a time, but for some
                 // event types, the processing of intermediate events may be skipped in order to gain
                 // overall event processing speed.
                 bool processImmediately = true;
 
                 switch ( event.type ) {
-                case SDL_WINDOWEVENT:
-                    if ( event.window.event == SDL_WINDOWEVENT_CLOSE ) {
-                        if ( allowExit ) {
-                            // Try to perform clear exit to catch all memory leaks, for example.
-                            return false;
-                        }
-                        processImmediately = false;
-                        break;
+                case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                    if ( allowExit ) {
+                        // Try to perform clear exit to catch all memory leaks, for example.
+                        return false;
                     }
+                    processImmediately = false;
+                    break;
+                case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                case SDL_EVENT_WINDOW_FOCUS_LOST:
+                case SDL_EVENT_WINDOW_RESIZED:
                     if ( onWindowEvent( event.window ) ) {
                         updateDisplay = true;
                     }
@@ -457,78 +458,78 @@ namespace EventProcessing
                         processImmediately = false;
                     }
                     break;
-                case SDL_KEYDOWN:
-                case SDL_KEYUP:
+                case SDL_EVENT_KEY_DOWN:
+                case SDL_EVENT_KEY_UP:
                     onKeyboardEvent( eventHandler, event.key );
                     break;
-                case SDL_MOUSEMOTION:
+                case SDL_EVENT_MOUSE_MOTION:
                     onMouseMotionEvent( eventHandler, event.motion );
                     processImmediately = false;
                     break;
-                case SDL_MOUSEBUTTONDOWN:
-                case SDL_MOUSEBUTTONUP:
+                case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                case SDL_EVENT_MOUSE_BUTTON_UP:
                     onMouseButtonEvent( eventHandler, event.button );
                     break;
-                case SDL_MOUSEWHEEL:
+                case SDL_EVENT_MOUSE_WHEEL:
                     onMouseWheelEvent( eventHandler, event.wheel );
                     break;
-                case SDL_CONTROLLERDEVICEREMOVED:
-                    onControllerRemovedEvent( event.jdevice );
+                case SDL_EVENT_GAMEPAD_REMOVED:
+                    onControllerRemovedEvent( event.gdevice );
                     break;
-                case SDL_CONTROLLERDEVICEADDED:
-                    onControllerAddedEvent( event.jdevice );
+                case SDL_EVENT_GAMEPAD_ADDED:
+                    onControllerAddedEvent( event.gdevice );
                     break;
-                case SDL_JOYAXISMOTION:
-                case SDL_JOYBALLMOTION:
-                case SDL_JOYHATMOTION:
-                case SDL_JOYBUTTONDOWN:
-                case SDL_JOYBUTTONUP:
-                case SDL_JOYDEVICEADDED:
-                case SDL_JOYDEVICEREMOVED:
-                case SDL_CONTROLLERDEVICEREMAPPED:
+                case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+                case SDL_EVENT_JOYSTICK_BALL_MOTION:
+                case SDL_EVENT_JOYSTICK_HAT_MOTION:
+                case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+                case SDL_EVENT_JOYSTICK_BUTTON_UP:
+                case SDL_EVENT_JOYSTICK_ADDED:
+                case SDL_EVENT_JOYSTICK_REMOVED:
+                case SDL_EVENT_GAMEPAD_REMAPPED:
                     // SDL requires joystick events to be enabled in order to handle controller events.
                     // This is because the controller related code depends on the joystick related code.
                     // See SDL_gamecontroller.c within SDL source code for implementation details.
                     processImmediately = false;
                     break;
-                case SDL_CONTROLLERAXISMOTION:
-                    onControllerAxisEvent( eventHandler, event.caxis );
+                case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+                    onControllerAxisEvent( eventHandler, event.gaxis );
                     processImmediately = false;
                     break;
-                case SDL_CONTROLLERBUTTONDOWN:
-                case SDL_CONTROLLERBUTTONUP:
-                    onControllerButtonEvent( eventHandler, event.cbutton );
+                case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+                case SDL_EVENT_GAMEPAD_BUTTON_UP:
+                    onControllerButtonEvent( eventHandler, event.gbutton );
                     break;
-                case SDL_FINGERDOWN:
-                case SDL_FINGERUP:
-                case SDL_FINGERMOTION:
+                case SDL_EVENT_FINGER_DOWN:
+                case SDL_EVENT_FINGER_UP:
+                case SDL_EVENT_FINGER_MOTION:
                     onTouchEvent( eventHandler, event.tfinger );
-                    if ( event.type == SDL_FINGERMOTION ) {
+                    if ( event.type == SDL_EVENT_FINGER_MOTION ) {
                         processImmediately = false;
                     }
                     break;
-                case SDL_RENDER_TARGETS_RESET:
+                case SDL_EVENT_RENDER_TARGETS_RESET:
                     // We need to just update the screen. This event usually happens when we switch between fullscreen and windowed modes.
                     updateDisplay = true;
                     break;
-                case SDL_RENDER_DEVICE_RESET:
+                case SDL_EVENT_RENDER_DEVICE_RESET:
                     onRenderDeviceResetEvent();
                     updateDisplay = true;
                     break;
-                case SDL_TEXTINPUT:
+                case SDL_EVENT_TEXT_INPUT:
                     // Keyboard events on Android should be processed here. Use event.text.text to extract text input.
                     break;
-                case SDL_TEXTEDITING:
+                case SDL_EVENT_TEXT_EDITING:
                     // An event when a user pressed a button on a keyboard. Not all buttons are supported. This event should be used mainly on Android devices.
                     break;
-                case SDL_QUIT:
+                case SDL_EVENT_QUIT:
                     if ( allowExit ) {
                         // Try to perform clear exit to catch all memory leaks, for example.
                         return false;
                     }
                     processImmediately = false;
                     break;
-                case SDL_APP_LOWMEMORY:
+                case SDL_EVENT_LOW_MEMORY:
                     // According to SDL this event can only happen on Android or iOS.
                     // We need to deallocate some memory but we need to be careful not to deallocate images that are in use at the moment.
                     // As of now we have no logic for this so we at least log this event.
@@ -568,7 +569,7 @@ namespace EventProcessing
         }
 
     private:
-        SDL_GameController * _gameController{ nullptr };
+        SDL_Gamepad * _gameController{ nullptr };
 
         static void setEventProcessingState( const uint32_t eventType, const bool enable )
         {
@@ -576,25 +577,25 @@ namespace EventProcessing
                 assert( 0 );
             }
 
-            SDL_EventState( eventType, ( enable ? SDL_ENABLE : SDL_IGNORE ) );
+            SDL_SetEventEnabled( eventType, enable );
         }
 
         static int32_t getKeyModifierFromSDL( const int sdlModifier )
         {
             int32_t modifier = engine4heroes::KeyModifier::KEY_MODIFIER_NONE;
-            if ( sdlModifier & KMOD_CTRL ) {
+            if ( sdlModifier & SDL_KMOD_CTRL ) {
                 modifier |= engine4heroes::KeyModifier::KEY_MODIFIER_CTRL;
             }
-            if ( sdlModifier & KMOD_SHIFT ) {
+            if ( sdlModifier & SDL_KMOD_SHIFT ) {
                 modifier |= engine4heroes::KeyModifier::KEY_MODIFIER_SHIFT;
             }
-            if ( sdlModifier & KMOD_ALT ) {
+            if ( sdlModifier & SDL_KMOD_ALT ) {
                 modifier |= engine4heroes::KeyModifier::KEY_MODIFIER_ALT;
             }
-            if ( sdlModifier & KMOD_CAPS ) {
+            if ( sdlModifier & SDL_KMOD_CAPS ) {
                 modifier |= engine4heroes::KeyModifier::KEY_MODIFIER_CAPS;
             }
-            if ( sdlModifier & KMOD_NUM ) {
+            if ( sdlModifier & SDL_KMOD_NUM ) {
                 modifier |= engine4heroes::KeyModifier::KEY_MODIFIER_NUM;
             }
 
@@ -618,7 +619,7 @@ namespace EventProcessing
             case engine4heroes::Key::KEY_EXCLAIM:
                 return SDLK_EXCLAIM;
             case engine4heroes::Key::KEY_DOUBLE_QUOTE:
-                return SDLK_QUOTEDBL;
+                return SDLK_DBLAPOSTROPHE;
             case engine4heroes::Key::KEY_HASH:
                 return SDLK_HASH;
             case engine4heroes::Key::KEY_DOLLAR:
@@ -626,9 +627,9 @@ namespace EventProcessing
             case engine4heroes::Key::KEY_AMPERSAND:
                 return SDLK_AMPERSAND;
             case engine4heroes::Key::KEY_QUOTE:
-                return SDLK_QUOTE;
+                return SDLK_APOSTROPHE;
             case engine4heroes::Key::KEY_BACKQUOTE:
-                return SDLK_BACKQUOTE;
+                return SDLK_GRAVE;
             case engine4heroes::Key::KEY_LEFT_PARENTHESIS:
                 return SDLK_LEFTPAREN;
             case engine4heroes::Key::KEY_RIGHT_PARENTHESIS:
@@ -742,57 +743,57 @@ namespace EventProcessing
             case engine4heroes::Key::KEY_9:
                 return SDLK_9;
             case engine4heroes::Key::KEY_A:
-                return SDLK_a;
+                return SDLK_A;
             case engine4heroes::Key::KEY_B:
-                return SDLK_b;
+                return SDLK_B;
             case engine4heroes::Key::KEY_C:
-                return SDLK_c;
+                return SDLK_C;
             case engine4heroes::Key::KEY_D:
-                return SDLK_d;
+                return SDLK_D;
             case engine4heroes::Key::KEY_E:
-                return SDLK_e;
+                return SDLK_E;
             case engine4heroes::Key::KEY_F:
-                return SDLK_f;
+                return SDLK_F;
             case engine4heroes::Key::KEY_G:
-                return SDLK_g;
+                return SDLK_G;
             case engine4heroes::Key::KEY_H:
-                return SDLK_h;
+                return SDLK_H;
             case engine4heroes::Key::KEY_I:
-                return SDLK_i;
+                return SDLK_I;
             case engine4heroes::Key::KEY_J:
-                return SDLK_j;
+                return SDLK_J;
             case engine4heroes::Key::KEY_K:
-                return SDLK_k;
+                return SDLK_K;
             case engine4heroes::Key::KEY_L:
-                return SDLK_l;
+                return SDLK_L;
             case engine4heroes::Key::KEY_M:
-                return SDLK_m;
+                return SDLK_M;
             case engine4heroes::Key::KEY_N:
-                return SDLK_n;
+                return SDLK_N;
             case engine4heroes::Key::KEY_O:
-                return SDLK_o;
+                return SDLK_O;
             case engine4heroes::Key::KEY_P:
-                return SDLK_p;
+                return SDLK_P;
             case engine4heroes::Key::KEY_Q:
-                return SDLK_q;
+                return SDLK_Q;
             case engine4heroes::Key::KEY_R:
-                return SDLK_r;
+                return SDLK_R;
             case engine4heroes::Key::KEY_S:
-                return SDLK_s;
+                return SDLK_S;
             case engine4heroes::Key::KEY_T:
-                return SDLK_t;
+                return SDLK_T;
             case engine4heroes::Key::KEY_U:
-                return SDLK_u;
+                return SDLK_U;
             case engine4heroes::Key::KEY_V:
-                return SDLK_v;
+                return SDLK_V;
             case engine4heroes::Key::KEY_W:
-                return SDLK_w;
+                return SDLK_W;
             case engine4heroes::Key::KEY_X:
-                return SDLK_x;
+                return SDLK_X;
             case engine4heroes::Key::KEY_Y:
-                return SDLK_y;
+                return SDLK_Y;
             case engine4heroes::Key::KEY_Z:
-                return SDLK_z;
+                return SDLK_Z;
             case engine4heroes::Key::KEY_PRINT:
                 return SDLK_PRINTSCREEN;
             case engine4heroes::Key::KEY_KP_0:
@@ -876,29 +877,26 @@ namespace EventProcessing
         // Returns true if frame rendering is required.
         static bool onWindowEvent( const SDL_WindowEvent & event )
         {
-            if ( event.event == SDL_WINDOWEVENT_FOCUS_LOST ) {
+            if ( event.type == SDL_EVENT_WINDOW_FOCUS_LOST ) {
                 LocalEvent::StopSounds();
                 return false;
             }
 
-            if ( event.event == SDL_WINDOWEVENT_FOCUS_GAINED ) {
+            if ( event.type == SDL_EVENT_WINDOW_FOCUS_GAINED ) {
                 LocalEvent::ResumeSounds();
                 return true;
             }
 
-            return ( event.event == SDL_WINDOWEVENT_RESIZED );
+            return ( event.type == SDL_EVENT_WINDOW_RESIZED );
         }
 
         static void onMouseMotionEvent( LocalEvent & eventHandler, const SDL_MouseMotionEvent & motion )
         {
-            eventHandler.onMouseMotionEvent( { motion.x, motion.y } );
+            eventHandler.onMouseMotionEvent( { static_cast<int32_t>( motion.x ), static_cast<int32_t>( motion.y ) } );
         }
 
         static void onMouseButtonEvent( LocalEvent & eventHandler, const SDL_MouseButtonEvent & button )
         {
-            // Not sure how it is possible to have something else for a button.
-            assert( ( button.state == SDL_PRESSED ) || ( button.state == SDL_RELEASED ) );
-
             LocalEvent::MouseButtonType buttonType = LocalEvent::MouseButtonType::MOUSE_BUTTON_UNKNOWN;
             switch ( button.button ) {
             case SDL_BUTTON_LEFT:
@@ -913,24 +911,24 @@ namespace EventProcessing
             case SDL_BUTTON_X1:
                 // We treat the Backward mouse button as a normal keyboard button to allow to use it for hot-key mapping.
                 eventHandler.onKeyboardEvent( engine4heroes::Key::KEY_MOUSE_BUTTON_BACKWARD, 0,
-                                              ( button.state == SDL_PRESSED ) ? LocalEvent::KeyboardEventState::KEY_DOWN : LocalEvent::KeyboardEventState::KEY_UP );
+                                              button.down ? LocalEvent::KeyboardEventState::KEY_DOWN : LocalEvent::KeyboardEventState::KEY_UP );
                 return;
             case SDL_BUTTON_X2:
                 // We treat the Forward mouse button as a normal keyboard button to allow to use it for hot-key mapping.
                 eventHandler.onKeyboardEvent( engine4heroes::Key::KEY_MOUSE_BUTTON_FORWARD, 0,
-                                              ( button.state == SDL_PRESSED ) ? LocalEvent::KeyboardEventState::KEY_DOWN : LocalEvent::KeyboardEventState::KEY_UP );
+                                              button.down ? LocalEvent::KeyboardEventState::KEY_DOWN : LocalEvent::KeyboardEventState::KEY_UP );
                 return;
             default:
                 VERBOSE_LOG( "Unknown mouse button " << static_cast<int>( button.button ) )
                 return;
             }
 
-            eventHandler.onMouseButtonEvent( button.state == SDL_PRESSED, buttonType, { button.x, button.y } );
+            eventHandler.onMouseButtonEvent( button.down, buttonType, { static_cast<int32_t>( button.x ), static_cast<int32_t>( button.y ) } );
         }
 
         static void onKeyboardEvent( LocalEvent & eventHandler, const SDL_KeyboardEvent & event )
         {
-            const engine4heroes::Key key = getKeyFromSDL( event.keysym.sym );
+            const engine4heroes::Key key = getKeyFromSDL( event.key );
             if ( key == engine4heroes::Key::NONE ) {
                 // We do not process this key.
                 return;
@@ -938,10 +936,10 @@ namespace EventProcessing
 
             LocalEvent::KeyboardEventState state = LocalEvent::KeyboardEventState::KEY_UNKNOWN;
             switch ( event.type ) {
-            case SDL_KEYDOWN:
+            case SDL_EVENT_KEY_DOWN:
                 state = LocalEvent::KeyboardEventState::KEY_DOWN;
                 break;
-            case SDL_KEYUP:
+            case SDL_EVENT_KEY_UP:
                 state = LocalEvent::KeyboardEventState::KEY_UP;
                 break;
             default:
@@ -949,28 +947,28 @@ namespace EventProcessing
                 break;
             }
 
-            eventHandler.onKeyboardEvent( key, getKeyModifierFromSDL( event.keysym.mod ), state );
+            eventHandler.onKeyboardEvent( key, getKeyModifierFromSDL( event.mod ), state );
         }
 
         static void onMouseWheelEvent( LocalEvent & eventHandler, const SDL_MouseWheelEvent & wheel )
         {
-            eventHandler.onMouseWheelEvent( { wheel.x, wheel.y } );
+            eventHandler.onMouseWheelEvent( { wheel.integer_x, wheel.integer_y } );
         }
 
-        static void onControllerAxisEvent( LocalEvent & eventHandler, const SDL_ControllerAxisEvent & motion )
+        static void onControllerAxisEvent( LocalEvent & eventHandler, const SDL_GamepadAxisEvent & motion )
         {
             LocalEvent::ControllerAxisType axisType = LocalEvent::ControllerAxisType::CONTROLLER_AXIS_UNKNOWN;
             switch ( motion.axis ) {
-            case SDL_CONTROLLER_AXIS_LEFTX:
+            case SDL_GAMEPAD_AXIS_LEFTX:
                 axisType = LocalEvent::ControllerAxisType::CONTROLLER_AXIS_LEFT_X;
                 break;
-            case SDL_CONTROLLER_AXIS_LEFTY:
+            case SDL_GAMEPAD_AXIS_LEFTY:
                 axisType = LocalEvent::ControllerAxisType::CONTROLLER_AXIS_LEFT_Y;
                 break;
-            case SDL_CONTROLLER_AXIS_RIGHTX:
+            case SDL_GAMEPAD_AXIS_RIGHTX:
                 axisType = LocalEvent::ControllerAxisType::CONTROLLER_AXIS_RIGHT_X;
                 break;
-            case SDL_CONTROLLER_AXIS_RIGHTY:
+            case SDL_GAMEPAD_AXIS_RIGHTY:
                 axisType = LocalEvent::ControllerAxisType::CONTROLLER_AXIS_RIGHT_Y;
                 break;
             default:
@@ -981,51 +979,48 @@ namespace EventProcessing
             eventHandler.onControllerAxisEvent( axisType, motion.value );
         }
 
-        static void onControllerButtonEvent( LocalEvent & eventHandler, const SDL_ControllerButtonEvent & button )
+        static void onControllerButtonEvent( LocalEvent & eventHandler, const SDL_GamepadButtonEvent & button )
         {
-            // Not sure how it is possible to have something else for a button.
-            assert( ( button.state == SDL_PRESSED ) || ( button.state == SDL_RELEASED ) );
-
             LocalEvent::ControllerButtonType buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_UNKNOWN;
 
             switch ( button.button ) {
-            case SDL_CONTROLLER_BUTTON_A:
+            case SDL_GAMEPAD_BUTTON_SOUTH:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_A;
                 break;
-            case SDL_CONTROLLER_BUTTON_B:
+            case SDL_GAMEPAD_BUTTON_EAST:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_B;
                 break;
-            case SDL_CONTROLLER_BUTTON_X:
+            case SDL_GAMEPAD_BUTTON_WEST:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_X;
                 break;
-            case SDL_CONTROLLER_BUTTON_Y:
+            case SDL_GAMEPAD_BUTTON_NORTH:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_Y;
                 break;
-            case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
+            case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_RIGHT_SHOULDER;
                 break;
-            case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
+            case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_LEFT_SHOULDER;
                 break;
-            case SDL_CONTROLLER_BUTTON_DPAD_UP:
+            case SDL_GAMEPAD_BUTTON_DPAD_UP:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_DPAD_UP;
                 break;
-            case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_DPAD_DOWN;
                 break;
-            case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_DPAD_RIGHT;
                 break;
-            case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+            case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_DPAD_LEFT;
                 break;
-            case SDL_CONTROLLER_BUTTON_BACK:
+            case SDL_GAMEPAD_BUTTON_BACK:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_BACK;
                 break;
-            case SDL_CONTROLLER_BUTTON_START:
+            case SDL_GAMEPAD_BUTTON_START:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_START;
                 break;
-            case SDL_CONTROLLER_BUTTON_GUIDE:
+            case SDL_GAMEPAD_BUTTON_GUIDE:
                 buttonType = LocalEvent::ControllerButtonType::CONTROLLER_BUTTON_GUIDE;
                 break;
             default:
@@ -1070,7 +1065,7 @@ namespace EventProcessing
             }
 #endif
 
-            eventHandler.onControllerButtonEvent( button.state == SDL_PRESSED, buttonType );
+            eventHandler.onControllerButtonEvent( button.down, buttonType );
         }
 
         static void onTouchEvent( LocalEvent & eventHandler, const SDL_TouchFingerEvent & event )
@@ -1078,13 +1073,13 @@ namespace EventProcessing
             LocalEvent::TouchFingerEventType fingerEventType = LocalEvent::TouchFingerEventType::FINGER_EVENT_UNKNOWN;
 
             switch ( event.type ) {
-            case SDL_FINGERDOWN:
+            case SDL_EVENT_FINGER_DOWN:
                 fingerEventType = LocalEvent::TouchFingerEventType::FINGER_EVENT_DOWN;
                 break;
-            case SDL_FINGERUP:
+            case SDL_EVENT_FINGER_UP:
                 fingerEventType = LocalEvent::TouchFingerEventType::FINGER_EVENT_UP;
                 break;
-            case SDL_FINGERMOTION:
+            case SDL_EVENT_FINGER_MOTION:
                 fingerEventType = LocalEvent::TouchFingerEventType::FINGER_EVENT_MOTION;
                 break;
             default:
@@ -1092,7 +1087,7 @@ namespace EventProcessing
                 break;
             }
 
-            eventHandler.onTouchFingerEvent( fingerEventType, event.touchId, event.fingerId, { event.x, event.y } );
+            eventHandler.onTouchFingerEvent( fingerEventType, static_cast<int64_t>( event.touchID ), static_cast<int64_t>( event.fingerID ), { event.x, event.y } );
         }
 
         static void onRenderDeviceResetEvent()
@@ -1100,29 +1095,29 @@ namespace EventProcessing
             LocalEvent::onRenderDeviceResetEvent();
         }
 
-        void onControllerRemovedEvent( const SDL_JoyDeviceEvent & event )
+        void onControllerRemovedEvent( const SDL_GamepadDeviceEvent & event )
         {
             if ( _gameController == nullptr ) {
                 // Nothing to handle.
                 return;
             }
 
-            const SDL_GameController * removedController = SDL_GameControllerFromInstanceID( event.which );
+            const SDL_Gamepad * removedController = SDL_GetGamepadFromID( event.which );
             if ( removedController == nullptr ) {
                 ERROR_LOG( "Failed to remove a controller with ID " << event.which << ". Error description: " << SDL_GetError() )
                 return;
             }
 
             if ( removedController == _gameController ) {
-                SDL_GameControllerClose( _gameController );
+                SDL_CloseGamepad( _gameController );
                 _gameController = nullptr;
             }
         }
 
-        void onControllerAddedEvent( const SDL_JoyDeviceEvent & event )
+        void onControllerAddedEvent( const SDL_GamepadDeviceEvent & event )
         {
             if ( _gameController == nullptr ) {
-                _gameController = SDL_GameControllerOpen( event.which );
+                _gameController = SDL_OpenGamepad( event.which );
                 if ( _gameController != nullptr ) {
                     // We force enable the software-rendered mouse cursor to properly convert controller events to mouse events
                     // and render the cursor especially if no hardware mouse device is present and the hardware cursor is disabled by OS.

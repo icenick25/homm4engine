@@ -137,7 +137,7 @@ endif
 
 # SDL_FLAGS can already be defined in a platform-specific Makefile
 ifeq ($(origin SDL_FLAGS),undefined)
-SDL_FLAGS := $(shell sdl2-config --cflags)
+SDL_FLAGS := $(shell pkg-config --cflags sdl3)
 
 ifdef ENGINE4HEROES_WITH_IMAGE
 SDL_FLAGS := $(SDL_FLAGS) $(shell libpng-config --cflags)
@@ -146,10 +146,10 @@ endif
 
 # SDL_LIBS can already be defined in a platform-specific Makefile
 ifeq ($(origin SDL_LIBS),undefined)
-SDL_LIBS := -lSDL2_mixer $(shell sdl2-config --libs)
+SDL_LIBS := $(shell pkg-config --libs sdl3-mixer sdl3)
 
 ifdef ENGINE4HEROES_WITH_IMAGE
-SDL_LIBS := $(SDL_LIBS) -lSDL2_image $(shell libpng-config --libs)
+SDL_LIBS := $(SDL_LIBS) $(shell pkg-config --libs sdl3-image) $(shell libpng-config --libs)
 endif
 endif
 

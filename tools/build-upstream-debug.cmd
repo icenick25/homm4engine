@@ -10,5 +10,5 @@ set PATH=
 set "Path=%E4H_PATH%"
 set E4H_PATH=
 cd /d "%~dp0..\upstream\engine4heroes-master"
-MSBuild.exe engine4heroes-vs2019.vcxproj /m /property:Platform=x64 /property:Configuration=Debug-SDL2 /property:PlatformToolset=v143 /verbosity:minimal
+MSBuild.exe engine4heroes-vs2019.vcxproj /m /property:Platform=x64 /property:Configuration=Debug-SDL3 /property:PlatformToolset=v143 /verbosity:minimal
 exit /b %errorlevel%

@@ -36,8 +36,7 @@
 #pragma GCC diagnostic ignored "-Wswitch-default"
 #endif
 
-#include <SDL.h>
-#include <SDL_error.h>
+#include <SDL3/SDL.h>
 
 // Managing compiler warnings for SDL headers
 #if defined( __GNUC__ )
@@ -68,7 +67,7 @@ namespace
         case engine4heroes::SystemInitializationComponent::Video:
             return SDL_INIT_VIDEO;
         case engine4heroes::SystemInitializationComponent::GameController:
-            return SDL_INIT_GAMECONTROLLER;
+            return SDL_INIT_GAMEPAD;
         default:
             // Did you add a new component?
             assert( 0 );
@@ -92,7 +91,7 @@ namespace
     {
         const uint32_t sdlFlags = getSDLInitFlags( components );
 
-        if ( SDL_Init( sdlFlags ) < 0 ) {
+        if ( !SDL_Init( sdlFlags ) ) {
             ERROR_LOG( SDL_GetError() )
             return false;
         }

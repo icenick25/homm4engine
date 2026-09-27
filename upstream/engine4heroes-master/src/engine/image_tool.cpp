@@ -38,7 +38,7 @@
 #pragma GCC diagnostic ignored "-Wswitch-default"
 #endif
 
-#include <SDL_surface.h>
+#include <SDL3/SDL_surface.h>
 
 // Managing compiler warnings for SDL headers
 #if defined( __GNUC__ )
@@ -274,9 +274,8 @@ namespace engine4heroes
         }
 
         // Match the renderer's R,G,B,A byte order so captures show the same colours as the window.
-        const std::unique_ptr<SDL_Surface, void ( * )( SDL_Surface * )> surface( SDL_CreateRGBSurface( 0, image.width(), image.height(), 32, 0xFF, 0xFF00, 0xFF0000,
-                                                                                                       0xFF000000 ),
-                                                                                 SDL_FreeSurface );
+        const std::unique_ptr<SDL_Surface, void ( * )( SDL_Surface * )> surface( SDL_CreateSurface( image.width(), image.height(), SDL_PIXELFORMAT_RGBA32 ),
+                                                                                 SDL_DestroySurface );
         if ( !surface ) {
             return false;
         }
@@ -295,7 +294,6 @@ namespace engine4heroes
             memcpy( surface->pixels, image.image(), static_cast<size_t>( image.width() * image.height() ) * sizeof( uint32_t ) );
         }
 
-        const int res = SDL_SaveBMP( surface.get(), path.c_str() );
-        return ( res == 0 );
+        return SDL_SaveBMP( surface.get(), path.c_str() );
     }
 }

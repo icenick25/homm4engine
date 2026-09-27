@@ -60,7 +60,7 @@
 #include "ui_text.h"
 #include "zzlib.h"
 
-#include <SDL_mouse.h>
+#include <SDL3/SDL_mouse.h>
 
 namespace
 {
@@ -3106,7 +3106,7 @@ namespace Game
         display.render();
         // It stays while the right button is held.
         while ( eventHandler.HandleEvents( true, true ) ) {
-            if ( ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_RIGHT ) ) == 0 )
+            if ( ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_MASK( SDL_BUTTON_RIGHT ) ) == 0 )
                 break;
         }
         engine4heroes::Copy( snapshot, display );
@@ -3240,7 +3240,7 @@ namespace Game
             }
             bool changed = false;
             const engine4heroes::Point mouse = eventHandler.getMouseCursorPos();
-            const bool leftDown = ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_LEFT ) ) != 0;
+            const bool leftDown = ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_MASK( SDL_BUTTON_LEFT ) ) != 0;
             if ( eventHandler.MouseClickLeft( leftArrow ) && dest > minimum ) {
                 --dest;
                 changed = true;

@@ -67,13 +67,17 @@ scenarios. It is **not yet a playable game**: combat, the rules around a turn
 
 ## Building
 
-Requirements: Visual Studio 2022 Build Tools (MSVC v143) and the SDL2 dependency
-bundle that the upstream project downloads into `VisualStudio/packages`.
+Requirements: Visual Studio 2022 Build Tools (MSVC v143) and the SDL3 packages
+(SDL3, SDL3_mixer, SDL3_image) in `VisualStudio/packages/sdl3`. Fetch them with
+`tools\fetch-sdl3-packages.ps1`. It takes zlib from the upstream dependency bundle
+that `script\windows\install_packages.bat` downloads, so run that script first.
 
 ```text
-tools\build-upstream-release.cmd   -> upstream\engine4heroes-master\build\x64\Release-SDL2\homm4engine.exe
+tools\build-upstream-release.cmd   -> upstream\engine4heroes-master\build\x64\Release-SDL3\homm4engine.exe
 tools\build-upstream-debug.cmd     -> Debug build
 ```
+
+The build copies the SDL3 DLLs next to the exe; copy them into the runtime folder too.
 
 The runtime folder is `local/patched-runtime/`. Its `DATA` and `MAPS` entries are
 links to the sibling `original game files` directory. Copy each new build there

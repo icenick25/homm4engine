@@ -34,7 +34,6 @@
 #include <memory>
 #include <mutex>
 #include <ostream>
-#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -47,12 +46,12 @@
 #pragma GCC diagnostic ignored "-Wswitch-default"
 #endif
 
-#include <SDL_audio.h>
-#include <SDL_error.h>
-#include <SDL_mixer.h>
-#include <SDL_rwops.h>
-#include <SDL_stdinc.h>
-#include <SDL_loadso.h>
+#include <SDL3/SDL_audio.h>
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_iostream.h>
+#include <SDL3/SDL_properties.h>
+#include <SDL3/SDL_stdinc.h>
+#include <SDL3_mixer/SDL_mixer.h>
 
 // Managing compiler warnings for SDL headers
 #if defined( __GNUC__ )
@@ -67,27 +66,21 @@
 
 namespace
 {
+    // The volume settings keep SDL2_mixer's scale: 0 to 128 (MIX_MAX_VOLUME), applied linearly.
+    // SDL3_mixer takes the same thing as a gain, volume / maxVolume.
+    constexpr int maxVolume = 128;
+
+    // SDL2_mixer's default number of mixing channels (MIX_CHANNELS).
+    constexpr int defaultChannelCount = 8;
+
     struct AudioSpec
     {
         // Notice: Value 22050 causes music distortion on Windows.
         int frequency = 44100;
         // Signed 16-bit samples with platform-dependent byte order
-        uint16_t format = AUDIO_S16SYS;
+        SDL_AudioFormat format = SDL_AUDIO_S16;
         // Stereo audio support
         int channels = 2;
-#if defined( ANDROID ) || defined( __IPHONEOS__ )
-        // Value greater than 1024 causes audio distortion on Android and on iOS.
-        int chunkSize = 1024;
-#elif defined( __EMSCRIPTEN__ )
-        // When a WebAssembly app is running in a browser, no background threads (emulated by the web workers) have
-        // access to the audio. The audio can only be accessed (and feeded) from the main thread (when yielding to
-        // the browser's event loop). The chunk size should be large enough to avoid playback issues caused by other
-        // activities performed on the main thread. On the other hand, it shouldn't be too big, because it is possible
-        // to stop the audio playback only after the current chunk has been completely played.
-        int chunkSize = 8192;
-#else
-        int chunkSize = 2048;
-#endif
     };
 
     std::atomic<bool> isInitialized{ false };
@@ -95,8 +88,9 @@ namespace
     std::atomic<int> mixerChannelCount{ 0 };
 
     bool isMuted{ false };
-    int savedMixerVolume{ 0 };
-    int savedMusicVolume{ 0 };
+    // The volumes the settings ask for, in SDL2_mixer units [0..maxVolume]; muting does not change them.
+    int soundVolume{ maxVolume };
+    int musicVolume{ maxVolume };
 
     int musicFadeInMs{ 0 };
 
@@ -104,106 +98,125 @@ namespace
     // be acquired in any callback functions that can be called by SDL_Mixer.
     std::recursive_mutex audioMutex;
 
-    class SoundSampleManager
+    MIX_Mixer * mixer{ nullptr };
+    // One track per mixing channel: the channel ID is the track's index.
+    std::vector<MIX_Track *> soundTracks;
+    // SDL_Mixer's own music.
+    MIX_Track * musicTrack{ nullptr };
+    // The faded music stream (see playStreamMusic()), fed on demand through streamSource.
+    MIX_Track * streamTrack{ nullptr };
+    SDL_AudioStream * streamSource{ nullptr };
+
+    float gainOfVolume( const int volume )
     {
-    public:
-        SoundSampleManager() = default;
-        SoundSampleManager( const SoundSampleManager & ) = delete;
+        return static_cast<float>( volume ) / static_cast<float>( maxVolume );
+    }
 
-        ~SoundSampleManager()
-        {
-            // Make sure that all sound samples have been eventually freed
-            assert( std::all_of( _channelSamples.begin(), _channelSamples.end(), []( const auto & item ) {
-                static const decltype( item.second ) nullQueue{ nullptr, nullptr };
-
-                return item.second == nullQueue;
-            } ) );
-        }
-
-        SoundSampleManager & operator=( const SoundSampleManager & ) = delete;
-
-        void channelStarted( const int channelId, Mix_Chunk * sample )
-        {
-            assert( channelId >= 0 && sample != nullptr );
-
-            const auto iter = _channelSamples.find( channelId );
-
-            if ( iter != _channelSamples.end() ) {
-                auto & sampleQueue = iter->second;
-
-                if ( sampleQueue.first == nullptr ) {
-                    sampleQueue.first = sample;
-                }
-                else if ( sampleQueue.second == nullptr ) {
-                    sampleQueue.second = sample;
-                }
-                else {
-                    // The sample queue is already full, this shouldn't happen
-                    assert( 0 );
-                }
-
-                return;
-            }
-
-            const auto res = _channelSamples.try_emplace( channelId, std::make_pair( sample, nullptr ) );
-            if ( !res.second ) {
-                assert( 0 );
-            }
-        }
-
-        // This method can be called from the SDL_Mixer callback (without acquiring the audioMutex)
-        void channelFinished( const int channelId )
-        {
-            assert( channelId >= 0 );
-
-            const std::scoped_lock<std::mutex> lock( _channelsToCleanupMutex );
-
-            _channelsToCleanup.push_back( channelId );
-        }
-
-        void clearFinishedSamples()
-        {
-            std::vector<int> channelsToCleanup;
-
-            {
-                const std::scoped_lock<std::mutex> lock( _channelsToCleanupMutex );
-
-                std::swap( channelsToCleanup, _channelsToCleanup );
-            }
-
-            for ( const int channel : channelsToCleanup ) {
-                const auto iter = _channelSamples.find( channel );
-                assert( iter != _channelSamples.end() );
-
-                auto & sampleQueue = iter->second;
-                assert( sampleQueue.first != nullptr );
-
-                Mix_FreeChunk( sampleQueue.first );
-
-                // Shift the sample queue
-                sampleQueue.first = sampleQueue.second;
-                sampleQueue.second = nullptr;
-            }
-        }
-
-    private:
-        std::map<int, std::pair<Mix_Chunk *, Mix_Chunk *>> _channelSamples;
-
-        std::vector<int> _channelsToCleanup;
-        // This mutex protects operations with _channelsToCleanup
-        std::mutex _channelsToCleanupMutex;
-    };
-
-    SoundSampleManager soundSampleManager;
-
-    // This is the callback function set by Mix_ChannelFinished(). As a rule, it is called from
-    // a SDL_Mixer internal thread. Calls of any SDL_Mixer functions are not allowed in callbacks.
-    void SDLCALL channelFinished( const int channelId )
+    void applySoundGain( MIX_Track * track )
     {
-        // This callback function should never be called if audio is not initialized
-        assert( isInitialized );
+        if ( !MIX_SetTrackGain( track, isMuted ? 0.0f : gainOfVolume( soundVolume ) ) ) {
+            ERROR_LOG( "Failed to set the volume of a sound channel. The error: " << SDL_GetError() )
+        }
+    }
 
-        soundSampleManager.channelFinished( channelId );
+    void applyGains()
+    {
+        for ( MIX_Track * track : soundTracks ) {
+            applySoundGain( track );
+        }
+
+        if ( !MIX_SetTrackGain( musicTrack, isMuted ? 0.0f : gainOfVolume( musicVolume ) ) ) {
+            ERROR_LOG( "Failed to set the music volume. The error: " << SDL_GetError() )
+        }
+    }
+
+    // Grows or shrinks the pool of sound channels. Channels beyond the new count are halted, as
+    // Mix_AllocateChannels() did.
+    void allocateSoundTracks( const int count )
+    {
+        while ( static_cast<int>( soundTracks.size() ) > count ) {
+            MIX_DestroyTrack( soundTracks.back() );
+            soundTracks.pop_back();
+        }
+
+        while ( static_cast<int>( soundTracks.size() ) < count ) {
+            MIX_Track * track = MIX_CreateTrack( mixer );
+            if ( track == nullptr ) {
+                ERROR_LOG( "Failed to create a sound channel. The error: " << SDL_GetError() )
+                break;
+            }
+
+            applySoundGain( track );
+            soundTracks.push_back( track );
+        }
+
+        mixerChannelCount = static_cast<int>( soundTracks.size() );
+    }
+
+    MIX_Track * getSoundTrack( const int channelId )
+    {
+        if ( channelId < 0 || channelId >= static_cast<int>( soundTracks.size() ) ) {
+            return nullptr;
+        }
+
+        return soundTracks[static_cast<size_t>( channelId )];
+    }
+
+    // Paused tracks count as busy, like paused channels in SDL2_mixer.
+    bool isTrackBusy( MIX_Track * track )
+    {
+        return MIX_TrackPlaying( track ) || MIX_TrackPaused( track );
+    }
+
+    // SDL2_mixer's Mix_SetPosition() on a stereo output, as per-side gains: the side away from the
+    // angle is attenuated (fully at 90 or 270 degrees), past 180 degrees the sides are exchanged,
+    // and everything is scaled by ( 255 - distance ) / 255. SDL2_mixer exchanged the two channels
+    // themselves; exchanging the gains is the same for the mono samples the game plays. No value
+    // is returned for angle 0 and distance 0, which SDL2_mixer treated as no position at all.
+    std::optional<MIX_StereoGains> getPositionGains( const int16_t angle, const uint8_t distance )
+    {
+        int normalizedAngle = angle % 360;
+        if ( normalizedAngle < 0 ) {
+            normalizedAngle += 360;
+        }
+
+        if ( normalizedAngle == 0 && distance == 0 ) {
+            return std::nullopt;
+        }
+
+        int left = 255;
+        int right = 255;
+
+        if ( normalizedAngle < 90 ) {
+            left = 255 - static_cast<int>( 255.0f * ( static_cast<float>( normalizedAngle ) / 89.0f ) );
+        }
+        else if ( normalizedAngle < 180 ) {
+            left = static_cast<int>( 255.0f * ( static_cast<float>( normalizedAngle - 90 ) / 89.0f ) );
+        }
+        else if ( normalizedAngle < 270 ) {
+            right = 255 - static_cast<int>( 255.0f * ( static_cast<float>( normalizedAngle - 180 ) / 89.0f ) );
+        }
+        else {
+            right = static_cast<int>( 255.0f * ( static_cast<float>( normalizedAngle - 270 ) / 89.0f ) );
+        }
+
+        const float distanceGain = static_cast<float>( 255 - distance ) / 255.0f;
+
+        MIX_StereoGains gains{ static_cast<float>( left ) / 255.0f * distanceGain, static_cast<float>( right ) / 255.0f * distanceGain };
+        if ( normalizedAngle > 180 ) {
+            std::swap( gains.left, gains.right );
+        }
+
+        return gains;
+    }
+
+    void applyPosition( MIX_Track * track, const std::optional<std::pair<int16_t, uint8_t>> & position )
+    {
+        const std::optional<MIX_StereoGains> gains = position ? getPositionGains( position->first, position->second ) : std::nullopt;
+
+        if ( !MIX_SetTrackStereo( track, gains ? &*gains : nullptr ) ) {
+            ERROR_LOG( "Failed to set the position of a sound channel. The error: " << SDL_GetError() )
+        }
     }
 
     class MusicInfo
@@ -227,25 +240,24 @@ namespace
 
         MusicInfo & operator=( const MusicInfo & ) = delete;
 
-        // Mix_Music objects should never be cached because they store the state of the music decoder's backend,
-        // and should be passed to functions like Mix_PlayMusic() only once, otherwise weird things can happen.
-        std::unique_ptr<Mix_Music, void ( * )( Mix_Music * )> createMusic() const
+        // The track's data for the music track to play. It is kept compressed and decoded while it
+        // plays; every playback gets its own decoder.
+        std::unique_ptr<MIX_Audio, void ( * )( MIX_Audio * )> createMusic() const
         {
             if ( std::holds_alternative<std::vector<uint8_t>>( _source ) ) {
                 const std::vector<uint8_t> & v = std::get<std::vector<uint8_t>>( _source );
 
-                std::unique_ptr<SDL_RWops, void ( * )( SDL_RWops * )> rwops( SDL_RWFromConstMem( v.data(), static_cast<int>( v.size() ) ), SDL_FreeRW );
-                if ( !rwops ) {
+                SDL_IOStream * io = SDL_IOFromConstMem( v.data(), v.size() );
+                if ( io == nullptr ) {
                     ERROR_LOG( "Failed to create a music track from memory. The error: " << SDL_GetError() )
 
-                    return { nullptr, Mix_FreeMusic };
+                    return { nullptr, MIX_DestroyAudio };
                 }
 
-                // Music is streamed after this function returns. SDL_mixer must
-                // own the RWops until Mix_FreeMusic, including failure cleanup.
-                std::unique_ptr<Mix_Music, void ( * )( Mix_Music * )> result( Mix_LoadMUS_RW( rwops.release(), 1 ), Mix_FreeMusic );
+                // SDL_Mixer copies the data and closes the stream, on failure too.
+                std::unique_ptr<MIX_Audio, void ( * )( MIX_Audio * )> result( MIX_LoadAudio_IO( mixer, io, false, true ), MIX_DestroyAudio );
                 if ( !result ) {
-                    ERROR_LOG( "Failed to create a music track from memory. The error: " << Mix_GetError() )
+                    ERROR_LOG( "Failed to create a music track from memory. The error: " << SDL_GetError() )
                 }
 
                 return result;
@@ -254,9 +266,10 @@ namespace
             if ( std::holds_alternative<std::string>( _source ) ) {
                 const std::string & file = std::get<std::string>( _source );
 
-                std::unique_ptr<Mix_Music, void ( * )( Mix_Music * )> result( Mix_LoadMUS( System::encLocalToUTF8( file ).c_str() ), Mix_FreeMusic );
+                std::unique_ptr<MIX_Audio, void ( * )( MIX_Audio * )> result( MIX_LoadAudio( mixer, System::encLocalToUTF8( file ).c_str(), false ),
+                                                                              MIX_DestroyAudio );
                 if ( !result ) {
-                    ERROR_LOG( "Failed to create a music track from file " << file << ". The error: " << Mix_GetError() )
+                    ERROR_LOG( "Failed to create a music track from file " << file << ". The error: " << SDL_GetError() )
                 }
 
                 return result;
@@ -264,7 +277,7 @@ namespace
 
             assert( 0 );
 
-            return { nullptr, Mix_FreeMusic };
+            return { nullptr, MIX_DestroyAudio };
         }
 
         double getPosition() const
@@ -288,11 +301,7 @@ namespace
         MusicTrackManager() = default;
         MusicTrackManager( const MusicTrackManager & ) = delete;
 
-        ~MusicTrackManager()
-        {
-            // Make sure that all music tracks have been eventually freed
-            assert( _musicQueue == nullptr );
-        }
+        ~MusicTrackManager() = default;
 
         MusicTrackManager & operator=( const MusicTrackManager & ) = delete;
 
@@ -385,27 +394,6 @@ namespace
             _currentTrackTimer.reset();
         }
 
-        void musicStarted( Mix_Music * mus )
-        {
-            // If the _musicQueue is not nullptr, then the music queue (consisting of only one music
-            // track) is already full, this shouldn't happen
-            assert( _musicQueue == nullptr );
-
-            _musicQueue = mus;
-        }
-
-        void clearFinishedMusic()
-        {
-            // This queue consists of only one music track
-            if ( _musicQueue == nullptr ) {
-                return;
-            }
-
-            Mix_FreeMusic( _musicQueue );
-
-            _musicQueue = nullptr;
-        }
-
     private:
         std::map<uint64_t, std::shared_ptr<MusicInfo>> _musicDB;
 
@@ -419,8 +407,6 @@ namespace
         std::atomic<uint64_t> _currentTrackChangeCounter{ 0 };
 
         engine4heroes::Time _currentTrackTimer;
-
-        Mix_Music * _musicQueue{ nullptr };
     };
 
     MusicTrackManager musicTrackManager;
@@ -490,9 +476,10 @@ namespace
 
     MusicRestartManager musicRestartManager;
 
-    // This is the callback function set by Mix_HookMusicFinished(). As a rule, it is called from
-    // a SDL_Mixer internal thread. Calls of any SDL_Mixer functions are not allowed in callbacks.
-    void SDLCALL musicFinished()
+    // The music track's stopped callback. It is called from a SDL_Mixer internal thread with the
+    // mixer locked, so it must not wait for the audioMutex. It is detached before the music track is
+    // stopped on purpose (stopMusicTrack()), so it only reports a track that played to its end.
+    void SDLCALL musicFinished( void * /* userData */, MIX_Track * /* track */ )
     {
         // This callback function should never be called if audio is not initialized
         assert( isInitialized );
@@ -500,55 +487,84 @@ namespace
         musicRestartManager.restartCurrentMusicTrack();
     }
 
+    bool startMusicTrack( const int fadeInMs, const double startPositionS )
+    {
+        const SDL_PropertiesID options = SDL_CreateProperties();
+        SDL_SetNumberProperty( options, MIX_PROP_PLAY_LOOPS_NUMBER, 0 );
+        if ( fadeInMs > 0 ) {
+            SDL_SetNumberProperty( options, MIX_PROP_PLAY_FADE_IN_MILLISECONDS_NUMBER, fadeInMs );
+        }
+        if ( startPositionS > 0 ) {
+            SDL_SetNumberProperty( options, MIX_PROP_PLAY_START_MILLISECOND_NUMBER, std::llround( startPositionS * 1000.0 ) );
+        }
+
+        const bool result = MIX_PlayTrack( musicTrack, options );
+        SDL_DestroyProperties( options );
+
+        return result;
+    }
+
     void playMusic( const uint64_t musicUID, const Music::PlaybackMode playbackMode, const int fadeInMs )
     {
         // This function should never be called if a music track is currently playing.
-        // Thus we have a guarantee that the Mix_HookMusicFinished()'s callback will
+        // Thus we have a guarantee that the music track's stopped callback will
         // not be called while we are modifying the current track information.
         assert( !Music::isPlaying() );
-
-        musicTrackManager.clearFinishedMusic();
 
         const std::shared_ptr<MusicInfo> track = musicTrackManager.getTrackFromMusicDB( musicUID );
         assert( track );
 
-        std::unique_ptr<Mix_Music, void ( * )( Mix_Music * )> mus = track->createMusic();
+        std::unique_ptr<MIX_Audio, void ( * )( MIX_Audio * )> mus = track->createMusic();
         if ( !mus ) {
             musicTrackManager.resetCurrentTrack();
 
             return;
         }
 
+        // The music track keeps its own reference to the audio.
+        if ( !MIX_SetTrackAudio( musicTrack, mus.get() ) ) {
+            ERROR_LOG( "Failed to set up the music track. The error: " << SDL_GetError() )
+            musicTrackManager.resetCurrentTrack();
+
+            return;
+        }
+
+        mus.reset();
+
         // Update the current track information while the music playback is not yet started, so the
-        // Mix_HookMusicFinished()'s callback cannot be called
+        // stopped callback cannot be called
         musicTrackManager.updateCurrentTrack( musicUID, playbackMode );
 
-        int returnCode = -1;
+        MIX_SetTrackStoppedCallback( musicTrack, musicFinished, nullptr );
+
+        bool isStarted = false;
 
         // Resume the music only if at least 1 second of the track has been played.
         if ( playbackMode == Music::PlaybackMode::RESUME_AND_PLAY_INFINITE && track->getPosition() > 1 ) {
-            returnCode = Mix_FadeInMusicPos( mus.get(), 0, fadeInMs, track->getPosition() );
+            isStarted = startMusicTrack( fadeInMs, track->getPosition() );
 
-            if ( returnCode != 0 ) {
-                ERROR_LOG( "Failed to resume the music track. The error: " << Mix_GetError() )
+            if ( !isStarted ) {
+                ERROR_LOG( "Failed to resume the music track. The error: " << SDL_GetError() )
             }
         }
 
         // Either there is no need to resume music playback, or the resumption failed. Let's try to
         // start the playback from the beginning.
-        if ( returnCode != 0 ) {
+        if ( !isStarted ) {
             track->setPosition( 0 );
 
-            returnCode = Mix_FadeInMusic( mus.get(), 0, fadeInMs );
+            isStarted = startMusicTrack( fadeInMs, 0 );
 
-            if ( returnCode != 0 ) {
-                ERROR_LOG( "Failed to play the music track. The error: " << Mix_GetError() )
+            if ( !isStarted ) {
+                ERROR_LOG( "Failed to play the music track. The error: " << SDL_GetError() )
             }
         }
 
-        if ( returnCode != 0 ) {
-            // Since the music playback failed, the Mix_HookMusicFinished()'s callback cannot be called
-            // here, so we can safely reset the current track information
+        if ( !isStarted ) {
+            // Since the music playback failed, the stopped callback cannot be called here, so we can
+            // safely reset the current track information
+            MIX_SetTrackStoppedCallback( musicTrack, nullptr, nullptr );
+            MIX_SetTrackAudio( musicTrack, nullptr );
             musicTrackManager.resetCurrentTrack();
 
             return;
@@ -556,28 +572,22 @@ namespace
 
         // For better accuracy reset the timer right after the actual playback starts
         musicTrackManager.resetTimer();
-
-        // There can be no more than one element in the music queue - the current track, the previous
-        // one should already be freed
-        musicTrackManager.musicStarted( mus.release() );
     }
 
-    // Streamed music with a smooth fade. SDL_Mixer can only fade by its music volume, whole steps
-    // of 0-128: at a quiet setting (16% is 6 of them) a fade is a handful of audible jumps, and its
-    // own 20 s Mix_FadeInMusic stayed silent here until the volume was set again. So a request that
-    // asks for a fade (Music::SetRampMs) is decoded here instead, with libmpg123 (the mpg123 library
-    // SDL_Mixer itself uses, loaded at run time), and played through Mix_HookMusic with a gain
-    // applied to every sample: the fade is smooth whatever the volume setting, and the setting only
-    // scales the result, along the same law as normalizeToSDLVolume but without its rounding.
-    // A change of track crossfades (see the voices below); a track played before resumes where it
-    // was (its decoder is kept). Everything else stays on SDL_Mixer's own music.
+    // Streamed music with a smooth fade. SDL_Mixer's own fade-in only runs from the start of a track,
+    // and a change of track would stop one track before starting the next. So a request that asks
+    // for a fade (Music::SetRampMs) is decoded here instead, with SDL_Mixer's audio decoders, and
+    // played through a track of its own fed on demand, with a gain applied to every sample: the fade
+    // is smooth whatever the volume setting, and the setting only scales the result, along the same
+    // law as normalizeToSDLVolume but without its rounding. A change of track crossfades (see the
+    // voices below); a track played before resumes where it was (its decoder is kept). Everything
+    // else stays on SDL_Mixer's own music.
     void stopMusicTrack();
 
-    int musicVolume{ MIX_MAX_VOLUME }; // the volume the settings ask for, in SDL units
     int musicRampInMs{ 0 };
     int musicCrossfadeMs{ 0 };
 
-    // The settings' music volume as a gain (normalizeToSDLVolume / MIX_MAX_VOLUME, unrounded), and
+    // The settings' music volume as a gain (normalizeToSDLVolume / maxVolume, unrounded), and
     // whether audio is muted; read by the mixing callback.
     std::atomic<double> streamVolumeGain{ 50.0 / 53.0 };
     std::atomic<bool> streamMuted{ false };
@@ -593,80 +603,40 @@ namespace
         return std::expm1( std::log( 11.0 ) * percent / 100.0 ) / 10.6;
     }
 
-    // The few libmpg123 functions used, looked up at run time (no import library is needed).
-    struct Mpg123
-    {
-        bool loaded{ false };
-        void * library{ nullptr };
-        int( SDLCALL * init )() = nullptr;
-        void *( SDLCALL * create )( const char *, int * ) = nullptr;
-        void( SDLCALL * destroy )( void * ) = nullptr;
-        int( SDLCALL * param )( void *, int, long, double ) = nullptr;
-        int( SDLCALL * formatNone )( void * ) = nullptr;
-        int( SDLCALL * format )( void *, long, int, int ) = nullptr;
-        int( SDLCALL * openFeed )( void * ) = nullptr;
-        int( SDLCALL * feed )( void *, const unsigned char *, size_t ) = nullptr;
-        int( SDLCALL * read )( void *, void *, size_t, size_t * ) = nullptr;
-        int( SDLCALL * close )( void * ) = nullptr;
-    };
+    // The format the stream is decoded and mixed in: signed 16-bit stereo at the mixer's rate.
+    int streamFrequency{ 44100 };
 
-    // mpg123.h values.
-    constexpr int mpg123Ok = 0;
-    constexpr int mpg123NewFormat = -11;
-    constexpr int mpg123AddFlags = 2;
-    constexpr long mpg123Quiet = 0x20;
-    constexpr int mpg123Stereo = 2;
-    constexpr int mpg123EncodingSigned16 = 0xD0;
-
-    Mpg123 & mpg123()
+    SDL_AudioSpec getStreamSpec()
     {
-        static Mpg123 api = []() {
-            Mpg123 result;
-#if defined( _WIN32 )
-            result.library = SDL_LoadObject( "mpg123.dll" );
-#else
-            result.library = SDL_LoadObject( "libmpg123.so.0" );
-#endif
-            if ( result.library == nullptr )
-                return result;
-            const auto bind = [&result]( auto & function, const char * name ) {
-                function = reinterpret_cast<std::remove_reference_t<decltype( function )>>( SDL_LoadFunction( result.library, name ) );
-                return function != nullptr;
-            };
-            result.loaded = bind( result.init, "mpg123_init" ) && bind( result.create, "mpg123_new" ) && bind( result.destroy, "mpg123_delete" )
-                            && bind( result.param, "mpg123_param" ) && bind( result.formatNone, "mpg123_format_none" ) && bind( result.format, "mpg123_format" )
-                            && bind( result.openFeed, "mpg123_open_feed" ) && bind( result.feed, "mpg123_feed" ) && bind( result.read, "mpg123_read" )
-                            && bind( result.close, "mpg123_close" );
-            if ( result.loaded )
-                result.init();
-            else
-                ERROR_LOG( "libmpg123 could not be loaded: long music fades fall back to SDL_Mixer" )
-            return result;
-        }();
-        return api;
+        return { SDL_AUDIO_S16, 2, streamFrequency };
     }
 
-    // One track's decoder, at the output's format. It holds the whole MP3 and starts it over at its
+    // One track's decoder, at the stream's format. It holds the whole file and starts it over at its
     // end, so the track loops.
     struct StreamDecoder
     {
-        void * handle{ nullptr };
-        std::vector<uint8_t> mp3;
+        MIX_AudioDecoder * handle{ nullptr };
+        std::vector<uint8_t> data;
+        SDL_AudioSpec spec{};
 
         StreamDecoder() = default;
         StreamDecoder( const StreamDecoder & ) = delete;
         StreamDecoder & operator=( const StreamDecoder & ) = delete;
         ~StreamDecoder()
         {
-            if ( handle != nullptr )
-                mpg123().destroy( handle );
+            MIX_DestroyAudioDecoder( handle );
         }
 
         bool restart()
         {
-            Mpg123 & api = mpg123();
-            api.close( handle );
-            return api.openFeed( handle ) == mpg123Ok && api.feed( handle, mp3.data(), mp3.size() ) == mpg123Ok;
+            MIX_DestroyAudioDecoder( handle );
+            handle = nullptr;
+
+            SDL_IOStream * io = SDL_IOFromConstMem( data.data(), data.size() );
+            if ( io == nullptr )
+                return false;
+            handle = MIX_CreateAudioDecoder_IO( io, true, 0 );
+            return handle != nullptr;
         }
 
         // Fills `bytes` of `out` with the track's samples, looping at its end; silence if it fails.
@@ -674,41 +644,38 @@ namespace
         {
             size_t filled = 0;
             int emptyReads = 0;
-            while ( filled < bytes ) {
-                size_t got = 0;
-                const int result = mpg123().read( handle, out + filled, bytes - filled, &got );
-                filled += got;
-                if ( result == mpg123Ok || result == mpg123NewFormat )
+            while ( filled < bytes && handle != nullptr ) {
+                const int got = MIX_DecodeAudio( handle, out + filled, static_cast<int>( bytes - filled ), &spec );
+                if ( got > 0 ) {
+                    filled += static_cast<size_t>( got );
                     continue;
+                }
                 // The end of the data (or a broken frame): from the top, unless that gives nothing.
-                if ( got == 0 && ( ++emptyReads > 1 || !restart() ) )
+                if ( ++emptyReads > 1 || !restart() )
                     break;
             }
             std::fill( out + filled, out + bytes, static_cast<uint8_t>( 0 ) );
         }
     };
 
-    std::unique_ptr<StreamDecoder> openStreamDecoder( const std::vector<uint8_t> & mp3, const int frequency )
+    std::unique_ptr<StreamDecoder> openStreamDecoder( const std::vector<uint8_t> & data )
     {
-        Mpg123 & api = mpg123();
-        if ( !api.loaded || mp3.empty() )
+        if ( data.empty() )
             return {};
         auto decoder = std::make_unique<StreamDecoder>();
-        int error = 0;
-        decoder->handle = api.create( nullptr, &error );
-        if ( decoder->handle == nullptr )
+        decoder->data = data;
+        // Only the output's format: SDL_Mixer converts the rate and channels itself.
+        decoder->spec = getStreamSpec();
+        if ( !decoder->restart() ) {
+            ERROR_LOG( "Failed to open a music track for streaming. The error: " << SDL_GetError() )
             return {};
-        decoder->mp3 = mp3;
-        api.param( decoder->handle, mpg123AddFlags, mpg123Quiet, 0.0 );
-        // Only the output's format: libmpg123 converts the rate and channels itself.
-        if ( api.formatNone( decoder->handle ) != mpg123Ok || api.format( decoder->handle, frequency, mpg123Stereo, mpg123EncodingSigned16 ) != mpg123Ok
-             || api.openFeed( decoder->handle ) != mpg123Ok || api.feed( decoder->handle, decoder->mp3.data(), decoder->mp3.size() ) != mpg123Ok )
-            return {};
+        }
         return decoder;
     }
 
-    // What the mixing callback plays, protected by streamMutex. That mutex is never held while an
-    // SDL function is called: the callback runs under SDL's audio lock and takes streamMutex.
+    // What the stream's feeding callback plays, protected by streamMutex. That mutex is never held
+    // while a function that locks the mixer or the stream is called: the feeding callback runs with
+    // both locked and takes streamMutex.
     //
     // Every sounding track is a voice with a level from 0 to 1 that moves in a straight line
     // towards its target (1 for the requested track, 0 for the others) and is dropped at 0. A
@@ -732,12 +699,13 @@ namespace
     std::vector<StreamVoice> streamVoices;
     std::vector<int16_t> streamVoiceBuffer;
     std::vector<int32_t> streamMixBuffer;
+    // Used only by the feeding callback.
+    std::vector<int16_t> streamOutputBuffer;
 
     std::atomic<double> streamGainNow{ 0.0 }; // for Music::currentGain(): the voices' combined power, as a gain
     std::atomic<int> streamDecodedPeak{ 0 }; // the loudest decoded sample of the last block, before the gain
 
-    int streamFrequency{ 44100 };
-    // Whether Mix_HookMusic() plays the stream (protected by audioMutex).
+    // Whether the stream track plays (protected by audioMutex).
     bool streamHooked{ false };
 
     constexpr double halfPi = 1.5707963267948966;
@@ -757,13 +725,9 @@ namespace
         voice.equalPower = true;
     }
 
-    // Mix_HookMusic()'s callback: signed 16-bit stereo, as playStreamMusic() checked.
-    void SDLCALL mixStreamMusic( void * /* userData */, Uint8 * stream, int length )
+    // Mixes `frames` stereo frames of the voices into `samples`. Called with streamMutex held.
+    void mixStreamMusic( int16_t * samples, const size_t frames )
     {
-        const std::scoped_lock<std::mutex> lock( streamMutex );
-
-        int16_t * samples = reinterpret_cast<int16_t *>( stream );
-        const size_t frames = static_cast<size_t>( length ) / 4;
         if ( streamPaused ) {
             std::fill( samples, samples + frames * 2, int16_t{ 0 } );
             streamGainNow = 0.0;
@@ -807,27 +771,39 @@ namespace
         streamDecodedPeak = peak;
     }
 
-    // Plays musicUID as a stream: a crossfade from what is sounding, or a fade-in from silence;
-    // `mp3` is needed only the first time a track is streamed. False if it cannot be streamed (the
-    // caller uses SDL_Mixer). Called with audioMutex held.
-    bool playStreamMusic( const uint64_t musicUID, const std::vector<uint8_t> * mp3 )
+    // The stream's get callback: SDL_Mixer asks for more of the stream as it mixes the stream track.
+    void SDLCALL feedStreamMusic( void * /* userData */, SDL_AudioStream * stream, const int additionalAmount, const int /* totalAmount */ )
     {
-        int frequency = 0;
-        uint16_t format = 0;
-        int channels = 0;
-        if ( Mix_QuerySpec( &frequency, &format, &channels ) == 0 || format != AUDIO_S16SYS || channels != 2 )
-            return false;
+        if ( additionalAmount <= 0 )
+            return;
 
+        // Whole signed 16-bit stereo frames.
+        const size_t frames = ( static_cast<size_t>( additionalAmount ) + 3 ) / 4;
+        streamOutputBuffer.resize( frames * 2 );
+
+        {
+            const std::scoped_lock<std::mutex> lock( streamMutex );
+            mixStreamMusic( streamOutputBuffer.data(), frames );
+        }
+
+        SDL_PutAudioStreamData( stream, streamOutputBuffer.data(), static_cast<int>( frames * 4 ) );
+    }
+
+    // Plays musicUID as a stream: a crossfade from what is sounding, or a fade-in from silence;
+    // `data` is needed only the first time a track is streamed. False if it cannot be streamed (the
+    // caller uses SDL_Mixer's own music). Called with audioMutex held.
+    bool playStreamMusic( const uint64_t musicUID, const std::vector<uint8_t> * data )
+    {
         bool known = false;
         {
             const std::scoped_lock<std::mutex> lock( streamMutex );
             known = streamDecoders.count( musicUID ) != 0;
         }
         if ( !known ) {
-            if ( mp3 == nullptr )
+            if ( data == nullptr )
                 return false;
             // Only this thread adds decoders, so the track is still missing after the unlock.
-            std::unique_ptr<StreamDecoder> opened = openStreamDecoder( *mp3, frequency );
+            std::unique_ptr<StreamDecoder> opened = openStreamDecoder( *data );
             if ( !opened )
                 return false;
             const std::scoped_lock<std::mutex> lock( streamMutex );
@@ -840,9 +816,20 @@ namespace
             {
                 const std::scoped_lock<std::mutex> lock( streamMutex );
                 streamVoices.clear();
-                streamFrequency = frequency;
             }
-            Mix_HookMusic( mixStreamMusic, nullptr );
+            // Drop whatever the stream still holds from the last time it played.
+            SDL_ClearAudioStream( streamSource );
+
+            const SDL_PropertiesID options = SDL_CreateProperties();
+            // The stream never runs dry, but if it ever does the track waits for it instead of stopping.
+            SDL_SetBooleanProperty( options, MIX_PROP_PLAY_HALT_WHEN_EXHAUSTED_BOOLEAN, false );
+            const bool isStarted = MIX_PlayTrack( streamTrack, options );
+            SDL_DestroyProperties( options );
+
+            if ( !isStarted ) {
+                ERROR_LOG( "Failed to play the music stream. The error: " << SDL_GetError() )
+                return false;
+            }
             streamHooked = true;
         }
 
@@ -886,7 +873,7 @@ namespace
     {
         if ( !streamHooked )
             return;
-        Mix_HookMusic( nullptr, nullptr );
+        MIX_StopTrack( streamTrack, 0 );
         streamHooked = false;
         const std::scoped_lock<std::mutex> lock( streamMutex );
         streamVoices.clear();
@@ -909,7 +896,7 @@ namespace
     // By the Weber-Fechner law, humans subjective sound sensation is proportional logarithm of sound intensity.
     // So for linear changing sound intensity we have to change the volume exponential.
     // There is a good explanation at https://www.dr-lex.be/info-stuff/volumecontrols.html.
-    // This function maps sound volumes in percents to SDL units with values [0..MIX_MAX_VOLUME] by exponential law.
+    // This function maps sound volumes in percents to SDL units with values [0..maxVolume] by exponential law.
     int normalizeToSDLVolume( const int volumePercentage )
     {
         if ( volumePercentage < 0 ) {
@@ -923,47 +910,16 @@ namespace
 
         if ( volumePercentage >= 100 ) {
             // Reserve an extra 0.5 dB for possible sound overloads in SDL_mixer, multiplying max volume by 50/53.
-            return MIX_MAX_VOLUME * 50 / 53;
+            return maxVolume * 50 / 53;
         }
 
-        // MIX_MAX_VOLUME is divided by 10.6, not 10 to reserve an extra 0.5 dB for possible sound overloads in SDL_mixer.
+        // maxVolume is divided by 10.6, not 10 to reserve an extra 0.5 dB for possible sound overloads in SDL_mixer.
         // Round instead of truncating and reserve SDL volume zero exclusively for the explicit
         // 0% setting. Previously 1%, 2% and 3% all truncated to zero, so audio appeared broken
         // until the slider reached 4%.
-        const int normalized = static_cast<int>( std::lround( std::expm1( std::log( 11.0 ) * volumePercentage / 100.0 ) / 10.6 * MIX_MAX_VOLUME ) );
+        const int normalized = static_cast<int>( std::lround( std::expm1( std::log( 11.0 ) * volumePercentage / 100.0 ) / 10.6 * maxVolume ) );
         return std::max( 1, normalized );
     }
-
-    // Synchronizes the volume settings of all active mixer channels
-    void syncChannelsVolume()
-    {
-        if ( Mix_AllocateChannels( -1 ) < 2 ) {
-            return;
-        }
-
-        Mix_Volume( -1, Mix_Volume( 0, -1 ) );
-    }
-
-#ifndef NDEBUG
-    // Checks whether the volume settings of all active mixer channels are synchronized
-    bool checkChannelsVolumeSync()
-    {
-        const int channelsCount = Mix_AllocateChannels( -1 );
-        if ( channelsCount < 2 ) {
-            return true;
-        }
-
-        const int vol = Mix_Volume( 0, -1 );
-
-        for ( int i = 1; i < channelsCount; ++i ) {
-            if ( Mix_Volume( i, -1 ) != vol ) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-#endif
 }
 
 void Audio::Init()
@@ -981,84 +937,74 @@ void Audio::Init()
         return;
     }
 
-    const int initializationFlags = MIX_INIT_FLAC | MIX_INIT_MP3 | MIX_INIT_OGG | MIX_INIT_MID;
-    const int initializedFlags = Mix_Init( initializationFlags );
-    if ( ( initializedFlags & initializationFlags ) != initializationFlags ) {
-        DEBUG_LOG( DBG_ENGINE, DBG_WARN,
-                   "Expected music initialization flags as " << initializationFlags << " but received " << ( initializedFlags & initializationFlags ) )
-
-        if ( ( initializedFlags & MIX_INIT_FLAC ) == 0 ) {
-            DEBUG_LOG( DBG_ENGINE, DBG_WARN, "FLAC module failed to be initialized" )
-        }
-
-        if ( ( initializedFlags & MIX_INIT_MP3 ) == 0 ) {
-            DEBUG_LOG( DBG_ENGINE, DBG_WARN, "MP3 module failed to be initialized" )
-        }
-
-        if ( ( initializedFlags & MIX_INIT_OGG ) == 0 ) {
-            DEBUG_LOG( DBG_ENGINE, DBG_WARN, "OGG module failed to be initialized" )
-        }
-
-        if ( ( initializedFlags & MIX_INIT_MID ) == 0 ) {
-            DEBUG_LOG( DBG_ENGINE, DBG_WARN, "MID module failed to be initialized" )
-        }
+    if ( !MIX_Init() ) {
+        ERROR_LOG( "Failed to initialize SDL_Mixer. The error: " << SDL_GetError() )
+        return;
     }
 
     const AudioSpec audioSpec;
 
-    // Always stereo: Mix_OpenAudio() lets SDL_Mixer take the device's own channel count (8 on a 7.1
-    // output), and the faded music stream (playStreamMusic) mixes stereo only - on such a device every
-    // crossfade fell back to SDL_Mixer's plain switch. SDL maps the stereo mix onto the device itself.
-    if ( Mix_OpenAudioDevice( audioSpec.frequency, audioSpec.format, audioSpec.channels, audioSpec.chunkSize, nullptr, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE ) != 0 ) {
-        ERROR_LOG( "Failed to initialize an audio device. The error: " << Mix_GetError() )
+    // Always stereo, so the positional sounds and the faded music stream keep to the front speakers.
+    // SDL maps the stereo mix onto the device itself.
+    const SDL_AudioSpec requestedSpec{ audioSpec.format, audioSpec.channels, audioSpec.frequency };
+    mixer = MIX_CreateMixerDevice( SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &requestedSpec );
+    if ( mixer == nullptr ) {
+        ERROR_LOG( "Failed to initialize an audio device. The error: " << SDL_GetError() )
+        MIX_Quit();
         return;
     }
 
-    int frequency = 0;
-    uint16_t format = 0;
-    int channels = 0;
-
-    const int deviceInitCount = Mix_QuerySpec( &frequency, &format, &channels );
-    if ( deviceInitCount == 0 ) {
-        ERROR_LOG( "Failed to query an audio device specs. The error: " << Mix_GetError() )
+    SDL_AudioSpec spec{};
+    if ( !MIX_GetMixerFormat( mixer, &spec ) ) {
+        ERROR_LOG( "Failed to query an audio device specs. The error: " << SDL_GetError() )
+        spec = requestedSpec;
     }
 
-    if ( deviceInitCount != 1 ) {
-        // The device must be opened only once.
-        assert( 0 );
-        ERROR_LOG( "Trying to initialize an audio system that has been already initialized." )
-    }
-
-    if ( audioSpec.frequency != frequency ) {
+    if ( audioSpec.frequency != spec.freq ) {
         // At least on Windows the standard frequency is 48000 Hz. Sounds in the game are 22500 Hz frequency.
         // However, resampling is done inside SDL so this is not exactly an error.
-        DEBUG_LOG( DBG_ENGINE, DBG_WARN, "Audio frequency is initialized as " << frequency << " instead of " << audioSpec.frequency )
+        DEBUG_LOG( DBG_ENGINE, DBG_WARN, "Audio frequency is initialized as " << spec.freq << " instead of " << audioSpec.frequency )
     }
 
-    if ( audioSpec.format != format ) {
-        ERROR_LOG( "Audio format is initialized as " << format << " instead of " << audioSpec.format )
+    if ( audioSpec.channels != spec.channels ) {
+        DEBUG_LOG( DBG_ENGINE, DBG_WARN, "Number of audio channels is initialized as " << spec.channels << " instead of " << audioSpec.channels )
     }
 
-    if ( audioSpec.channels != channels ) {
-        ERROR_LOG( "Number of audio channels is initialized as " << channels << " instead of " << audioSpec.channels )
+    streamFrequency = spec.freq > 0 ? spec.freq : audioSpec.frequency;
+
+    musicTrack = MIX_CreateTrack( mixer );
+    streamTrack = MIX_CreateTrack( mixer );
+
+    const SDL_AudioSpec streamSpec = getStreamSpec();
+    streamSource = SDL_CreateAudioStream( &streamSpec, &streamSpec );
+
+    if ( musicTrack == nullptr || streamTrack == nullptr || streamSource == nullptr || !SDL_SetAudioStreamGetCallback( streamSource, feedStreamMusic, nullptr )
+         || !MIX_SetTrackAudioStream( streamTrack, streamSource ) ) {
+        ERROR_LOG( "Failed to set up the music tracks. The error: " << SDL_GetError() )
+
+        // Destroying the mixer destroys its tracks.
+        MIX_DestroyMixer( mixer );
+        mixer = nullptr;
+        musicTrack = nullptr;
+        streamTrack = nullptr;
+
+        SDL_DestroyAudioStream( streamSource );
+        streamSource = nullptr;
+
+        MIX_Quit();
+        return;
     }
-
-    // Make sure that all mixer channels have the same volume settings.
-    syncChannelsVolume();
-
-    // By default this value should be MIX_CHANNELS.
-    mixerChannelCount = Mix_AllocateChannels( -1 );
 
     isMuted = false;
     streamMuted = false;
     streamPaused = false;
-    savedMixerVolume = 0;
-    savedMusicVolume = 0;
+    soundVolume = maxVolume;
+    musicVolume = maxVolume;
+
+    allocateSoundTracks( defaultChannelCount );
+    applyGains();
 
     musicRestartManager.createWorker();
-
-    Mix_ChannelFinished( channelFinished );
-    Mix_HookMusicFinished( musicFinished );
 
     isInitialized = true;
 }
@@ -1086,16 +1032,21 @@ void Audio::Quit()
             streamDecoders.clear();
         }
 
-        Mix_ChannelFinished( nullptr );
-        Mix_HookMusicFinished( nullptr );
+        MIX_SetTrackStoppedCallback( musicTrack, nullptr, nullptr );
 
-        soundSampleManager.clearFinishedSamples();
-
-        musicTrackManager.clearFinishedMusic();
         musicTrackManager.clearMusicDB();
 
-        Mix_CloseAudio();
-        Mix_Quit();
+        // Destroying the mixer destroys all its tracks, so nothing reads the stream afterwards.
+        MIX_DestroyMixer( mixer );
+        mixer = nullptr;
+        soundTracks.clear();
+        musicTrack = nullptr;
+        streamTrack = nullptr;
+
+        SDL_DestroyAudioStream( streamSource );
+        streamSource = nullptr;
+
+        MIX_Quit();
 
         mixerChannelCount = 0;
 
@@ -1104,8 +1055,8 @@ void Audio::Quit()
 
     // We can't hold the audioMutex here because if MusicRestartManager's working
     // thread is already waiting on it, then there will be a deadlock while waiting
-    // for it to join. The Mix_HookMusicFinished()'s callback can no longer be called
-    // at the moment because it has been already unregistered.
+    // for it to join. The music track's stopped callback can no longer be called
+    // at the moment because the mixer has been already destroyed.
     musicRestartManager.stopWorker();
 }
 
@@ -1117,15 +1068,10 @@ void Audio::Mute()
         return;
     }
 
-    assert( Mix_AllocateChannels( -1 ) > 0 && checkChannelsVolumeSync() );
-
     isMuted = true;
     streamMuted = true;
 
-    // Mix_Volume( -1, X ) returns the average of all channels' volumes, but since they all have to have the same volume (and we just checked that their volume settings
-    // are in sync) it is safe to use its result here.
-    savedMixerVolume = Mix_Volume( -1, 0 );
-    savedMusicVolume = Mix_VolumeMusic( 0 );
+    applyGains();
 }
 
 void Audio::Unmute()
@@ -1136,13 +1082,10 @@ void Audio::Unmute()
         return;
     }
 
-    assert( Mix_AllocateChannels( -1 ) > 0 && savedMixerVolume >= 0 && savedMusicVolume >= 0 );
-
     isMuted = false;
     streamMuted = false;
 
-    Mix_Volume( -1, savedMixerVolume );
-    Mix_VolumeMusic( savedMusicVolume );
+    applyGains();
 }
 
 bool Audio::isValid()
@@ -1153,7 +1096,7 @@ bool Audio::isValid()
 void Mixer::SetChannels( const int num )
 {
     if ( num <= 0 ) {
-        // When trying to allocate zero channels, an attempt to call Mix_Volume( -1, X ) results in division by zero when calculating the average volume
+        // Zero channels would leave no way to play a sound.
         assert( 0 );
         return;
     }
@@ -1164,24 +1107,13 @@ void Mixer::SetChannels( const int num )
         return;
     }
 
-    assert( checkChannelsVolumeSync() );
-
-    mixerChannelCount = Mix_AllocateChannels( num );
+    allocateSoundTracks( num );
     if ( num != mixerChannelCount ) {
         ERROR_LOG( "Failed to allocate the requested number of audio channels. The requested number of channels is " << num << ", the actual allocated number is "
                                                                                                                      << mixerChannelCount )
     }
 
     assert( mixerChannelCount > 0 );
-
-    if ( isMuted ) {
-        // Make sure that all mixer channels (including the ones that have just been allocated) are muted.
-        Mix_Volume( -1, 0 );
-    }
-    else {
-        // Make sure that all mixer channels (including the ones that have just been allocated) have the same volume settings.
-        syncChannelsVolume();
-    }
 }
 
 int Mixer::getChannelCount()
@@ -1203,55 +1135,52 @@ int Mixer::Play( const uint8_t * ptr, const uint32_t size, const bool loop, cons
         return -1;
     }
 
-    soundSampleManager.clearFinishedSamples();
+    // The first free channel, as Mix_PlayChannel( -1, ... ) picked.
+    const auto freeTrack = std::find_if( soundTracks.begin(), soundTracks.end(), []( MIX_Track * track ) { return !isTrackBusy( track ); } );
+    if ( freeTrack == soundTracks.end() ) {
+        ERROR_LOG( "Failed to play the audio chunk. The error: No free channels available" )
+        return -1;
+    }
 
-    const std::unique_ptr<SDL_RWops, void ( * )( SDL_RWops * )> rwops( SDL_RWFromConstMem( ptr, static_cast<int>( size ) ), SDL_FreeRW );
-    if ( !rwops ) {
+    MIX_Track * track = *freeTrack;
+    const int channel = static_cast<int>( freeTrack - soundTracks.begin() );
+
+    SDL_IOStream * io = SDL_IOFromConstMem( ptr, size );
+    if ( io == nullptr ) {
         ERROR_LOG( "Failed to create an audio chunk from memory. The error: " << SDL_GetError() )
         return -1;
     }
 
-    std::unique_ptr<Mix_Chunk, void ( * )( Mix_Chunk * )> sample( Mix_LoadWAV_RW( rwops.get(), 0 ), Mix_FreeChunk );
-    if ( !sample ) {
-        ERROR_LOG( "Failed to create an audio chunk from memory. The error: " << Mix_GetError() )
+    // Decoded right away (like Mix_LoadWAV_RW()); the stream is closed on failure too.
+    MIX_Audio * sample = MIX_LoadAudio_IO( mixer, io, true, true );
+    if ( sample == nullptr ) {
+        ERROR_LOG( "Failed to create an audio chunk from memory. The error: " << SDL_GetError() )
         return -1;
     }
 
-    // SDL itself maintains all internal channel bookkeeping, so when using the "first free channel"
-    // for playback, it is not known in advance which channel will be used. If additional channel
-    // setup is needed, then, to avoid arbitrary volume fluctuations, we will temporarily mute the
-    // audio chunk itself until we can properly adjust the channel parameters.
-    const int chunkVolume = position ? Mix_VolumeChunk( sample.get(), 0 ) : 0;
-    if ( chunkVolume < 0 ) {
-        ERROR_LOG( "Failed to mute the audio chunk. The error: " << Mix_GetError() )
+    // The track keeps its own reference to the sample and releases it when it is done with it.
+    const bool isAssigned = MIX_SetTrackAudio( track, sample );
+    MIX_DestroyAudio( sample );
+
+    if ( !isAssigned ) {
+        ERROR_LOG( "Failed to play the audio chunk. The error: " << SDL_GetError() )
         return -1;
     }
 
-    const int channel = Mix_PlayChannel( -1, sample.get(), loop ? -1 : 0 );
-    if ( channel < 0 ) {
-        ERROR_LOG( "Failed to play the audio chunk. The error: " << Mix_GetError() )
-        return channel;
+    // A channel's position did not outlive the sound in SDL2_mixer, so a sound without one plays unpositioned.
+    // Everything is set up before the playback starts.
+    applySoundGain( track );
+    applyPosition( track, position );
+
+    const SDL_PropertiesID options = SDL_CreateProperties();
+    SDL_SetNumberProperty( options, MIX_PROP_PLAY_LOOPS_NUMBER, loop ? -1 : 0 );
+    const bool isStarted = MIX_PlayTrack( track, options );
+    SDL_DestroyProperties( options );
+
+    if ( !isStarted ) {
+        ERROR_LOG( "Failed to play the audio chunk. The error: " << SDL_GetError() )
+        return -1;
     }
-
-    if ( position ) {
-        // Immediately pause the channel so as not to continue playing while it is being set up
-        Mix_Pause( channel );
-
-        setPosition( channel, position->first, position->second );
-
-        // When restoring the volume of an audio chunk, the only correct result of the call is zero,
-        // because this is exactly what the volume of the muted chunk should be
-        if ( Mix_VolumeChunk( sample.get(), chunkVolume ) != 0 ) {
-            ERROR_LOG( "Failed to restore the volume of the audio chunk for channel " << channel << ". The error: " << Mix_GetError() )
-        }
-
-        // Resume the channel as soon as all its parameters are settled
-        Mix_Resume( channel );
-    }
-
-    // There can be a maximum of two items in the sample queue for a channel:
-    // the previous sample (if it hasn't been freed yet) and the current one
-    soundSampleManager.channelStarted( channel, sample.release() );
 
     return channel;
 }
@@ -1264,9 +1193,13 @@ void Mixer::setPosition( const int channelId, const int16_t angle, const uint8_t
         return;
     }
 
-    if ( Mix_SetPosition( channelId, angle, distance ) == 0 ) {
-        ERROR_LOG( "Failed to set the position of channel " << channelId << ". The error: " << Mix_GetError() )
+    MIX_Track * track = getSoundTrack( channelId );
+    if ( track == nullptr ) {
+        ERROR_LOG( "Failed to set the position of channel " << channelId << ". The error: Invalid channel" )
+        return;
     }
+
+    applyPosition( track, std::make_pair( angle, distance ) );
 }
 
 void Mixer::setVolume( const int volumePercentage )
@@ -1279,14 +1212,11 @@ void Mixer::setVolume( const int volumePercentage )
         return;
     }
 
-    assert( Mix_AllocateChannels( -1 ) > 0 && checkChannelsVolumeSync() );
+    soundVolume = volume;
 
-    if ( isMuted ) {
-        savedMixerVolume = volume;
-        return;
+    for ( MIX_Track * track : soundTracks ) {
+        applySoundGain( track );
     }
-
-    Mix_Volume( -1, volume );
 }
 
 void Mixer::Stop( const int channelId /* = -1 */ )
@@ -1297,8 +1227,17 @@ void Mixer::Stop( const int channelId /* = -1 */ )
         return;
     }
 
-    if ( Mix_HaltChannel( channelId ) != 0 ) {
-        ERROR_LOG( "Failed to halt channel " << channelId << ". The error: " << Mix_GetError() )
+    if ( channelId < 0 ) {
+        for ( MIX_Track * track : soundTracks ) {
+            MIX_StopTrack( track, 0 );
+        }
+
+        return;
+    }
+
+    MIX_Track * track = getSoundTrack( channelId );
+    if ( track == nullptr || !MIX_StopTrack( track, 0 ) ) {
+        ERROR_LOG( "Failed to halt channel " << channelId << ". The error: " << ( track == nullptr ? "Invalid channel" : SDL_GetError() ) )
     }
 }
 
@@ -1306,7 +1245,16 @@ bool Mixer::isPlaying( const int channelId )
 {
     const std::scoped_lock<std::recursive_mutex> lock( audioMutex );
 
-    return isInitialized && Mix_Playing( channelId ) > 0;
+    if ( !isInitialized ) {
+        return false;
+    }
+
+    if ( channelId < 0 ) {
+        return std::any_of( soundTracks.begin(), soundTracks.end(), isTrackBusy );
+    }
+
+    MIX_Track * track = getSoundTrack( channelId );
+    return track != nullptr && isTrackBusy( track );
 }
 
 bool Music::Play( const uint64_t musicUID, const PlaybackMode playbackMode )
@@ -1319,10 +1267,7 @@ bool Music::Play( const uint64_t musicUID, const PlaybackMode playbackMode )
 
     // A faded request streams; a track not streamed before needs its data (the other Play()).
     if ( streamRequested() ) {
-        if ( playStreamMusic( musicUID, nullptr ) )
-            return true;
-        if ( mpg123().loaded )
-            return false;
+        return playStreamMusic( musicUID, nullptr );
     }
 
     if ( musicTrackManager.isTrackInMusicDB( musicUID ) ) {
@@ -1405,12 +1350,7 @@ void Music::setVolume( const int volumePercentage )
     // A streamed track follows the setting from its next samples.
     streamVolumeGain = volumeGainOfPercent( volumePercentage );
 
-    if ( isMuted ) {
-        savedMusicVolume = volume;
-        return;
-    }
-
-    Mix_VolumeMusic( volume );
+    applyGains();
 }
 
 void Music::SetRampMs( const int fadeInMs, const int crossfadeMs )
@@ -1448,15 +1388,15 @@ namespace
             return;
         }
 
-        // Some platforms (such as WebAssembly) may not support background threads. In this case,
-        // the Mix_HookMusicFinished()'s callback can trigger an immediate restart of playback of
-        // the stopped track. This is not what we want, so we should notify that this track will
-        // be intentionally stopped and should not be restarted.
+        // Notify that this track will be intentionally stopped and should not be restarted, in case
+        // its stopped callback has already been called for its end.
         musicTrackManager.prepareToHaltCurrentTrack();
 
-        // Always returns 0. After this call we have a guarantee that the Mix_HookMusicFinished()'s
-        // callback will not be called while we are modifying the current track information.
-        Mix_HaltMusic();
+        // A deliberate stop is not the end of the track: detach the stopped callback first, so the
+        // track is not restarted and the callback is not called while we are modifying the current
+        // track information.
+        MIX_SetTrackStoppedCallback( musicTrack, nullptr, nullptr );
+        MIX_StopTrack( musicTrack, 0 );
 
         const std::shared_ptr<MusicInfo> currentTrack = musicTrackManager.getCurrentTrack().lock();
         assert( currentTrack );
@@ -1484,7 +1424,9 @@ void Music::Pause()
     }
 
     streamPaused = true;
-    Mix_PauseMusic();
+    if ( MIX_TrackPlaying( musicTrack ) ) {
+        MIX_PauseTrack( musicTrack );
+    }
 }
 
 void Music::Resume()
@@ -1496,7 +1438,9 @@ void Music::Resume()
     }
 
     streamPaused = false;
-    Mix_ResumeMusic();
+    if ( MIX_TrackPaused( musicTrack ) ) {
+        MIX_ResumeTrack( musicTrack );
+    }
 }
 
 bool Music::isPlaying()
@@ -1510,7 +1454,8 @@ bool Music::isPlaying()
         const std::scoped_lock<std::mutex> streamLock( streamMutex );
         return !streamVoices.empty();
     }
-    return Mix_PlayingMusic();
+    // A paused track still counts, as Mix_PlayingMusic() did.
+    return isTrackBusy( musicTrack );
 }
 
 double Music::currentGain()
@@ -1520,7 +1465,7 @@ double Music::currentGain()
     if ( !isInitialized ) {
         return 0.0;
     }
-    return streamHooked ? streamGainNow.load() : Mix_VolumeMusic( -1 ) / static_cast<double>( MIX_MAX_VOLUME );
+    return streamHooked ? streamGainNow.load() : ( isMuted ? 0.0 : gainOfVolume( musicVolume ) );
 }
 
 int Music::decodedPeak()

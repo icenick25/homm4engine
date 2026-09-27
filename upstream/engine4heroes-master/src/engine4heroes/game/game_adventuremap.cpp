@@ -51,12 +51,13 @@
 #include "ui_button.h"
 #include "ui_text.h"
 
-#include <SDL_keyboard.h>
-#include <SDL_mouse.h>
-#include <SDL_events.h>
-#include <SDL_filesystem.h>
+#include <SDL3/SDL_keyboard.h>
+#include <SDL3/SDL_mouse.h>
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_timer.h>
 #ifdef WITH_IMAGE
-#include <SDL_image.h>
+#include <SDL3_image/SDL_image.h>
 #endif
 
 #include <algorithm>
@@ -951,17 +952,17 @@ namespace
     engine4heroes::Sprite loadCustomResourceTag( const char * fileName, const int32_t width, const int32_t height )
     {
 #ifdef WITH_IMAGE
-        char * basePath = SDL_GetBasePath();
+        // SDL3 owns the returned string; it must not be freed.
+        const char * basePath = SDL_GetBasePath();
         if ( basePath == nullptr )
             return {};
         const std::string path = std::string( basePath ) + "assets/ui/" + fileName;
-        SDL_free( basePath );
 
         SDL_Surface * loaded = IMG_Load( path.c_str() );
         if ( loaded == nullptr )
             return {};
-        SDL_Surface * source = SDL_ConvertSurfaceFormat( loaded, SDL_PIXELFORMAT_RGBA32, 0 );
-        SDL_FreeSurface( loaded );
+        SDL_Surface * source = SDL_ConvertSurface( loaded, SDL_PIXELFORMAT_RGBA32 );
+        SDL_DestroySurface( loaded );
         if ( source == nullptr )
             return {};
 
@@ -969,8 +970,8 @@ namespace
         int32_t top = source->h;
         int32_t right = -1;
         int32_t bottom = -1;
-        if ( SDL_LockSurface( source ) != 0 ) {
-            SDL_FreeSurface( source );
+        if ( !SDL_LockSurface( source ) ) {
+            SDL_DestroySurface( source );
             return {};
         }
         for ( int32_t y = 0; y < source->h; ++y ) {
@@ -980,7 +981,7 @@ namespace
                 uint8_t green = 0;
                 uint8_t blue = 0;
                 uint8_t alpha = 0;
-                SDL_GetRGBA( row[x], source->format, &red, &green, &blue, &alpha );
+                SDL_GetRGBA( row[x], SDL_GetPixelFormatDetails( source->format ), nullptr, &red, &green, &blue, &alpha );
                 if ( alpha < 16 )
                     continue;
                 left = std::min( left, x );
@@ -991,21 +992,21 @@ namespace
         }
         SDL_UnlockSurface( source );
         if ( right < left || bottom < top ) {
-            SDL_FreeSurface( source );
+            SDL_DestroySurface( source );
             return {};
         }
 
-        SDL_Surface * scaled = SDL_CreateRGBSurfaceWithFormat( 0, width, height, 32, SDL_PIXELFORMAT_RGBA32 );
+        SDL_Surface * scaled = SDL_CreateSurface( width, height, SDL_PIXELFORMAT_RGBA32 );
         if ( scaled == nullptr ) {
-            SDL_FreeSurface( source );
+            SDL_DestroySurface( source );
             return {};
         }
         SDL_SetSurfaceBlendMode( source, SDL_BLENDMODE_NONE );
         const SDL_Rect crop{ left, top, right - left + 1, bottom - top + 1 };
-        const int blitResult = SDL_BlitScaled( source, &crop, scaled, nullptr );
-        SDL_FreeSurface( source );
-        if ( blitResult != 0 || SDL_LockSurface( scaled ) != 0 ) {
-            SDL_FreeSurface( scaled );
+        const bool blitResult = SDL_BlitSurfaceScaled( source, &crop, scaled, nullptr, SDL_SCALEMODE_NEAREST );
+        SDL_DestroySurface( source );
+        if ( !blitResult || !SDL_LockSurface( scaled ) ) {
+            SDL_DestroySurface( scaled );
             return {};
         }
 
@@ -1017,7 +1018,7 @@ namespace
                 uint8_t green = 0;
                 uint8_t blue = 0;
                 uint8_t alpha = 0;
-                SDL_GetRGBA( row[x], scaled->format, &red, &green, &blue, &alpha );
+                SDL_GetRGBA( row[x], SDL_GetPixelFormatDetails( scaled->format ), nullptr, &red, &green, &blue, &alpha );
                 // Image generation left a few nearly transparent red edge pixels.
                 if ( red > 200 && green < 60 && blue < 60 )
                     alpha = 0;
@@ -1026,7 +1027,7 @@ namespace
             }
         }
         SDL_UnlockSurface( scaled );
-        SDL_FreeSurface( scaled );
+        SDL_DestroySurface( scaled );
         softenResourceTagEdge( tag );
         return tag;
 #else
@@ -8076,7 +8077,7 @@ namespace Game
         };
         const auto panDirection = [&]() {
             PanIntent pan{ { 0, 0 }, false };
-            const Uint8 * keys = SDL_GetKeyboardState( nullptr );
+            const bool * keys = SDL_GetKeyboardState( nullptr );
             if ( keys[SDL_SCANCODE_LEFT] )
                 --pan.step.x;
             if ( keys[SDL_SCANCODE_RIGHT] )
@@ -9030,8 +9031,8 @@ namespace Game
                     display.render( creatureBox );
                 const engine4heroes::Point mouse = events.getMouseCursorPos();
                 const uint32_t buttons = SDL_GetMouseState( nullptr, nullptr );
-                const bool down = ( buttons & SDL_BUTTON( SDL_BUTTON_LEFT ) ) != 0;
-                const bool rightDown = ( buttons & SDL_BUTTON( SDL_BUTTON_RIGHT ) ) != 0;
+                const bool down = ( buttons & SDL_BUTTON_MASK( SDL_BUTTON_LEFT ) ) != 0;
+                const bool rightDown = ( buttons & SDL_BUTTON_MASK( SDL_BUTTON_RIGHT ) ) != 0;
                 if ( rightDown && !rightWasDown ) {
                     const auto [r, text] = helpAt( mouse );
                     if ( !text.empty() )
@@ -9122,7 +9123,7 @@ namespace Game
                     pressedAt = mouse;
                     dragMoved = false;
                     const ArmySlotInfo & s = slotAt( under );
-                    dragSplit = ( splitMode || ( SDL_GetModState() & KMOD_SHIFT ) != 0 ) && !s.hero && s.count >= 2;
+                    dragSplit = ( splitMode || ( SDL_GetModState() & SDL_KMOD_SHIFT ) != 0 ) && !s.hero && s.count >= 2;
                 }
                 wasDown = down;
                 if ( dragFrom >= 0 ) {
@@ -9978,11 +9979,11 @@ namespace Game
             {
                 const engine4heroes::Point pointer = events.getMouseCursorPos();
                 const bool focused = SDL_GetMouseFocus() != nullptr;
-                const bool rightHeld = focused && ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_RIGHT ) ) != 0;
+                const bool rightHeld = focused && ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_MASK( SDL_BUTTON_RIGHT ) ) != 0;
                 const bool rightPressed = rightHeld && !rightWasHeld;
                 rightWasHeld = rightHeld;
                 if ( pointer.x != lastPointer.x || pointer.y != lastPointer.y || rightPressed
-                     || ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_LEFT ) ) != 0 ) {
+                     || ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_MASK( SDL_BUTTON_LEFT ) ) != 0 ) {
                     hideBalloon();
                     lastPointer = pointer;
                     pointerStill = std::chrono::steady_clock::now();
@@ -10064,7 +10065,7 @@ namespace Game
                 // two cannot fight, and a drag that actually moved swallows the click that ends it
                 // so the hero does not walk off to wherever the drag finished.
                 const bool leftHeld
-                    = SDL_GetMouseFocus() != nullptr && ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_LEFT ) ) != 0;
+                    = SDL_GetMouseFocus() != nullptr && ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_MASK( SDL_BUTTON_LEFT ) ) != 0;
                 const engine4heroes::Point mouseNow = events.getMouseCursorPos();
                 if ( leftHeld && !dragging ) {
                     const bool onMinimap = minimapBox.width > 0 && ( minimapBox & mouseNow );
@@ -10713,7 +10714,7 @@ namespace Game
                 // 🟡 FUN_00646380's validity check is not traced: every drop within the army is allowed.
                 const std::vector<engine4heroes::Rect> slotRects = armySlotRects();
                 const engine4heroes::Point mouse = events.getMouseCursorPos();
-                const bool leftDown = SDL_GetMouseFocus() != nullptr && ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON( SDL_BUTTON_LEFT ) ) != 0;
+                const bool leftDown = SDL_GetMouseFocus() != nullptr && ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_MASK( SDL_BUTTON_LEFT ) ) != 0;
                 const auto slotAt = [&slotRects]( const engine4heroes::Point & point ) {
                     for ( size_t i = 0; i < slotRects.size() && i < 7; ++i )
                         if ( slotRects[i] & point )
@@ -10727,7 +10728,7 @@ namespace Game
                         armyDragStart = mouse;
                         armyDragActive = false;
                         const ArmySlotInfo & stack = army[static_cast<size_t>( slot )];
-                        armyDragSplit = ( SDL_GetModState() & KMOD_SHIFT ) != 0 && !stack.hero && stack.count >= 2;
+                        armyDragSplit = ( SDL_GetModState() & SDL_KMOD_SHIFT ) != 0 && !stack.hero && stack.count >= 2;
                     }
                 }
                 armyLeftWasDown = leftDown;
@@ -10787,7 +10788,7 @@ namespace Game
                                                        : townSelectionChoices.end();
                     if ( choice != townSelectionChoices.end() ) {
                         const int32_t index = static_cast<int32_t>( choice - townSelectionChoices.begin() );
-                        const uint32_t now = SDL_GetTicks();
+                        const uint32_t now = static_cast<uint32_t>( SDL_GetTicks() );
                         const bool doubleClick = lastTownClick == index && now - lastTownClickMs <= doubleClickMs;
                         lastTownClick = doubleClick ? -1 : index;
                         lastTownClickMs = now;
