@@ -203,6 +203,10 @@ namespace AudioId
         TOWN_CHAOS,
         TOWN_NATURE,
         TOWN_MIGHT,
+        // A building bought in a town.
+        MISCELLANEOUS_TOWN_BUILD,
+        // Visiting a creature dwelling (🟡 taken for FUN_005022A0's 0x12, which FUN_0043CF10 plays).
+        DIALOGUE_RECRUIT,
 
         // WARNING!!!
         // Put all entries above this line.

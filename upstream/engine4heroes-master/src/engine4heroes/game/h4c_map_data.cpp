@@ -1689,79 +1689,85 @@ namespace H4Map
         // a dwelling - creature 50 (pirates) excluded - and the dwelling is that creature's. The
         // archive has more dwelling models (the placeholder "gnoll hut", magic rainbow, wine keg,
         // embalmers lab, ...) which the original never rolls. SKILLS.md 6e.
-        const std::vector<std::pair<const char *, int32_t>> & dwellingTable()
+        struct DwellingKind
         {
-            static const std::vector<std::pair<const char *, int32_t>> table = {
-            { "creature generators.altar of air", 3 }, // air elemental (creature 0)
-            { "creature generators.altar of light", 4 }, // archangel (creature 1)
-            { "creature generators.ballista works", 2 }, // ballista (creature 2)
-            { "creature generators.den of thieves", 1 }, // bandit (creature 3)
-            { "creature generators.behemoth crag", 4 }, // behemoth (creature 4)
-            { "creature generators.pillarofeyes", 2 }, // beholder (creature 5)
-            { "creature generators.dragon cave", 4 }, // black dragon (creature 6)
-            { "creature generators.dragon graveyard", 4 }, // bone dragon (creature 7)
-            { "creature generators.centaur stables", 1 }, // centaur (creature 8)
-            { "creature generators.kennels", 2 }, // cerberus (creature 9)
-            { "creature generators.knight's chapter", 4 }, // champion (creature 10)
-            { "creature generators.archery range", 1 }, // crossbowman (creature 11)
-            { "creature generators.barracks", 3 }, // crusader (creature 12)
-            { "creature generators.cyclops cave", 3 }, // cyclops (creature 13)
-            { "creature generators.spawning pit", 3 }, // venom spawn (creature 14)
-            { "creature generators.temple of the damned", 4 }, // archdevil (creature 15)
-            { "creature generators.dragon factory", 4 }, // dragon golem (creature 16)
-            { "creature generators.dwarven mines", 1 }, // dwarf (creature 17)
-            { "creature generators.altar of earth", 3 }, // earth elemental (creature 18)
-            { "creature generators.lava tube", 3 }, // efreet (creature 19)
-            { "creature generators.homestead", 2 }, // elf (creature 20)
-            { "creature generators.magic forest", 4 }, // faerie dragon (creature 21)
-            { "creature generators.altar of fire", 3 }, // fire elemental (creature 22)
-            { "creature generators.parapet", 2 }, // gargoyle (creature 23)
-            { "creature generators.altar of wishes", 3 }, // genie (creature 24)
-            { "creature generators.barrow mound", 2 }, // ghost (creature 25)
-            { "creature generators.berserker dwelling", 1 }, // berserker (creature 26)
-            { "creature generators.golem factory", 2 }, // gold golem (creature 27)
-            { "creature generators.griffin cliffs", 3 }, // griffin (creature 28)
-            { "creature generators.halfling burrow", 1 }, // halfling (creature 29)
-            { "creature generators.harpy nest", 2 }, // harpy (creature 30)
-            { "creature generators.hydra pond", 4 }, // hydra (creature 31)
-            { "creature generators.ice cave", 3 }, // ice demon (creature 32)
-            { "creature generators.torture chamber", 1 }, // imp (creature 33)
-            { "creature generators.faerie mound", 1 }, // leprechaun (creature 34)
-            { "creature generators.mage tower", 2 }, // mage (creature 35)
-            { "creature generators.mantis nest", 4 }, // mantis (creature 36)
-            { "creature generators.statuary garden", 2 }, // medusa (creature 37)
-            { "creature generators.minotaur's maze", 2 }, // minotaur (creature 39)
-            { "creature generators.monestary", 3 }, // monk (creature 40)
-            { "creature generators.cursed pyramid", 2 }, // mummy (creature 41)
-            { "creature generators.golden pavilion", 3 }, // naga (creature 42)
-            { "creature generators.black wood", 3 }, // nightmare (creature 43)
-            { "creature generators.nomad tents", 2 }, // nomad (creature 44)
-            { "creature generators.ogre fort", 3 }, // ogre mage (creature 45)
-            { "creature generators.orc camp", 1 }, // orc (creature 46)
-            { "creature generators.hovel", 1 }, // peasant (creature 47)
-            { "creature generators.funeral pyre", 4 }, // phoenix (creature 48)
-            { "creature generators.guardhouse", 2 }, // pikeman (creature 49)
-            { "creature generators.enchanted grove", 2 }, // satyr (creature 51)
-            { "creature generators.cemetery", 1 }, // skeleton (creature 53)
-            { "creature generators.squire's guild", 1 }, // squire (creature 54)
-            { "creature generators.fae trees", 1 }, // sprite (creature 55)
-            { "creature generators.cliff nest", 4 }, // thunderbird (creature 56)
-            { "creature generators.cloud castle", 4 }, // titan (creature 57)
-            { "creature generators.troglodyte warren", 1 }, // troglodyte (creature 58)
-            { "creature generators.troll cave", 2 }, // troll (creature 59)
-            { "creature generators.unicorn glade", 3 }, // unicorn (creature 60)
-            { "creature generators.mansion", 3 }, // vampire (creature 61)
-            { "creature generators.altar of water", 3 }, // water elemental (creature 62)
-            { "creature generators.tiger den", 2 }, // white tiger (creature 63)
-            { "creature generators.wolf den", 1 }, // wolf (creature 64)
-            { "creature generators.crypt", 1 }, // zombie (creature 65)
-            { "creature generators.hot_house", 3 }, // waspwort (creature 66)
-            { "creature generators.goblin_armory", 3 }, // goblin knight (creature 67)
-            { "creature generators.ward_sorcery", 4 }, // evil sorceress (creature 68)
-            { "creature generators.gargantuan_dell", 4 }, // gargantuan (creature 69)
-            { "creature generators.dark_knights_sanctum", 4 }, // dark champion (creature 70)
-            { "creature generators.siege_workshop", 4 }, // catapult (creature 71)
-            { "creature generators.beast_pen", 4 }, // frenzied gnasher (creature 72)
+            const char * name;
+            int32_t tier;
+            int32_t creature; // the creature id it generates
+        };
+        const std::vector<DwellingKind> & dwellingTable()
+        {
+            static const std::vector<DwellingKind> table = {
+            { "creature generators.altar of air", 3, 0 }, // air elemental
+            { "creature generators.altar of light", 4, 1 }, // archangel
+            { "creature generators.ballista works", 2, 2 }, // ballista
+            { "creature generators.den of thieves", 1, 3 }, // bandit
+            { "creature generators.behemoth crag", 4, 4 }, // behemoth
+            { "creature generators.pillarofeyes", 2, 5 }, // beholder
+            { "creature generators.dragon cave", 4, 6 }, // black dragon
+            { "creature generators.dragon graveyard", 4, 7 }, // bone dragon
+            { "creature generators.centaur stables", 1, 8 }, // centaur
+            { "creature generators.kennels", 2, 9 }, // cerberus
+            { "creature generators.knight's chapter", 4, 10 }, // champion
+            { "creature generators.archery range", 1, 11 }, // crossbowman
+            { "creature generators.barracks", 3, 12 }, // crusader
+            { "creature generators.cyclops cave", 3, 13 }, // cyclops
+            { "creature generators.spawning pit", 3, 14 }, // venom spawn
+            { "creature generators.temple of the damned", 4, 15 }, // archdevil
+            { "creature generators.dragon factory", 4, 16 }, // dragon golem
+            { "creature generators.dwarven mines", 1, 17 }, // dwarf
+            { "creature generators.altar of earth", 3, 18 }, // earth elemental
+            { "creature generators.lava tube", 3, 19 }, // efreet
+            { "creature generators.homestead", 2, 20 }, // elf
+            { "creature generators.magic forest", 4, 21 }, // faerie dragon
+            { "creature generators.altar of fire", 3, 22 }, // fire elemental
+            { "creature generators.parapet", 2, 23 }, // gargoyle
+            { "creature generators.altar of wishes", 3, 24 }, // genie
+            { "creature generators.barrow mound", 2, 25 }, // ghost
+            { "creature generators.berserker dwelling", 1, 26 }, // berserker
+            { "creature generators.golem factory", 2, 27 }, // gold golem
+            { "creature generators.griffin cliffs", 3, 28 }, // griffin
+            { "creature generators.halfling burrow", 1, 29 }, // halfling
+            { "creature generators.harpy nest", 2, 30 }, // harpy
+            { "creature generators.hydra pond", 4, 31 }, // hydra
+            { "creature generators.ice cave", 3, 32 }, // ice demon
+            { "creature generators.torture chamber", 1, 33 }, // imp
+            { "creature generators.faerie mound", 1, 34 }, // leprechaun
+            { "creature generators.mage tower", 2, 35 }, // mage
+            { "creature generators.mantis nest", 4, 36 }, // mantis
+            { "creature generators.statuary garden", 2, 37 }, // medusa
+            { "creature generators.minotaur's maze", 2, 39 }, // minotaur
+            { "creature generators.monestary", 3, 40 }, // monk
+            { "creature generators.cursed pyramid", 2, 41 }, // mummy
+            { "creature generators.golden pavilion", 3, 42 }, // naga
+            { "creature generators.black wood", 3, 43 }, // nightmare
+            { "creature generators.nomad tents", 2, 44 }, // nomad
+            { "creature generators.ogre fort", 3, 45 }, // ogre mage
+            { "creature generators.orc camp", 1, 46 }, // orc
+            { "creature generators.hovel", 1, 47 }, // peasant
+            { "creature generators.funeral pyre", 4, 48 }, // phoenix
+            { "creature generators.guardhouse", 2, 49 }, // pikeman
+            { "creature generators.enchanted grove", 2, 51 }, // satyr
+            { "creature generators.cemetery", 1, 53 }, // skeleton
+            { "creature generators.squire's guild", 1, 54 }, // squire
+            { "creature generators.fae trees", 1, 55 }, // sprite
+            { "creature generators.cliff nest", 4, 56 }, // thunderbird
+            { "creature generators.cloud castle", 4, 57 }, // titan
+            { "creature generators.troglodyte warren", 1, 58 }, // troglodyte
+            { "creature generators.troll cave", 2, 59 }, // troll
+            { "creature generators.unicorn glade", 3, 60 }, // unicorn
+            { "creature generators.mansion", 3, 61 }, // vampire
+            { "creature generators.altar of water", 3, 62 }, // water elemental
+            { "creature generators.tiger den", 2, 63 }, // white tiger
+            { "creature generators.wolf den", 1, 64 }, // wolf
+            { "creature generators.crypt", 1, 65 }, // zombie
+            { "creature generators.hot_house", 3, 66 }, // waspwort
+            { "creature generators.goblin_armory", 3, 67 }, // goblin knight
+            { "creature generators.ward_sorcery", 4, 68 }, // evil sorceress
+            { "creature generators.gargantuan_dell", 4, 69 }, // gargantuan
+            { "creature generators.dark_knights_sanctum", 4, 70 }, // dark champion
+            { "creature generators.siege_workshop", 4, 71 }, // catapult
+            { "creature generators.beast_pen", 4, 72 }, // frenzied gnasher
             };
             return table;
         }
@@ -1877,8 +1883,9 @@ namespace H4Map
             names.emplace_back( std::string( "castle." ) + town + ".Fort" );
             names.emplace_back( std::string( "castle." ) + town + ".Fort R" );
         }
-        for ( const auto & [name, tier] : dwellingTable() ) {
+        for ( const auto & [name, tier, creature] : dwellingTable() ) {
             (void)tier;
+            (void)creature;
             names.emplace_back( name );
         }
         for ( int32_t school = 0; school < ALIGNMENT_COUNT; ++school ) {
@@ -1895,6 +1902,27 @@ namespace H4Map
             names.emplace_back( mineOfVein( std::string( "mine.Vein." ) + vein + " R" ) );
         }
         return names;
+    }
+
+    int32_t dwellingCreature( const PlacedObject & object )
+    {
+        const std::string name = toLower( object.name );
+        for ( const auto & [model, tier, creature] : dwellingTable() ) {
+            (void)tier;
+            if ( toLower( model ) == name )
+                return creature;
+        }
+        // "black_dragon_dwelling" -> "black dragon" (the creature table's keywords use spaces).
+        std::string keyword = toLower( object.minorType );
+        const size_t suffix = keyword.rfind( "_dwelling" );
+        if ( suffix == std::string::npos )
+            return -1;
+        keyword.resize( suffix );
+        std::replace( keyword.begin(), keyword.end(), '_', ' ' );
+        for ( int32_t id = 0; id <= 83; ++id )
+            if ( toLower( AdvActor::creatureKeyword( id ) ) == keyword )
+                return id;
+        return -1;
     }
 
     MaterialSite mineSite( const std::string & objectName )
@@ -2344,7 +2372,8 @@ namespace H4Map
                     tier = static_cast<int32_t>( ( roll >> 5 ) % 4u ) + 1;
 
                 std::vector<const char *> candidates;
-                for ( const auto & [name, dwellingTier] : dwellingTable() ) {
+                for ( const auto & [name, dwellingTier, dwellingCreature] : dwellingTable() ) {
+                    (void)dwellingCreature;
                     if ( dwellingTier == tier )
                         candidates.push_back( name );
                 }

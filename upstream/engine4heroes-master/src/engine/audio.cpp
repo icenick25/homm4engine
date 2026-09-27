@@ -1006,7 +1006,10 @@ void Audio::Init()
 
     const AudioSpec audioSpec;
 
-    if ( Mix_OpenAudio( audioSpec.frequency, audioSpec.format, audioSpec.channels, audioSpec.chunkSize ) != 0 ) {
+    // Always stereo: Mix_OpenAudio() lets SDL_Mixer take the device's own channel count (8 on a 7.1
+    // output), and the faded music stream (playStreamMusic) mixes stereo only - on such a device every
+    // crossfade fell back to SDL_Mixer's plain switch. SDL maps the stereo mix onto the device itself.
+    if ( Mix_OpenAudioDevice( audioSpec.frequency, audioSpec.format, audioSpec.channels, audioSpec.chunkSize, nullptr, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE ) != 0 ) {
         ERROR_LOG( "Failed to initialize an audio device. The error: " << Mix_GetError() )
         return;
     }

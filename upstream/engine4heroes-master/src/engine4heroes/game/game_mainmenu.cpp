@@ -1027,8 +1027,11 @@ namespace
             const auto rail = area( 16 );
             const auto & middle = Assets::getImage( ImageId::LAYERS_VERTICAL_SCROLL, 0 );
             tileDialogPart( middle, { rail.x, rail.y + 50, middle.width(), rail.height - 106 }, display );
-            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_VERTICAL_SCROLL, 5 ), display, rail.x, rail.y );
-            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_VERTICAL_SCROLL, 2 ), display, rail.x, rail.y + rail.height - 56 );
+            // The arrows look pressed while held (vertical_scroll: Up_ 4 Pressed / 5 Released, Down_ 1 / 2).
+            const bool upHeld = events.isMouseLeftButtonPressedAndHeldInArea( { rail.x, rail.y, 39, 50 } );
+            const bool downHeld = events.isMouseLeftButtonPressedAndHeldInArea( { rail.x, rail.y + rail.height - 56, 39, 56 } );
+            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_VERTICAL_SCROLL, upHeld ? 4 : 5 ), display, rail.x, rail.y );
+            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_VERTICAL_SCROLL, downHeld ? 1 : 2 ), display, rail.x, rail.y + rail.height - 56 );
             const int32_t thumbY = rail.y + 50 + ( maxFirst ? first * ( rail.height - 133 ) / maxFirst : 0 );
             engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_VERTICAL_SCROLL, 3 ), display, rail.x + 8, thumbY );
             for ( const uint32_t index : { 1U, 15U } ) {
@@ -1477,8 +1480,10 @@ namespace
                 drawOptionTextLeft( std::to_string( value ), dialogX + titleX + 165, dialogY + titleY + 7, display );
                 const engine4heroes::Rect leftButtonArea{ dialogX + sliderX, dialogY + sliderY, 52, 41 };
                 const engine4heroes::Rect rightButtonArea{ dialogX + sliderX + 147, dialogY + sliderY, 56, 41 };
-                const int32_t leftButtonFrame = eventHandler.isMouseLeftButtonPressedAndHeldInArea( leftButtonArea ) ? 5 : 7;
-                const int32_t rightButtonFrame = eventHandler.isMouseLeftButtonPressedAndHeldInArea( rightButtonArea ) ? 1 : 3;
+                // horizontal_scroll: Up_ 7 Released, 6 Pressed, 5 Disabled; Down_ 3, 2, 1 (5 and 1 are the grey
+                // disabled arrows): pressed while held, disabled at their end of the range.
+                const int32_t leftButtonFrame = value <= minimum ? 5 : eventHandler.isMouseLeftButtonPressedAndHeldInArea( leftButtonArea ) ? 6 : 7;
+                const int32_t rightButtonFrame = value >= maximum ? 1 : eventHandler.isMouseLeftButtonPressedAndHeldInArea( rightButtonArea ) ? 2 : 3;
                 drawSlider( value, minimum, maximum, leftButtonFrame, rightButtonFrame, dialogX + sliderX, dialogY + sliderY, display );
             };
             drawSpeed( "Army Speed", state.armySpeed, -2, 6, 111, 237, 110, 270 );
@@ -3151,12 +3156,16 @@ namespace Game
                 const engine4heroes::Text number{ std::to_string( value ), { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY } };
                 number.draw( x + area.x + ( area.width - number.width() ) / 2, y + area.y + ( area.height - number.height() ) / 2, display );
             }
-            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 7 ), display, leftArrow.x, leftArrow.y ); // as the options sliders: 7 left, 3 right
+            // The arrows as the options sliders: pressed while held, disabled at their end of the range
+            // (Up_ 7 Released, 6 Pressed, 5 Disabled; Down_ 3, 2, 1).
+            const uint32_t leftLook = dest <= minimum ? 5 : eventHandler.isMouseLeftButtonPressedAndHeldInArea( leftArrow ) ? 6 : 7;
+            const uint32_t rightLook = dest >= maximum ? 1 : eventHandler.isMouseLeftButtonPressedAndHeldInArea( rightArrow ) ? 2 : 3;
+            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, leftLook ), display, leftArrow.x, leftArrow.y );
             for ( int32_t tx = track.x; tx < track.x + track.width; tx += 95 ) {
                 const engine4heroes::Sprite & piece = Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 0 );
                 engine4heroes::Blit( piece, 0, 0, display, tx, track.y, std::min( piece.width(), track.x + track.width - tx ), piece.height() );
             }
-            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 3 ), display, rightArrow.x, rightArrow.y );
+            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, rightLook ), display, rightArrow.x, rightArrow.y );
             engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 4 ), display, thumbX(), track.y + 2 );
             okayButton.draw( display );
             cancelButton.draw( display );
@@ -3169,6 +3178,7 @@ namespace Game
             return dest;
         }
         bool draggingThumb = false;
+        int32_t lastArrowHeld = 0;
         while ( eventHandler.HandleEvents( true, true ) ) {
             // The figures move on: only a box whose picture changed is redrawn.
             if ( paintBox ) {
@@ -3212,6 +3222,14 @@ namespace Game
                         dest = clamped;
                         changed = true;
                     }
+                }
+            }
+            {
+                // An arrow pressed or let go changes its look.
+                const int32_t arrowHeld = eventHandler.isMouseLeftButtonPressedAndHeldInArea( leftArrow ) ? 1 : eventHandler.isMouseLeftButtonPressedAndHeldInArea( rightArrow ) ? 2 : 0;
+                if ( arrowHeld != lastArrowHeld ) {
+                    lastArrowHeld = arrowHeld;
+                    changed = true;
                 }
             }
             changed |= okayButton.setReleaseIndex( eventHandler.isMouseCursorPosInArea( okayButton.area() ) ? 1 : 3 );

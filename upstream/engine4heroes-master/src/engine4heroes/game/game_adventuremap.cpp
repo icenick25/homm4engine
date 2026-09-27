@@ -2189,6 +2189,11 @@ namespace Game
                 Game::Town::newDay( object, owned ? &kingdom.materials[object.owner] : nullptr );
                 continue;
             }
+            if ( object.majorType == "creature_dwelling" ) {
+                if ( owned )
+                    Game::Town::dwellingNewDay( object );
+                continue;
+            }
             if ( object.majorType == "mine" ) {
                 const H4Map::MaterialSite site = H4Map::mineSite( object.name );
                 if ( owned && site.material >= 0 )
@@ -5080,6 +5085,98 @@ namespace Game
                 return true;
             }
 
+            if ( type == "creature_dwelling" ) {
+                // heroes4.exe FUN_0043CF10 / FUN_0043D8E0 (ADVENTURE_MAP.md 50): someone else's guarded
+                // dwelling asks to fight its guards; an unguarded one becomes the visitor's - only an
+                // army with a hero can claim it ("no_heroes") - then, with 14ths enough for one
+                // creature, the recruit dialog (FUN_0043DEE0) hires into the visiting army; else
+                // "Empty", or "no_room.dwelling" when the army has no slot for them.
+                // ❓ Not yet: an ally's dwelling ("refused_ally" - no alliances in the engine).
+                const int32_t creature = H4Map::dwellingCreature( object );
+                if ( creature < 0 )
+                    return true;
+                if ( object.dwellingPopulation < 0 )
+                    object.dwellingPopulation = 0;
+                std::string name = adventureObjectText( "creature_dwelling", object.minorType, "name" );
+                if ( name.empty() || object.minorType.empty() ) {
+                    // A dwelling rolled from a random one keeps only its model: the name from that.
+                    name = object.name.substr( object.name.find( '.' ) + 1 );
+                    for ( size_t i = 0; i < name.size(); ++i )
+                        if ( i == 0 || name[i - 1] == ' ' )
+                            name[i] = static_cast<char>( std::toupper( static_cast<unsigned char>( name[i] ) ) );
+                }
+                const std::string creatures = creatureName( creature, true );
+                // By value: the recruiting part runs later, after this visit returns.
+                const auto fill = [name, creatures, replaceToken]( std::string text ) {
+                    for ( const auto & [token, value] : { std::pair<const char *, std::string>{ "%creature_name", creatures }, { "%object_name", name }, { "%name", name } } )
+                        text = replaceToken( text, token, value );
+                    return text;
+                };
+                if ( object.owner != player && !object.guards.empty() ) {
+                    std::vector<std::string> stacks;
+                    for ( const auto & [guard, count] : object.guards )
+                        stacks.push_back( std::to_string( count ) + " " + creatureName( guard, count != 1 ) );
+                    const std::string text = replaceToken( fill( adventureObjectText( "creature_dwelling", "", "Guarded" ) ), "%creatures", joinList( stacks ) );
+                    std::cout << name << where << " (guarded): " << text << std::endl;
+                    visitDialogSound = AudioId::DIALOGUE_RECRUIT;
+                    visitDialog = [name, text]() {
+                        // ❓ Not yet: combat. Accepting the fight changes nothing until it exists.
+                        if ( Game::askAdventureQuestion( name, text ) )
+                            std::cout << "The fight for the " << name << " needs combat, which the engine does not have yet." << std::endl;
+                    };
+                    return true;
+                }
+                if ( object.owner != player ) {
+                    const bool withHero = std::any_of( army.begin(), army.end(), []( const ArmySlotInfo & slot ) { return slot.hero; } );
+                    if ( !withHero ) {
+                        const std::string text = fill( adventureObjectText( "creature_dwelling", "", "no_heroes" ) );
+                        std::cout << name << where << ": " << text << std::endl;
+                        visitDialogSound = AudioId::DIALOGUE_RECRUIT;
+                        visitDialog = [name, text]() { Game::showAdventureMessage( name, text, {} ); };
+                        return true;
+                    }
+                    object.owner = player; // its flag turns the visitor's colour
+                    refreshAfterVisit();
+                }
+                const size_t objectIndex = visited.object;
+                visitDialogSound = AudioId::DIALOGUE_RECRUIT;
+                visitDialog = [&map, &kingdom, &army, &drawArmyInfo, &refreshAfterVisit, name, fill, creature, objectIndex, player]() {
+                    H4Map::PlacedObject & dwelling = map.objects[objectIndex];
+                    const int32_t ready = dwelling.dwellingPopulation / 14;
+                    if ( ready <= 0 ) {
+                        Game::showAdventureMessage( name, fill( adventureObjectText( "creature_dwelling", "", "Empty" ) ), {} );
+                        return;
+                    }
+                    // A slot that takes them: the one already holding that creature, else an empty one
+                    // (FUN_0063FC50).
+                    ArmySlotInfo * slot = nullptr;
+                    for ( ArmySlotInfo & candidate : army )
+                        if ( !candidate.hero && !candidate.empty() && candidate.creature == creature )
+                            slot = &candidate;
+                    for ( ArmySlotInfo & candidate : army )
+                        if ( slot == nullptr && candidate.empty() )
+                            slot = &candidate;
+                    if ( slot == nullptr ) {
+                        Game::showAdventureMessage( name, fill( "Unfortunately, you have no room in your army to add %creature_name." ), {} ); // no_room.dwelling
+                        return;
+                    }
+                    // 🟡 The army's recruiting discount (FUN_00641CC0: skills, artifacts) is not in yet.
+                    const int32_t hired = Game::showRecruitDialog( creature, ready, kingdom.materials[player] );
+                    if ( hired <= 0 )
+                        return;
+                    dwelling.dwellingPopulation -= hired * 14;
+                    if ( slot->empty() )
+                        *slot = { false, creature, hired };
+                    else
+                        slot->count += hired;
+                    std::cout << "Recruited " << hired << " " << creatureName( creature, hired != 1 ) << " at the " << name << std::endl;
+                    refreshAfterVisit(); // the materials paid
+                    drawArmyInfo( true );
+                };
+                std::cout << name << where << ": " << object.dwellingPopulation / 14 << " " << creatures << " ready" << std::endl;
+                return true;
+            }
+
             if ( type == "vein" ) {
                 // heroes4.exe FUN_0079DCA0: the vein's "Initial" question; on Okay the cost (set by its
                 // constructor FUN_0079DA70 from the vein's material) is paid and the vein becomes that
@@ -6463,7 +6560,12 @@ namespace Game
             const H4Map::Hero * hero{ nullptr };
             Kingdom::HeroState * state{ nullptr };
         };
-        const auto showArmyScreen = [&]( const std::string & previewPath, ArmyMeeting * meeting = nullptr ) {
+        const auto showArmyScreen = [&]( const std::string & previewPath, ArmyMeeting * meeting = nullptr, std::array<ArmySlotInfo, 7> * upperRow = nullptr,
+                                         const int32_t firstSelected = -1 ) {
+            // `upperRow`: another row than the played army above (a town's garrison, with the army at its
+            // gate as `meeting`: heroes4.exe FUN_00538B70 opens the army screen on the two town rows with
+            // the slot clicked selected, `firstSelected` 0-13).
+            std::array<ArmySlotInfo, 7> & upperArmy = upperRow != nullptr ? *upperRow : army;
             const std::map<std::string, engine4heroes::Sprite> layout = layerByName( "layers.dialog.army.layout.h4d" );
             if ( layout.empty() )
                 return;
@@ -6554,17 +6656,17 @@ namespace Game
             if ( meeting != nullptr )
                 lower = *meeting->slots;
             // Every hero ring names its hero, so heroes keep who they are as they change rows.
-            for ( ArmySlotInfo & slot : army )
+            for ( ArmySlotInfo & slot : upperArmy )
                 if ( slot.hero && slot.heroIndex < 0 )
                     slot.heroIndex = slotHero( slot );
             if ( meeting != nullptr && meeting->hero != nullptr )
                 for ( ArmySlotInfo & slot : lower )
                     if ( slot.hero && slot.heroIndex < 0 )
                         slot.heroIndex = static_cast<int32_t>( meeting->hero - map.heroes.data() );
-            const auto slotAt = [&]( const int32_t i ) -> ArmySlotInfo & { return i < 7 ? army[static_cast<size_t>( i )] : lower[static_cast<size_t>( i - 7 )]; };
+            const auto slotAt = [&]( const int32_t i ) -> ArmySlotInfo & { return i < 7 ? upperArmy[static_cast<size_t>( i )] : lower[static_cast<size_t>( i - 7 )]; };
             // A ring's hero portrait.
             const auto ringHeroPortrait = [&]( const int32_t i ) { return &heroViewOf( slotAt( i ).heroIndex ).portrait52; };
-            int32_t selected = selectedArmySlot;
+            int32_t selected = firstSelected >= 0 ? firstSelected : selectedArmySlot;
             int32_t lifted = -1;
             // The rings in two rows on Double_Ring_Background, from the corner of creature_circles:
             // the upper row top_left, five tops, top_right; the lower row bottom_left, five bottoms,
@@ -6732,7 +6834,7 @@ namespace Game
                 engine4heroes::Copy( snapshot, display );
                 blitPart( "Background" );
                 const ArmySlotInfo & slot = slotAt( selected );
-                const HeroView & view = heroViewOf( slotAt( selected ).hero ? slotAt( selected ).heroIndex : slotHero( army[0] ) );
+                const HeroView & view = heroViewOf( slotAt( selected ).hero ? slotAt( selected ).heroIndex : slotHero( upperArmy[0] ) );
                 const Kingdom::HeroState * state = view.state;
                 std::map<std::string, std::string> values;
                 std::string name, classLine;
@@ -7052,8 +7154,8 @@ namespace Game
                 const auto hasHero = []( const std::array<ArmySlotInfo, 7> & row, const std::optional<int32_t> which ) {
                     return std::any_of( row.begin(), row.end(), [which]( const ArmySlotInfo & slot ) { return slot.hero && ( !which || slot.heroIndex == *which ); } );
                 };
-                if ( heroPlayed && hasHero( lower, static_cast<int32_t>( kingdom.activeHero ) ) && !hasHero( army, std::nullopt ) ) {
-                    std::swap( army, lower );
+                if ( heroPlayed && hasHero( lower, static_cast<int32_t>( kingdom.activeHero ) ) && !hasHero( upperArmy, std::nullopt ) ) {
+                    std::swap( upperArmy, lower );
                     selected = selected < 7 ? selected + 7 : selected - 7;
                 }
                 if ( rowEmpty( 7 ) )
@@ -7224,10 +7326,13 @@ namespace Game
             }
             if ( splitCursorShown )
                 Cursor::Get().SetThemes( Cursor::POINTER, true );
-            selectedArmySlot = selected < 7 ? selected : 0;
-            for ( size_t i = 0; i < army.size() && army[static_cast<size_t>( selectedArmySlot )].empty(); ++i )
-                if ( army[i].hero || ( playingArmy && !army[i].empty() ) )
-                    selectedArmySlot = static_cast<int32_t>( i );
+            // The adventure panel's selected slot follows the played army's screen, not a town's.
+            if ( upperRow == nullptr ) {
+                selectedArmySlot = selected < 7 ? selected : 0;
+                for ( size_t i = 0; i < upperArmy.size() && upperArmy[static_cast<size_t>( selectedArmySlot )].empty(); ++i )
+                    if ( upperArmy[i].hero || ( playingArmy && !upperArmy[i].empty() ) )
+                        selectedArmySlot = static_cast<int32_t>( i );
+            }
             engine4heroes::Copy( snapshot, display );
             display.render();
         };
@@ -7766,6 +7871,47 @@ namespace Game
                     found = portraits.emplace( index, heroPortrait52( heroKeyword( map.heroes[static_cast<size_t>( index )], map.gameSeed ) ) ).first;
                 return &found->second;
             };
+            // The second click on a selected town stack: the army screen on the garrison (upper row)
+            // and the army at the gate (lower row), heroes4.exe FUN_008B0E90 -> FUN_00538B70. With no
+            // room at the gate the lower row is scratch space: what is left there goes back up.
+            context.openArmyScreen = [&]( Game::TownArmy & garrison, Game::TownArmy * gateArmy, const int32_t row, const int32_t slot ) {
+                const auto toSlots = []( const Game::TownArmy & from ) {
+                    std::array<ArmySlotInfo, 7> slots{};
+                    for ( size_t i = 0; i < from.size(); ++i )
+                        if ( !from[i].empty() )
+                            slots[i] = { from[i].hero, from[i].hero ? -1 : from[i].creature, from[i].hero ? 0 : from[i].count, from[i].hero ? from[i].heroIndex : -1 };
+                    return slots;
+                };
+                const auto fromSlots = []( const std::array<ArmySlotInfo, 7> & from ) {
+                    Game::TownArmy army{};
+                    for ( size_t i = 0; i < from.size(); ++i )
+                        if ( !from[i].empty() )
+                            army[i] = { from[i].hero, from[i].hero ? -1 : from[i].creature, from[i].hero ? 0 : from[i].count, from[i].hero ? from[i].heroIndex : -1 };
+                    return army;
+                };
+                std::array<ArmySlotInfo, 7> upper = toSlots( garrison );
+                std::array<ArmySlotInfo, 7> lowerSlots = gateArmy != nullptr ? toSlots( *gateArmy ) : std::array<ArmySlotInfo, 7>{};
+                ArmyMeeting meeting{ &lowerSlots, nullptr, nullptr };
+                showArmyScreen( {}, &meeting, &upper, row * 7 + slot );
+                if ( gateArmy == nullptr ) {
+                    for ( ArmySlotInfo & stack : lowerSlots ) {
+                        if ( stack.empty() )
+                            continue;
+                        for ( const bool sameOnly : { true, false } )
+                            for ( ArmySlotInfo & place : upper )
+                                if ( !stack.empty() && ( sameOnly ? !stack.hero && !place.hero && place.creature == stack.creature && !place.empty() : place.empty() ) ) {
+                                    if ( place.empty() )
+                                        place = stack;
+                                    else
+                                        place.count += stack.count;
+                                    stack = {};
+                                }
+                    }
+                }
+                garrison = fromSlots( upper );
+                if ( gateArmy != nullptr )
+                    *gateArmy = fromSlots( lowerSlots );
+            };
             // The town screen's town list: the player's towns, as the adventure screen's list has
             // them, with the whole map fitted into the list's map window and each town's place on it.
             {
@@ -7869,7 +8015,7 @@ namespace Game
         // is opened by the rebuilt screen (kingdom.reopenTown).
         const auto openTowns = [&]( const Town & first, const bool playedAtGate ) -> std::optional<int32_t> {
             // The town screens play their own music; the map's track resumes after.
-            const AudioManager::MusicRestorer restoreMusic;
+            const AudioManager::MusicRestorer restoreMusic( 0, Game::townMusicCrossfadeMs );
             const Town * current = &first;
             bool atGate = playedAtGate;
             while ( true ) {
@@ -8473,8 +8619,12 @@ namespace Game
                 const engine4heroes::Rect thumb{ box.x - 4, thumbY, box.width + 8, 27 };
                 const engine4heroes::Point pointer = events.getMouseCursorPos();
                 size_t next = offset;
-                if ( !events.isMouseLeftButtonPressed() )
+                if ( !events.isMouseLeftButtonPressed() ) {
+                    // Letting go of the thumb is not a click on the track (it would move a page).
+                    if ( dragging )
+                        events.MouseClickLeft();
                     dragging = false;
+                }
                 else if ( !dragging && events.isMouseLeftButtonPressedInArea( thumb ) )
                     dragging = true;
                 if ( dragging ) {
@@ -8856,6 +9006,8 @@ namespace Game
             Game::assignTownNames( map );
             // Every town's starting buildings and creatures (TOWN_SCREEN.md 4a).
             Game::Town::initializeTowns( map );
+            // The creature dwellings' first week, and guards on the unowned ones (6 players: owners 0-5).
+            Game::Town::initializeDwellings( map, 6 );
             // Logged so a game (and a bug in it) can be replayed with --play-map <map> <seed>.
             std::cout << "Starting " << h4cPath.filename().string() << " with game seed " << map.gameSeed << std::endl;
             initializePatches( map );

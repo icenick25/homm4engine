@@ -630,6 +630,33 @@ namespace Game::Town
             initializeTown( town, lcg );
     }
 
+    void initializeDwellings( H4Map::MapData & map, const size_t players )
+    {
+        static constexpr std::array<int32_t, 5> guardValue{ 0, 0, 166, 750, 2000 }; // 0x00A4CC24, by creature level
+        for ( H4Map::PlacedObject & dwelling : map.objects ) {
+            if ( dwelling.majorType != "creature_dwelling" || dwelling.dwellingPopulation >= 0 )
+                continue;
+            const int32_t id = H4Map::dwellingCreature( dwelling );
+            const CreatureInfo * creature = creatureInfoById( id );
+            if ( creature == nullptr )
+                continue;
+            dwelling.dwellingPopulation = creature->growth * 14;
+            const int32_t level = AdvActor::creatureLevel( id );
+            const int32_t experience = AdvActor::creatureStrength( id );
+            if ( dwelling.owner < players || level < 0 || level >= static_cast<int32_t>( guardValue.size() ) || experience <= 0 || !dwelling.guards.empty() )
+                continue;
+            const int32_t count = ( guardValue[static_cast<size_t>( level )] + experience / 2 ) / experience;
+            if ( count > 0 )
+                dwelling.guards.emplace_back( static_cast<uint16_t>( id ), static_cast<uint16_t>( count ) );
+        }
+    }
+
+    void dwellingNewDay( H4Map::PlacedObject & dwelling )
+    {
+        if ( const CreatureInfo * creature = creatureInfoById( H4Map::dwellingCreature( dwelling ) ) )
+            dwelling.dwellingPopulation = std::max( 0, dwelling.dwellingPopulation ) + creature->growth;
+    }
+
     void initializeTown( H4Map::PlacedObject & town, uint32_t & lcg )
     {
         {

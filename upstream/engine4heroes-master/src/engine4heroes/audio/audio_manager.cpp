@@ -619,10 +619,18 @@ namespace AudioManager
         // Do nothing.
     }
 
+    MusicRestorer::MusicRestorer( const int fadeInMs, const int crossfadeMs )
+        : _music( lastRequestedMusicTrackId )
+        , _fadeInMs( fadeInMs )
+        , _crossfadeMs( crossfadeMs )
+    {
+        // Do nothing.
+    }
+
     MusicRestorer::~MusicRestorer()
     {
         // It is assumed that the previous track was looped and should be resumed
-        PlayMusicAsync( _music, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE );
+        PlayMusicAsync( _music, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE, _fadeInMs, _crossfadeMs );
     }
 
     MusicPause::MusicPause()

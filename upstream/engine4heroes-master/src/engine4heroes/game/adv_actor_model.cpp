@@ -800,7 +800,13 @@ namespace AdvActor
         const std::string keyword = creatureKeyword( creatureId );
         if ( keyword.empty() )
             return {};
-        const std::string resource = "combat_actor." + actorNameFixup( keyword ) + ".h4d";
-        return Assets::getRawResource( resource ).empty() ? std::string() : resource;
+        // The archive's own spelling first: the cerberus's combat figure is "combat_actor.cerberus"
+        // (only its adventure figure is "adv_actor.cerebus"), so the alias is only a fallback.
+        for ( const std::string & name : { keyword, actorNameFixup( keyword ) } ) {
+            const std::string resource = "combat_actor." + name + ".h4d";
+            if ( !Assets::getRawResource( resource ).empty() )
+                return resource;
+        }
+        return {};
     }
 }

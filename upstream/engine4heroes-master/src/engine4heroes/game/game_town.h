@@ -173,6 +173,17 @@ namespace Game::Town
     // The starting buildings (FUN_0089A870), for every town of the map; once per game, right after
     // the map is parsed and its random towns are resolved.
     void initializeTowns( H4Map::MapData & map );
+
+    // Every creature dwelling on the map (heroes4.exe t_creature_dwelling ctor FUN_0043C1F0 / FUN_0043C700):
+    // one week of its creature's growth ready (14 x growth, in 1/14ths); an unowned one (`players`: the
+    // number of players, owners from it up are nobody) of creature level 2-4 guarded by its own creature,
+    // (value + exp / 2) / exp of them for a value of 166 / 750 / 2000 (table 0x00A4CC24 by level; level 1:
+    // none) and exp the creature's experience value. Once per game, after initializeTowns.
+    void initializeDwellings( H4Map::MapData & map, size_t players );
+
+    // A day for an owned dwelling (FUN_0043CDB0): its creature's weekly growth more, in 1/14ths - half
+    // a week's growth a week. 🟡 An unowned one grows its guards instead (FUN_00640220), not done yet.
+    void dwellingNewDay( H4Map::PlacedObject & dwelling );
     // The same for one town object; `lcg` is the random sequence the one-dwelling pick draws from.
     void initializeTown( H4Map::PlacedObject & town, uint32_t & lcg );
 

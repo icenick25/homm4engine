@@ -36,6 +36,7 @@
 
 #include "audio.h"
 #include "audio_manager.h"
+#include "cursor.h"
 #include "game_assets.h"
 #include "game_mainmenu.h"
 #include "game_scrollmenu.h"
@@ -50,6 +51,25 @@
 
 namespace
 {
+    // A click on one of the town screen's buttons (a panel button, a building, a dwelling ring, a
+    // dialog's button) sounds the game's button click, "sound.miscellaneous.button", as the menus'
+    // buttons do. Without an area: a click anywhere (the building under the pointer).
+    bool clickSound( LocalEvent & events, const engine4heroes::Rect & area )
+    {
+        if ( !events.MouseClickLeft( area ) )
+            return false;
+        AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
+        return true;
+    }
+
+    bool clickSound( LocalEvent & events )
+    {
+        if ( !events.MouseClickLeft() )
+            return false;
+        AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
+        return true;
+    }
+
     // Same rule as the adventure screen's layout: half of a layout's images are not art but thin,
     // entirely black outlines marking the panel's hot areas, and the original never draws them
     // (UI.md, "region markers").
@@ -488,7 +508,7 @@ namespace
                 break;
             bool done = false;
             for ( const Button & b : view.layout.buttons ) {
-                if ( !events.MouseClickLeft( areaOf( b.area ) ) )
+                if ( !clickSound( events, areaOf( b.area ) ) )
                     continue;
                 if ( closes( b.name ) ) {
                     done = true;
@@ -508,7 +528,7 @@ namespace
                 if ( dialog != link.dialog )
                     continue;
                 for ( const Piece & piece : view.layout.pieces ) {
-                    if ( piece.name.rfind( link.piece, 0 ) == 0 && piece.name.find( "button" ) == std::string::npos && events.MouseClickLeft( areaOf( piece.rect() ) ) ) {
+                    if ( piece.name.rfind( link.piece, 0 ) == 0 && piece.name.find( "button" ) == std::string::npos && clickSound( events, areaOf( piece.rect() ) ) ) {
                         runDialog( faction, link.target );
                         break;
                     }
@@ -601,6 +621,10 @@ namespace
         std::array<int32_t, Game::Town::BUILDING_COUNT> building{};
         std::array<int32_t, Game::Town::BUILDING_COUNT> shadow{};
         std::array<std::optional<BuildingAnimation>, Game::Town::BUILDING_COUNT> animation{};
+        // The lit copies made so far (brightened), by the picture they light. Kept with the art: a cache
+        // that outlived it handed a reopened town the previous building's copy when a new picture
+        // landed at a freed one's address (the village hall shown lit over a new town hall).
+        mutable std::map<const engine4heroes::Sprite *, engine4heroes::Sprite> lit;
     };
 
     TownArt loadTownArt( const std::string & faction )
@@ -654,9 +678,9 @@ namespace
     // building button shows that copy while the pointer is over it (hover flag +0xFC, FUN_005A1200).
     // Measured on screenshots of heroes4.exe: x1.5-1.7 on the building, x1.0 around it.
     // 🟡 The exact formula (per channel x1.5, clamped) is inferred from the factor.
-    const engine4heroes::Sprite & brightened( const engine4heroes::Sprite & sprite )
+    const engine4heroes::Sprite & brightened( const TownArt & art, const engine4heroes::Sprite & sprite )
     {
-        static std::map<const engine4heroes::Sprite *, engine4heroes::Sprite> cache;
+        std::map<const engine4heroes::Sprite *, engine4heroes::Sprite> & cache = art.lit;
         auto found = cache.find( &sprite );
         if ( found != cache.end() )
             return found->second;
@@ -689,7 +713,7 @@ namespace
                 const engine4heroes::Sprite & still = art.pieces[static_cast<size_t>( index )].sprite;
                 const std::optional<BuildingAnimation> & animated = art.animation[static_cast<size_t>( b )];
                 if ( layer != &art.building || !animated ) {
-                    engine4heroes::Blit( lit ? brightened( still ) : still, output, still.x(), still.y() );
+                    engine4heroes::Blit( lit ? brightened( art, still ) : still, output, still.x(), still.y() );
                     continue;
                 }
                 const BuildingAnimation & animation = *animated;
@@ -697,14 +721,14 @@ namespace
                 // is image 1, so that frame does not stay behind them.
                 if ( animation.hasBase ) {
                     const engine4heroes::Sprite & base = animation.animation.images[1];
-                    engine4heroes::Blit( lit ? brightened( base ) : base, output, animation.origin.x + base.x(), animation.origin.y + base.y() );
+                    engine4heroes::Blit( lit ? brightened( art, base ) : base, output, animation.origin.x + base.x(), animation.origin.y + base.y() );
                 }
                 else
-                    engine4heroes::Blit( lit ? brightened( still ) : still, output, still.x(), still.y() );
+                    engine4heroes::Blit( lit ? brightened( art, still ) : still, output, still.x(), still.y() );
                 const int32_t image = animation.animation.frames[animationFrame( animation, elapsedMs )];
                 if ( image >= 0 && static_cast<size_t>( image ) < animation.animation.images.size() ) {
                     const engine4heroes::Sprite & overlay = animation.animation.images[static_cast<size_t>( image )];
-                    engine4heroes::Blit( lit ? brightened( overlay ) : overlay, output, animation.origin.x + overlay.x(), animation.origin.y + overlay.y() );
+                    engine4heroes::Blit( lit ? brightened( art, overlay ) : overlay, output, animation.origin.x + overlay.x(), animation.origin.y + overlay.y() );
                 }
             }
         }
@@ -911,10 +935,12 @@ namespace
                 break;
             const Button * buy = canBuy ? view.layout.button( "buy_button" ) : nullptr;
             const Button * cancel = view.layout.button( "cancel_button" );
-            if ( cancel != nullptr && events.MouseClickLeft( areaOf( cancel->area ) ) )
+            if ( cancel != nullptr && clickSound( events, areaOf( cancel->area ) ) )
                 break;
-            if ( canBuy && ( ( buy != nullptr && events.MouseClickLeft( areaOf( buy->area ) ) ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) ) {
+            if ( canBuy && ( ( buy != nullptr && clickSound( events, areaOf( buy->area ) ) ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) ) {
                 Game::Town::buy( *context.town, building, *context.materials );
+                // The building goes up with the town's building sound (sound.miscellaneous.town_build).
+                AudioManager::PlaySound( AudioId::MISCELLANEOUS_TOWN_BUILD );
                 bought = true;
                 break;
             }
@@ -1067,15 +1093,20 @@ namespace
             const engine4heroes::Rect t = track();
             return t.x + ( maximum > minimum ? ( value - minimum ) * ( t.width - 28 ) / ( maximum - minimum ) : 0 );
         }
-        void draw( engine4heroes::Image & output ) const
+        // The arrows' looks (horizontal_scroll: Up_ 7 Released, 6 Pressed, 5 Disabled; Down_ 3, 2, 1):
+        // pressed while held (`events`), disabled at their end of the range, else resting.
+        void draw( engine4heroes::Image & output, const LocalEvent * events = nullptr ) const
         {
             const engine4heroes::Rect t = track();
-            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 7 ), output, bar.x, bar.y );
+            const auto held = [events]( const engine4heroes::Rect & area ) { return events != nullptr && events->isMouseLeftButtonPressedAndHeldInArea( area ); };
+            const uint32_t leftLook = value <= minimum ? 5 : held( leftArrow() ) ? 6 : 7;
+            const uint32_t rightLook = value >= maximum ? 1 : held( rightArrow() ) ? 2 : 3;
+            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, leftLook ), output, bar.x, bar.y );
             for ( int32_t tx = t.x; tx < t.x + t.width; tx += 95 ) {
                 const engine4heroes::Sprite & piece = Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 0 );
                 engine4heroes::Blit( piece, 0, 0, output, tx, t.y, std::min( piece.width(), t.x + t.width - tx ), piece.height() );
             }
-            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 3 ), output, rightArrow().x, rightArrow().y );
+            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, rightLook ), output, rightArrow().x, rightArrow().y );
             engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 4 ), output, thumbX(), t.y + 2 );
         }
         // True when the value changed.
@@ -1191,14 +1222,85 @@ namespace
                              engine4heroes::FontColor::GRAY, output );
             }
         }
-        slider.draw( output );
+        slider.draw( output, events );
+    }
+
+    // The recruit dialog itself (t_recruit_dialog, FUN_007F5B00): `creature`, `availableCount` of
+    // them ready, the slider from 0 to `maximum` (starting there, FUN_007FA510), `unit` a creature's
+    // cost against `owned`. Returns how many the player chose to buy (0 for Cancel); buys nothing.
+    int32_t runRecruitCount( const Game::Town::CreatureInfo & creature, const int32_t availableCount, const int32_t maximum, const Game::Town::Materials & unit,
+                             const Game::Town::Materials & owned )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        DialogView view;
+        if ( !prepareDialog( view, "", "recruit", display.width(), display.height() ) )
+            return 0;
+        Slider slider;
+        if ( const Piece * bar = findPiece( view.layout.pieces, "scrollbar" ) )
+            slider.bar = { bar->sprite.x() + view.offsetX, bar->sprite.y() + view.offsetY, bar->sprite.width(), bar->sprite.height() };
+        slider.maximum = std::max( 0, maximum );
+        slider.value = slider.maximum; // FUN_007FA510: the count starts at the most there can be
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const Game::CreatureBoxPainter preview = Game::creaturePreviewPainter( creature.id );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawRecruitDialog( display, view, creature, availableCount, slider.value, unit, owned, slider, &events, &preview );
+            display.render();
+        };
+        redraw();
+        const auto areaOf = [&view]( const Button & b ) {
+            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        };
+        std::optional<engine4heroes::Rect> creatureBox;
+        if ( const Piece * box = findPiece( view.layout.pieces, "creature_box" ) )
+            creatureBox = engine4heroes::Rect{ box->sprite.x() + view.offsetX, box->sprite.y() + view.offsetY, box->sprite.width(), box->sprite.height() };
+        int32_t chosen = 0;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        int32_t lastArrowHeld = 0;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
+                break;
+            // The figures move on: only the box is repainted when their picture changed.
+            if ( creatureBox && preview && preview( 0, *creatureBox, false ) )
+                display.render( *creatureBox );
+            const Button * buy = view.layout.button( "buy_button" );
+            const Button * cancel = view.layout.button( "cancel_button" );
+            if ( cancel != nullptr && clickSound( events, areaOf( *cancel ) ) )
+                break;
+            // Buy works only with something to hire (FUN_007FAE00 enables it for count >= 1).
+            if ( ( ( buy != nullptr && clickSound( events, areaOf( *buy ) ) ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) && slider.value > 0 ) {
+                chosen = slider.value;
+                break;
+            }
+            bool changed = slider.handle( events );
+            // An arrow pressed or let go changes its look.
+            const int32_t arrowHeld = events.isMouseLeftButtonPressedAndHeldInArea( slider.leftArrow() ) ? 1 : events.isMouseLeftButtonPressedAndHeldInArea( slider.rightArrow() ) ? 2 : 0;
+            if ( arrowHeld != lastArrowHeld ) {
+                lastArrowHeld = arrowHeld;
+                changed = true;
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const Button & b : view.layout.buttons )
+                if ( events.isMouseCursorPosInArea( areaOf( b ) ) )
+                    hover = b.area;
+            if ( !( hover == lastHover ) ) {
+                lastHover = hover;
+                changed = true;
+            }
+            if ( changed )
+                redraw();
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return chosen;
     }
 
     // Returns how many were hired.
     int32_t runRecruitDialog( const std::string & faction, const PurchaseContext & context, const int32_t building )
     {
-        auto & display = engine4heroes::Display::instance();
-        auto & events = LocalEvent::Get();
         if ( context.town == nullptr || context.materials == nullptr )
             return 0;
         const int32_t factionIndex = Game::Town::factionIndex( faction );
@@ -1214,64 +1316,9 @@ namespace
             Game::showAdventureMessage( "", replaceToken( "There is no room in your garrison to hire %creatures.", "%creatures", creature->plural ), {} ); // no_room.town
             return 0;
         }
-        DialogView view;
-        if ( !prepareDialog( view, faction, "recruit", display.width(), display.height() ) )
-            return 0;
-        const Game::Town::Materials unit = Game::Town::unitCost( *creature );
-        Slider slider;
-        if ( const Piece * bar = findPiece( view.layout.pieces, "scrollbar" ) )
-            slider.bar = { bar->sprite.x() + view.offsetX, bar->sprite.y() + view.offsetY, bar->sprite.width(), bar->sprite.height() };
-        slider.maximum = Game::Town::maxRecruit( *context.town, building, *context.materials );
-        slider.value = slider.maximum; // FUN_007FA510: the count starts at the most there can be
-
-        engine4heroes::Image under;
-        engine4heroes::Copy( display, under );
-        const Game::CreatureBoxPainter preview = Game::creaturePreviewPainter( creature->id );
-        const auto redraw = [&]() {
-            engine4heroes::Copy( under, display );
-            drawRecruitDialog( display, view, *creature, Game::Town::available( *context.town, building ), slider.value, unit, *context.materials, slider, &events,
-                               &preview );
-            display.render();
-        };
-        redraw();
-        const auto areaOf = [&view]( const Button & b ) {
-            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
-        };
-        std::optional<engine4heroes::Rect> creatureBox;
-        if ( const Piece * box = findPiece( view.layout.pieces, "creature_box" ) )
-            creatureBox = engine4heroes::Rect{ box->sprite.x() + view.offsetX, box->sprite.y() + view.offsetY, box->sprite.width(), box->sprite.height() };
-        int32_t hired = 0;
-        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
-        while ( events.HandleEvents( true, true ) ) {
-            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
-                break;
-            // The figures move on: only the box is repainted when their picture changed.
-            if ( creatureBox && preview && preview( 0, *creatureBox, false ) )
-                display.render( *creatureBox );
-            const Button * buy = view.layout.button( "buy_button" );
-            const Button * cancel = view.layout.button( "cancel_button" );
-            if ( cancel != nullptr && events.MouseClickLeft( areaOf( *cancel ) ) )
-                break;
-            // Buy works only with something to hire (FUN_007FAE00 enables it for count >= 1).
-            if ( ( ( buy != nullptr && events.MouseClickLeft( areaOf( *buy ) ) ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) && slider.value > 0 ) {
-                hired = Game::Town::recruit( *context.town, building, slider.value, *context.materials );
-                break;
-            }
-            bool changed = slider.handle( events );
-            engine4heroes::Rect hover{ -1, -1, 0, 0 };
-            for ( const Button & b : view.layout.buttons )
-                if ( events.isMouseCursorPosInArea( areaOf( b ) ) )
-                    hover = b.area;
-            if ( !( hover == lastHover ) ) {
-                lastHover = hover;
-                changed = true;
-            }
-            if ( changed )
-                redraw();
-        }
-        engine4heroes::Copy( under, display );
-        display.render();
-        return hired;
+        const int32_t count = runRecruitCount( *creature, Game::Town::available( *context.town, building ), Game::Town::maxRecruit( *context.town, building, *context.materials ),
+                                               Game::Town::unitCost( *creature ), *context.materials );
+        return count > 0 ? Game::Town::recruit( *context.town, building, count, *context.materials ) : 0;
     }
 
     // The castle window (heroes4.exe t_castle_window, FUN_005C1A90; TOWN_SCREEN.md 4g). Every card
@@ -1476,10 +1523,10 @@ namespace
                         if ( previews[c]( 0, *box, false ) )
                             display.render( *box );
             const Button * close = view.layout.button( "castle_close_button" );
-            if ( close != nullptr && events.MouseClickLeft( areaOf( close->area ) ) )
+            if ( close != nullptr && clickSound( events, areaOf( close->area ) ) )
                 break;
             const Button * purchaseAll = view.layout.button( "purchase_all_button" );
-            if ( purchaseAll != nullptr && events.MouseClickLeft( areaOf( purchaseAll->area ) ) ) {
+            if ( purchaseAll != nullptr && clickSound( events, areaOf( purchaseAll->area ) ) ) {
                 if ( !context.viewerOwns ) {
                     Game::showAdventureMessage( "", "You can only buy creatures in your own towns.", {} ); // town.buy_creatures_not_owner
                     redraw();
@@ -1516,7 +1563,7 @@ namespace
             if ( templateCard != nullptr ) {
                 for ( const CastleCard & card : cards ) {
                     const engine4heroes::Rect r = templateCard->rect();
-                    if ( card.building >= 0 && events.MouseClickLeft( areaOf( { r.x + card.offset.x, r.y + card.offset.y, r.width, r.height } ) ) ) {
+                    if ( card.building >= 0 && clickSound( events, areaOf( { r.x + card.offset.x, r.y + card.offset.y, r.width, r.height } ) ) ) {
                         runRecruitDialog( faction, context, card.building );
                         opened = true;
                         break;
@@ -1569,28 +1616,35 @@ namespace
         const int32_t dx = portrait.x - marker->sprite.x(), dy = portrait.y - marker->sprite.y();
         engine4heroes::Blit( inset->sprite, output, inset->sprite.x() + dx, inset->sprite.y() + dy );
         if ( insetText != nullptr ) {
-            // As the adventure strip's counts (dark, 1 px up).
+            // Dark, 3 px above the centre of inset_text: the adventure strip's 1 px, and 2 px more the user
+            // asked for on the town panel (2026-09-27).
             const engine4heroes::Text text{ std::to_string( count ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
             text.draw( insetText->sprite.x() + dx + ( insetText->sprite.width() - text.width() ) / 2,
-                       insetText->sprite.y() + dy + ( insetText->sprite.height() - text.height() ) / 2 - 1, output );
+                       insetText->sprite.y() + dy + ( insetText->sprite.height() - text.height() ) / 2 - 3, output );
         }
     }
 
     // Where each of a row's seven portraits goes, and the row's ring art drawn.
-    std::array<engine4heroes::Rect, 7> drawRingRow( engine4heroes::Image & output, const int32_t style, const engine4heroes::Point & origin, const bool drawArt )
+    std::array<engine4heroes::Rect, 7> drawRingRow( engine4heroes::Image & output, const int32_t style, const engine4heroes::Point & origin, const bool drawArt,
+                                                    const int32_t highlighted = -1 )
     {
-        static constexpr std::array<std::array<const char *, 3>, 2> names{ { { "top_left", "top", "top_right" }, { "bottom_left", "bottom", "bottom_right" } } };
+        // Style 0 one row (left, middle x5, right), 1 the top row, 2 the bottom row (FUN_006439C0's
+        // table at 0x00984B50). The selected slot shows its piece's "_highlight" look (FUN_00645960).
+        static constexpr std::array<std::array<const char *, 3>, 3> names{
+            { { "left", "middle", "right" }, { "top_left", "top", "top_right" }, { "bottom_left", "bottom", "bottom_right" } } };
         const RingArt & art = townRingArt();
         const Piece * marker = art.find( "portrait" );
         std::array<engine4heroes::Rect, 7> portraits{};
         int32_t x = origin.x;
         for ( size_t i = 0; i < 7; ++i ) {
-            const char * name = names[static_cast<size_t>( style - 1 )][i == 0 ? 0 : i == 6 ? 2 : 1];
+            const std::string name = names[static_cast<size_t>( style )][i == 0 ? 0 : i == 6 ? 2 : 1];
             const Piece * piece = art.find( name );
             if ( piece == nullptr || marker == nullptr )
                 return portraits;
-            if ( drawArt )
-                engine4heroes::Blit( piece->sprite, output, x, origin.y );
+            if ( drawArt ) {
+                const Piece * lit = static_cast<int32_t>( i ) == highlighted ? art.find( name + "_highlight" ) : nullptr;
+                engine4heroes::Blit( ( lit != nullptr ? lit : piece )->sprite, output, x, origin.y );
+            }
             portraits[i] = { x + marker->sprite.x() - piece->sprite.x(), origin.y + marker->sprite.y() - piece->sprite.y(), marker->sprite.width(),
                              marker->sprite.height() };
             x += piece->sprite.width();
@@ -1598,23 +1652,22 @@ namespace
         return portraits;
     }
 
-    // The rows' origins inside "army_display": centred across it, the garrison at its top and the
-    // visitors' at its bottom. 🟡 heroes4.exe places the two creature-array windows from the town
-    // layout; where exactly is not traced.
-    std::array<engine4heroes::Point, 2> armyRowOrigins( const Layout & panel )
+    // The rows' origins (heroes4.exe FUN_008B0210, TOWN_SCREEN.md 4h): with an army at the gate, the
+    // garrison (style 1) at army_display's top left and the visitors (style 2) one window height
+    // below it (FUN_00644CB0: the top pieces' 72); without one, the garrison alone (style 0) at
+    // army_display's left, centred in its height. `single`: the one-row panel.
+    std::array<engine4heroes::Point, 2> armyRowOrigins( const Layout & panel, const bool single )
     {
         const Piece * display = panel.find( "army_display" );
         const RingArt & art = townRingArt();
-        int32_t width = 0;
-        for ( size_t i = 0; i < 7; ++i )
-            if ( const Piece * piece = art.find( i == 0 ? "top_left" : i == 6 ? "top_right" : "top" ) )
-                width += piece->sprite.width();
-        const Piece * bottom = art.find( "bottom" );
-        if ( display == nullptr || bottom == nullptr )
+        const Piece * top = art.find( "top_left" );
+        const Piece * left = art.find( "left" );
+        if ( display == nullptr || top == nullptr || left == nullptr )
             return { engine4heroes::Point{ -1000, -1000 }, engine4heroes::Point{ -1000, -1000 } };
         const engine4heroes::Rect r = display->rect();
-        const int32_t x = r.x + ( r.width - width ) / 2;
-        return { engine4heroes::Point{ x, r.y }, engine4heroes::Point{ x, r.y + r.height - bottom->sprite.height() } };
+        if ( single )
+            return { engine4heroes::Point{ r.x, r.y + ( r.height - left->sprite.height() ) / 2 }, engine4heroes::Point{ -1000, -1000 } };
+        return { engine4heroes::Point{ r.x, r.y }, engine4heroes::Point{ r.x, r.y + top->sprite.height() } };
     }
 
     // The dwelling rings' areas, in the order builtDwellings lists the dwellings.
@@ -1739,10 +1792,13 @@ namespace
         return true;
     }
 
-    // Where the army rows' portraits are (garrison row 0, visitors row 1).
-    std::array<std::array<engine4heroes::Rect, 7>, 2> armyPortraits( engine4heroes::Image & scratch, const Layout & panel )
+    // Where the army rows' portraits are (garrison row 0, visitors row 1; `single`: the garrison alone,
+    // row 1 all empty rectangles).
+    std::array<std::array<engine4heroes::Rect, 7>, 2> armyPortraits( engine4heroes::Image & scratch, const Layout & panel, const bool single )
     {
-        const std::array<engine4heroes::Point, 2> origins = armyRowOrigins( panel );
+        const std::array<engine4heroes::Point, 2> origins = armyRowOrigins( panel, single );
+        if ( single )
+            return { drawRingRow( scratch, 0, origins[0], false ), std::array<engine4heroes::Rect, 7>{} };
         return { drawRingRow( scratch, 1, origins[0], false ), drawRingRow( scratch, 2, origins[1], false ) };
     }
 
@@ -1759,14 +1815,18 @@ namespace
                 engine4heroes::Blit( piece->sprite, output, piece->sprite.x() + dx, piece->sprite.y() + dy );
     }
 
-    // What the army rows show: the visiting army (or none), its hero's portrait, and a slot left
-    // empty because its stack is being dragged (row, slot; -1 for none).
+    // What the army rows show: the visiting army (or none: the one-row panel), its hero's portrait, a
+    // slot left empty because its stack is being dragged, the selected slot (row, slot; -1 for none)
+    // and whether split mode is on.
     struct ArmyRows
     {
         const Game::TownArmy * visitors{ nullptr };
         const std::function<const engine4heroes::Sprite *( int32_t )> * heroPortrait{ nullptr };
         int32_t draggedRow{ -1 };
         int32_t draggedSlot{ -1 };
+        int32_t selectedRow{ -1 };
+        int32_t selectedSlot{ -1 };
+        bool splitMode{ false };
     };
 
     // The red ring round a stack being dragged to another slot: the ring art's "drag_border"
@@ -1800,7 +1860,7 @@ namespace
     // the ring beneath, and the original shows it on top (the garrison's counts over the visiting
     // army's portraits, each dwelling row's over the next).
     void drawTownCreatures( engine4heroes::Image & output, const Layout & panel, const std::string & faction, const H4Map::PlacedObject & town,
-                            const ArmyRows & rows = {} )
+                            const ArmyRows & rows = {}, const LocalEvent * events = nullptr )
     {
         const int32_t factionIndex = Game::Town::factionIndex( faction );
         const std::vector<std::pair<engine4heroes::Rect, int32_t>> dwellings = dwellingRings( panel, town );
@@ -1810,10 +1870,13 @@ namespace
                 engine4heroes::Blit( *picture, output, area.x + ( area.width - picture->width() ) / 2, area.y + ( area.height - picture->height() ) / 2 );
             drawCountInset( output, { area.x, area.y }, Game::Town::available( town, building ) );
         }
-        const std::array<engine4heroes::Point, 2> origins = armyRowOrigins( panel );
+        // Without an army at the gate (no room for one) the garrison is the one-row panel.
+        const bool single = rows.visitors == nullptr;
+        const std::array<engine4heroes::Point, 2> origins = armyRowOrigins( panel, single );
         // The visitors' row first: the garrison's rings overlap it from above.
-        const std::array<engine4heroes::Rect, 7> visitors = drawRingRow( output, 2, origins[1], true );
-        const std::array<engine4heroes::Rect, 7> garrison = drawRingRow( output, 1, origins[0], true );
+        const std::array<engine4heroes::Rect, 7> visitors
+            = single ? std::array<engine4heroes::Rect, 7>{} : drawRingRow( output, 2, origins[1], true, rows.selectedRow == 1 ? rows.selectedSlot : -1 );
+        const std::array<engine4heroes::Rect, 7> garrison = drawRingRow( output, single ? 0 : 1, origins[0], true, rows.selectedRow == 0 ? rows.selectedSlot : -1 );
         if ( rows.visitors != nullptr )
             for ( size_t i = 0; i < visitors.size(); ++i )
                 if ( !( *rows.visitors )[i].empty() && !( rows.draggedRow == 1 && rows.draggedSlot == static_cast<int32_t>( i ) ) )
@@ -1822,6 +1885,20 @@ namespace
         for ( size_t i = 0; i < garrison.size(); ++i )
             if ( !garrisonStacks[i].empty() && !( rows.draggedRow == 0 && rows.draggedSlot == static_cast<int32_t>( i ) ) )
                 drawStack( output, garrisonStacks[i], garrison[i], rows.heroPortrait );
+        // The split button beside the rows (FUN_008B0210): "button.split" at the split_button marker
+        // with two rows, "button.split_single" at single_split_button with one. A toggle: pressed
+        // while split mode is on.
+        static const std::vector<Piece> splitArt = loadPieces( "layers.button.split.h4d" );
+        static const std::vector<Piece> splitSingleArt = loadPieces( "layers.button.split_single.h4d" );
+        if ( const Button * marker = panel.button( single ? "single_split_button" : "split_button" ) ) {
+            const bool hovered = events != nullptr && events->isMouseCursorPosInArea( marker->area );
+            const std::vector<Piece> & art = single ? splitSingleArt : splitArt;
+            const Piece * look = findPiece( art, rows.splitMode ? "pressed" : hovered ? "highlighted" : "released" );
+            if ( look == nullptr )
+                look = findPiece( art, "released" );
+            if ( look != nullptr )
+                engine4heroes::Blit( look->sprite, output, marker->area.x + look->sprite.x(), marker->area.y + look->sprite.y() );
+        }
     }
 
     // Returns the building bought, or -1.
@@ -1860,7 +1937,7 @@ namespace
             if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) )
                 break;
             const Button * ok = view.layout.button( "ok_button" );
-            if ( ok != nullptr && events.MouseClickLeft( engine4heroes::Rect{ ok->area.x + view.offsetX, ok->area.y + view.offsetY, ok->area.width, ok->area.height } ) )
+            if ( ok != nullptr && clickSound( events, engine4heroes::Rect{ ok->area.x + view.offsetX, ok->area.y + view.offsetY, ok->area.width, ok->area.height } ) )
                 break;
             const std::array<BuyCell, Game::Town::BUY_CELLS> shown = cells();
             bool handled = false;
@@ -1869,7 +1946,7 @@ namespace
                 if ( cell.building < 0 )
                     continue;
                 const engine4heroes::Rect area = cellArea( c );
-                if ( events.MouseClickLeft( area ) ) {
+                if ( clickSound( events, area ) ) {
                     handled = true;
                     if ( runBuildingDetail( faction, context, cell.building ) )
                         bought = cell.building;
@@ -2084,12 +2161,17 @@ namespace Game
         }
 
         // The layers.control.vertical_scroll bar in `box`: Up (50 px), the tiled track, Down (56 px)
-        // and the thumb placed by `offset` of `maximum`.
-        void drawTownListScrollbar( engine4heroes::Image & output, const engine4heroes::Rect & box, const size_t offset, const size_t maximum )
+        // and the thumb placed by `offset` of `maximum`. An arrow held down (`events`) shows its Pressed
+        // look (the art has no hover or disabled look).
+        void drawTownListScrollbar( engine4heroes::Image & output, const engine4heroes::Rect & box, const size_t offset, const size_t maximum,
+                                    const LocalEvent * events = nullptr )
         {
             static const std::vector<Piece> art = loadPieces( "layers.control.vertical_scroll.h4d" );
-            const Piece * up = findPiece( art, "up_released" );
-            const Piece * down = findPiece( art, "down_released" );
+            const auto held = [&]( const int32_t top, const int32_t height ) {
+                return events != nullptr && events->isMouseLeftButtonPressedAndHeldInArea( { box.x, top, box.width, height } );
+            };
+            const Piece * up = findPiece( art, held( box.y, 50 ) ? "up_pressed" : "up_released" );
+            const Piece * down = findPiece( art, held( box.y + box.height - 56, 56 ) ? "down_pressed" : "down_released" );
             const Piece * track = findPiece( art, "background" );
             const Piece * thumb = findPiece( art, "thumb" );
             if ( up == nullptr || down == nullptr || track == nullptr || thumb == nullptr || box.height <= up->sprite.height() + down->sprite.height() )
@@ -2112,7 +2194,7 @@ namespace Game
             size_t offset{ 0 };
         };
 
-        void drawTownList( engine4heroes::Image & output, const Layout & panel, const TownListView & list )
+        void drawTownList( engine4heroes::Image & output, const Layout & panel, const TownListView & list, const LocalEvent * events = nullptr )
         {
             const TownListArt & art = townListArt();
             const std::vector<engine4heroes::Rect> rows = townListRows( panel );
@@ -2147,7 +2229,7 @@ namespace Game
             const size_t maximum = entries.size() > rows.size() ? entries.size() - rows.size() : 0;
             if ( maximum > 0 )
                 if ( const Piece * bar = panel.find( "scrollbar" ) )
-                    drawTownListScrollbar( output, bar->rect(), list.offset, maximum );
+                    drawTownListScrollbar( output, bar->rect(), list.offset, maximum, events );
         }
 
         // The backdrop, then the panel's art and buttons (in their resting look unless `events`
@@ -2185,11 +2267,13 @@ namespace Game
                                                                                          "sulfur_number", "mercury_number", "gems_number" };
                 for ( size_t m = 0; m < numbers.size(); ++m )
                     if ( const Piece * tag = panel.find( numbers[m] ) )
-                        drawCentred( withCommas( ( *materials )[m] ), tag->rect(), engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, output );
+                        // 2 px above the tag's centre (user request, 2026-09-27).
+                        drawCentred( withCommas( ( *materials )[m] ), { tag->rect().x, tag->rect().y - 2, tag->rect().width, tag->rect().height },
+                                     engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, output );
             }
             if ( town != nullptr )
-                drawTownCreatures( output, panel, faction, *town, rows );
-            drawTownList( output, panel, list );
+                drawTownCreatures( output, panel, faction, *town, rows, events );
+            drawTownList( output, panel, list, events );
 
             if ( const Piece * title = panel.find( "town_name" ) ) {
                 // Dark writing on the parchment scroll, like every other scroll's text.
@@ -2229,8 +2313,26 @@ namespace Game
             if ( const char * colon = std::strchr( hover, ':' ) )
                 frame = static_cast<size_t>( std::atoi( colon + 1 ) );
         }
-        drawTownScreen( output, loadTownLayout( output.width() ), faction, terrain, name, nullptr, &art, Town::visibleBuildings( town.townBuilt ), &town, {}, {},
-                        &materials, hovered, static_cast<int64_t>( frame ) * 100 );
+        // ENGINE4HEROES_SHOT_VISITORS set: an army at the gate too (the two-row panel, a stack of the
+        // garrison's creature in its third slot) and the garrison's first stack selected.
+        Layout panel = loadTownLayout( output.width() );
+        // As the screen: no governor's ring yet.
+        panel.art.erase( std::remove_if( panel.art.begin(), panel.art.end(),
+                                         [&panel]( const size_t i ) { return panel.pieces[i].name == "lord_border" || panel.pieces[i].name == "lord_portrait"; } ),
+                         panel.art.end() );
+        TownArmy visitors{};
+        ArmyRows rows;
+        if ( std::getenv( "ENGINE4HEROES_SHOT_VISITORS" ) != nullptr ) {
+            const TownArmy garrison = garrisonArmy( town );
+            visitors[2] = garrison[0].empty() ? TownArmySlot{} : TownArmySlot{ false, garrison[0].creature, 9, -1 };
+            rows.visitors = &visitors;
+            rows.selectedRow = garrison[0].empty() ? -1 : 0;
+            rows.selectedSlot = 0;
+            panel.art.erase( std::remove_if( panel.art.begin(), panel.art.end(), [&panel]( const size_t i ) { return panel.pieces[i].name == "single_border"; } ),
+                             panel.art.end() );
+        }
+        drawTownScreen( output, panel, faction, terrain, name, nullptr, &art, Town::visibleBuildings( town.townBuilt ), &town, rows, {}, &materials, hovered,
+                        static_cast<int64_t>( frame ) * 100 );
     }
 
     void renderBuyBuildingDialog( engine4heroes::Image & output, const std::string & faction, const uint64_t built,
@@ -2455,16 +2557,50 @@ namespace Game
         return true;
     }
 
+    int32_t showRecruitDialog( const int32_t creatureId, const int32_t available, std::array<int32_t, H4Map::MATERIAL_COUNT> & owned, const int32_t discount )
+    {
+        const Town::CreatureInfo * creature = Town::creatureInfoById( creatureId );
+        if ( creature == nullptr || available <= 0 )
+            return 0;
+        // The most the materials pay for, of those ready.
+        const Town::Materials unit = Town::unitCost( *creature, discount );
+        int32_t most = available;
+        for ( size_t m = 0; m < unit.size(); ++m )
+            if ( unit[m] > 0 )
+                most = std::min( most, owned[m] / unit[m] );
+        const int32_t count = runRecruitCount( *creature, available, most, unit, owned );
+        if ( count <= 0 )
+            return 0;
+        // FUN_0043DEE0: the cost of one times the number bought (FUN_007E3DA0).
+        for ( size_t m = 0; m < unit.size(); ++m )
+            owned[m] -= unit[m] * count;
+        return count;
+    }
+
     int32_t showTownScreen( const std::string & faction, const std::string & terrain, const std::string & name, const TownContext & context )
     {
         auto & display = engine4heroes::Display::instance();
         auto & events = LocalEvent::Get();
-        const Layout panel = loadTownLayout( display.width() );
+        // The one-row panel's border (single_border) is only there without an army at the gate
+        // (FUN_008B0210 creates it then). The governor's ring (lord_border, lord_portrait: Choose Governor)
+        // is left out for now - deliberately, until governors are in (user decision, 2026-09-27).
+        const Layout panel = [&]() {
+            Layout loaded = loadTownLayout( display.width() );
+            loaded.art.erase( std::remove_if( loaded.art.begin(), loaded.art.end(),
+                                              [&]( const size_t i ) {
+                                                  const std::string & piece = loaded.pieces[i].name;
+                                                  return ( piece == "single_border" && context.visitors != nullptr ) || piece == "lord_border" || piece == "lord_portrait";
+                                              } ),
+                              loaded.art.end() );
+            loaded.buttons.erase( std::remove_if( loaded.buttons.begin(), loaded.buttons.end(), []( const Button & b ) { return b.name.rfind( "lord_", 0 ) == 0; } ),
+                                  loaded.buttons.end() );
+            return loaded;
+        }();
         const TownArt art = loadTownArt( faction );
         const int32_t factionIndex = Town::factionIndex( faction );
         // The faction's town music plays while the screen is open (the caller brings the map's back).
         if ( factionIndex >= 0 )
-            AudioManager::PlayMusicAsync( AudioId::TOWN_LIFE + factionIndex, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE );
+            AudioManager::PlayMusicAsync( AudioId::TOWN_LIFE + factionIndex, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE, 0, townMusicCrossfadeMs );
 
         // Without a town from the map (the main menu's test buttons): a sandbox town of the
         // player's own with its starting buildings (a fort, as most maps give) and plenty to spend.
@@ -2486,14 +2622,44 @@ namespace Game
         }
         const auto visible = [&purchase]() { return Town::visibleBuildings( purchase.town->townBuilt ); };
 
-        // The two army rows (TOWN_SCREEN.md 4h): the garrison on top, the army at the gate below. A
-        // stack is dragged with the left button held: dropped on a slot it moves, merges or swaps.
+        // The two army rows (TOWN_SCREEN.md 4h): the garrison on top, the army at the gate below (one row
+        // when there is no room at the gate). A click selects a stack - its ring lit (FUN_00645960, one
+        // selection for both rows) - and a click on the selected one opens the army screen
+        // (context.openArmyScreen). A stack pressed and moved is dragged: dropped on a slot it moves,
+        // merges or swaps, and the selection follows it (FUN_00646D40). In split mode (the split
+        // button, a toggle - or Shift held) a drop on an empty slot or the same creature asks for the
+        // counts, and split mode ends (FUN_008B1A10 / FUN_008B1B40).
         TownArmy * visitors = context.visitors;
+        const bool singleRow = visitors == nullptr;
         int32_t dragRow = -1, dragSlot = -1;
+        int32_t pressRow = -1, pressSlot = -1;
+        engine4heroes::Point pressPoint{ 0, 0 };
         bool wasLeftDown = false;
+        bool splitMode = false;
+        bool splitCursorShown = false;
+        // The split pointer never outlives the screen, whichever way it is left.
+        struct PointerBack
+        {
+            bool & shown;
+            ~PointerBack()
+            {
+                if ( shown )
+                    Cursor::Get().SetThemes( Cursor::POINTER, true );
+            }
+        } pointerBack{ splitCursorShown };
+        // On open the garrison's first stack is selected (FUN_008B0210 -> FUN_00645960).
+        int32_t selectedRow = -1, selectedSlot = -1;
+        {
+            const TownArmy garrison = garrisonArmy( *purchase.town );
+            for ( size_t i = 0; i < garrison.size() && selectedRow < 0; ++i )
+                if ( !garrison[i].empty() ) {
+                    selectedRow = 0;
+                    selectedSlot = static_cast<int32_t>( i );
+                }
+        }
         const auto armyOf = [&]( const int32_t row, TownArmy & garrison ) -> TownArmy * { return row == 0 ? &garrison : visitors; };
         const auto slotUnder = [&]( const engine4heroes::Point & point ) -> std::pair<int32_t, int32_t> {
-            const auto portraits = armyPortraits( display, panel );
+            const auto portraits = armyPortraits( display, panel, singleRow );
             for ( int32_t row = 0; row < 2; ++row ) {
                 if ( row == 1 && visitors == nullptr )
                     continue;
@@ -2508,6 +2674,7 @@ namespace Game
         const std::vector<engine4heroes::Rect> listRows = townListRows( panel );
         const size_t listMaximum = context.townList.size() > listRows.size() ? context.townList.size() - listRows.size() : 0;
         size_t townListOffset = 0;
+        bool listThumbDragged = false; // the town list scroll bar's thumb is held
         if ( context.townListCurrent >= 0 && !listRows.empty() && static_cast<size_t>( context.townListCurrent ) >= listRows.size() )
             townListOffset = std::min( listMaximum, static_cast<size_t>( context.townListCurrent ) + 1 - listRows.size() );
 
@@ -2526,7 +2693,7 @@ namespace Game
         const auto drawScene = [&]( const Mask shown, const bool live ) {
             const int64_t now = elapsed();
             shownTick = frameMs > 0 ? now / frameMs : 0;
-            drawTownScreen( display, panel, faction, terrain, name, &events, &art, shown, purchase.town, ArmyRows{ visitors, &context.heroPortrait, dragRow, dragSlot },
+            drawTownScreen( display, panel, faction, terrain, name, &events, &art, shown, purchase.town, ArmyRows{ visitors, &context.heroPortrait, dragRow, dragSlot, selectedRow, selectedSlot, splitMode },
                             TownListView{ &context, townListOffset }, purchase.materials, live ? hoveredBuilding : -1, now );
         };
         const auto redraw = [&]() {
@@ -2581,6 +2748,47 @@ namespace Game
             }
             redraw();
         };
+        // A selection whose stack is gone moves to the first stack of the garrison, then of the
+        // visitors (none when both are empty).
+        const auto keepSelection = [&]() {
+            TownArmy garrison = garrisonArmy( *purchase.town );
+            if ( selectedRow >= 0 ) {
+                const TownArmy * army = armyOf( selectedRow, garrison );
+                if ( army != nullptr && !( *army )[static_cast<size_t>( selectedSlot )].empty() )
+                    return;
+            }
+            selectedRow = selectedSlot = -1;
+            for ( int32_t row = 0; row < 2 && selectedRow < 0; ++row )
+                if ( const TownArmy * army = armyOf( row, garrison ) )
+                    for ( size_t i = 0; i < army->size() && selectedRow < 0; ++i )
+                        if ( !( *army )[i].empty() ) {
+                            selectedRow = row;
+                            selectedSlot = static_cast<int32_t>( i );
+                        }
+        };
+        // A split drop (split mode or Shift): onto an empty slot or the same creature the split dialog
+        // asks how many go there, the rest stays. False when nothing moved (a hero, one creature,
+        // another creature, the same slot, Cancel, or the gate army's last stack gone).
+        const auto splitStack = [&]( TownArmy & from, const size_t fromSlot, TownArmy & to, const size_t toSlot, const bool sameArmy, const bool keepLast,
+                                     const engine4heroes::Point & mouse ) {
+            TownArmySlot & source = from[fromSlot];
+            TownArmySlot & target = to[toSlot];
+            if ( source.hero || source.count < 2 || ( sameArmy && fromSlot == toSlot ) || !( target.empty() || ( !target.hero && target.creature == source.creature ) ) )
+                return false;
+            const Town::CreatureInfo * creature = Town::creatureInfoById( source.creature );
+            const std::string title = "Split " + ( creature != nullptr ? creature->plural : std::string( "creatures" ) );
+            const int32_t total = source.count + ( target.empty() ? 0 : target.count );
+            const int32_t dest = Game::showSplitDialog( title, creaturePicture( creature, true ), source.count, target.empty() ? 0 : target.count, mouse.x, mouse.y, {},
+                                                        Game::creaturePreviewPainter( source.creature ) );
+            if ( dest <= 0 || ( keepLast && dest >= total && stackCount( from ) <= 1 ) )
+                return false;
+            const int32_t creatureId = source.creature;
+            target = { false, creatureId, dest, -1 };
+            source.count = total - dest;
+            if ( source.count <= 0 )
+                source = {};
+            return true;
+        };
         // Move Up (visitors -> garrison) and Move Down (garrison -> visitors): heroes only change rows
         // for the owner of the side they join (FUN_008B0FF0 / FUN_008B0F80), one per row. The army at
         // the gate keeps its last stack when it is the player's last army on the map.
@@ -2593,6 +2801,7 @@ namespace Game
             else
                 moveAll( garrison, *visitors, context.visitorsOwned, false );
             storeGarrison( *purchase.town, garrison );
+            keepSelection();
             redraw();
         };
         // Purchase Building: after a purchase the town shows its new building (FUN_008B4A80 then
@@ -2707,10 +2916,6 @@ namespace Game
                 open( "split_creatures" );
                 continue;
             }
-            if ( events.isKeyPressed( engine4heroes::Key::KEY_L ) ) {
-                open( "choose_governor" );
-                continue;
-            }
             if ( events.isKeyPressed( engine4heroes::Key::KEY_A ) ) {
                 open( "caravans" );
                 continue;
@@ -2720,11 +2925,25 @@ namespace Game
                 const Piece * piece = panel.find( pieceName );
                 if ( piece == nullptr ) {
                     const Button * b = panel.button( pieceName );
-                    return b != nullptr && events.MouseClickLeft( b->area );
+                    return b != nullptr && clickSound( events, b->area );
                 }
-                return events.MouseClickLeft( piece->rect() );
+                return clickSound( events, piece->rect() );
             };
-            // Dragging stacks between and within the army rows.
+            // Split mode's pointer over the rows (cursor.split, as the army screen; 🟡 its hot spot the centre).
+            {
+                static const std::vector<Piece> splitCursor = loadPieces( "layers.cursor.split.h4d" );
+                const auto [row, slot] = slotUnder( events.getMouseCursorPos() );
+                const bool wanted = splitMode && dragRow < 0 && row >= 0 && !splitCursor.empty() && !splitCursor.front().sprite.empty();
+                if ( wanted != splitCursorShown ) {
+                    splitCursorShown = wanted;
+                    if ( wanted )
+                        Cursor::Get().setCustomImage( splitCursor.front().sprite, { splitCursor.front().sprite.width() / 2, splitCursor.front().sprite.height() / 2 } );
+                    else
+                        Cursor::Get().SetThemes( Cursor::POINTER, true );
+                }
+            }
+            // The army rows: a press on a stack, then either a click (released where it was pressed)
+            // or a drag (moved away while held).
             {
                 const bool leftDown = events.isMouseLeftButtonPressed();
                 const engine4heroes::Point mouse = events.getMouseCursorPos();
@@ -2733,11 +2952,37 @@ namespace Game
                     TownArmy garrison = garrisonArmy( *purchase.town );
                     const TownArmy * army = row >= 0 ? armyOf( row, garrison ) : nullptr;
                     if ( army != nullptr && !( *army )[static_cast<size_t>( slot )].empty() ) {
-                        dragRow = row;
-                        dragSlot = slot;
+                        pressRow = row;
+                        pressSlot = slot;
+                        pressPoint = mouse;
                     }
                 }
                 wasLeftDown = leftDown;
+                // Held and moved a few pixels: the stack is lifted.
+                if ( pressRow >= 0 && dragRow < 0 && leftDown && ( std::abs( mouse.x - pressPoint.x ) > 3 || std::abs( mouse.y - pressPoint.y ) > 3 ) ) {
+                    dragRow = pressRow;
+                    dragSlot = pressSlot;
+                }
+                if ( pressRow >= 0 && dragRow < 0 && !leftDown ) {
+                    // A click: on the selected stack it opens the army screen, on another it selects it.
+                    const int32_t row = pressRow, slot = pressSlot;
+                    pressRow = pressSlot = -1;
+                    events.MouseClickLeft(); // the click is the ring's, not the panel's
+                    if ( row == selectedRow && slot == selectedSlot ) {
+                        if ( context.openArmyScreen ) {
+                            TownArmy garrison = garrisonArmy( *purchase.town );
+                            context.openArmyScreen( garrison, visitors, row, slot );
+                            storeGarrison( *purchase.town, garrison );
+                            keepSelection();
+                        }
+                    }
+                    else {
+                        selectedRow = row;
+                        selectedSlot = slot;
+                    }
+                    redraw();
+                    continue;
+                }
                 if ( dragRow >= 0 ) {
                     if ( !leftDown ) {
                         const auto [row, slot] = slotUnder( mouse );
@@ -2746,22 +2991,43 @@ namespace Game
                             TownArmy * from = armyOf( dragRow, garrison );
                             TownArmy * to = armyOf( row, garrison );
                             const bool keepLast = dragRow == 1 && context.visitorsMustRemain;
-                            if ( from != nullptr && to != nullptr
-                                 && dropStack( *from, static_cast<size_t>( dragSlot ), *to, static_cast<size_t>( slot ), row == dragRow, keepLast ) )
+                            const bool split = splitMode || ( LocalEvent::getCurrentKeyModifiers() & engine4heroes::KEY_MODIFIER_SHIFT ) != 0;
+                            bool moved = false;
+                            if ( from != nullptr && to != nullptr ) {
+                                if ( split && splitStack( *from, static_cast<size_t>( dragSlot ), *to, static_cast<size_t>( slot ), row == dragRow, keepLast, mouse ) ) {
+                                    moved = true;
+                                    splitMode = false; // split mode lasts one split (FUN_008B1B40)
+                                }
+                                else if ( !split )
+                                    moved = dropStack( *from, static_cast<size_t>( dragSlot ), *to, static_cast<size_t>( slot ), row == dragRow, keepLast );
+                            }
+                            if ( moved ) {
                                 storeGarrison( *purchase.town, garrison );
+                                // The selection goes with the stack dropped (FUN_00646D40).
+                                selectedRow = row;
+                                selectedSlot = slot;
+                            }
                         }
                         dragRow = dragSlot = -1;
+                        pressRow = pressSlot = -1;
+                        keepSelection();
                         events.MouseClickLeft(); // the release is the drop, not a click
                     }
                     redraw();
                     continue;
                 }
             }
-            if ( const Button * up = panel.button( "move_up" ); up != nullptr && events.MouseClickLeft( up->area ) ) {
+            // The split button toggles split mode (FUN_008B1A10).
+            if ( clicked( singleRow ? "single_split_button" : "split_button" ) ) {
+                splitMode = !splitMode;
+                redraw();
+                continue;
+            }
+            if ( const Button * up = panel.button( "move_up" ); up != nullptr && clickSound( events, up->area ) ) {
                 moveRows( true );
                 continue;
             }
-            if ( const Button * down = panel.button( "move_down" ); down != nullptr && events.MouseClickLeft( down->area ) ) {
+            if ( const Button * down = panel.button( "move_down" ); down != nullptr && clickSound( events, down->area ) ) {
                 moveRows( false );
                 continue;
             }
@@ -2773,7 +3039,7 @@ namespace Game
                 bool handled = false;
                 for ( size_t slot = 0; slot < listRows.size() && !handled; ++slot ) {
                     const size_t index = townListOffset + slot;
-                    if ( index >= context.townList.size() || !events.MouseClickLeft( listRows[slot] ) )
+                    if ( index >= context.townList.size() || !clickSound( events, listRows[slot] ) )
                         continue;
                     if ( static_cast<int32_t>( index ) != context.townListCurrent )
                         return static_cast<int32_t>( index );
@@ -2784,11 +3050,41 @@ namespace Game
                                                         listRows.back().y + listRows.back().height - listRows.front().y };
                     const Piece * bar = panel.find( "scrollbar" );
                     const engine4heroes::Rect barArea = bar != nullptr ? bar->rect() : engine4heroes::Rect{ 0, 0, 0, 0 };
+                    // The thumb drags (the list follows it along the track) and a click beside it
+                    // moves a page, as the adventure map's lists (scrollTrack); the track and thumb as
+                    // drawTownListScrollbar lays them out (Up 50 px, Down 56 px, Thumb 27 px).
+                    if ( bar != nullptr ) {
+                        const int32_t trackTop = barArea.y + 50, trackBottom = barArea.y + barArea.height - 56;
+                        const int32_t travel = std::max( 1, trackBottom - trackTop - 27 );
+                        const int32_t thumbY = trackTop + static_cast<int32_t>( std::min( townListOffset, listMaximum ) * static_cast<size_t>( travel ) / listMaximum );
+                        const engine4heroes::Rect track{ barArea.x, trackTop, barArea.width, trackBottom - trackTop };
+                        const engine4heroes::Rect thumb{ barArea.x, thumbY, barArea.width, 27 };
+                        const engine4heroes::Point pointer = events.getMouseCursorPos();
+                        const size_t page = listRows.size();
+                        size_t next = townListOffset;
+                        if ( !events.isMouseLeftButtonPressed() ) {
+                            if ( listThumbDragged )
+                                events.MouseClickLeft(); // letting go of the thumb is not a click on the track
+                            listThumbDragged = false;
+                        }
+                        else if ( !listThumbDragged && events.isMouseLeftButtonPressedInArea( thumb ) )
+                            listThumbDragged = true;
+                        if ( listThumbDragged ) {
+                            const int32_t along = std::clamp( pointer.y - trackTop - 13, 0, travel );
+                            next = ( static_cast<size_t>( along ) * listMaximum + static_cast<size_t>( travel ) / 2 ) / static_cast<size_t>( travel );
+                        }
+                        else if ( events.MouseClickLeft( track ) )
+                            next = pointer.y < thumbY ? ( townListOffset > page ? townListOffset - page : 0 ) : std::min( listMaximum, townListOffset + page );
+                        if ( next != townListOffset ) {
+                            townListOffset = next;
+                            handled = true;
+                        }
+                    }
                     int32_t step = 0;
-                    if ( events.isMouseWheelUpInArea( listArea ) || ( bar != nullptr && events.MouseClickLeft( { barArea.x, barArea.y, barArea.width, 50 } ) ) )
+                    if ( events.isMouseWheelUpInArea( listArea ) || ( bar != nullptr && clickSound( events, { barArea.x, barArea.y, barArea.width, 50 } ) ) )
                         step = -1;
                     else if ( events.isMouseWheelDownInArea( listArea )
-                              || ( bar != nullptr && events.MouseClickLeft( { barArea.x, barArea.y + barArea.height - 56, barArea.width, 56 } ) ) )
+                              || ( bar != nullptr && clickSound( events, { barArea.x, barArea.y + barArea.height - 56, barArea.width, 56 } ) ) )
                         step = 1;
                     const size_t next = static_cast<size_t>( std::clamp<int64_t>( static_cast<int64_t>( townListOffset ) + step, 0, static_cast<int64_t>( listMaximum ) ) );
                     if ( next != townListOffset ) {
@@ -2801,13 +3097,13 @@ namespace Game
                     continue;
                 }
             }
-            if ( panel.button( "menu_button" ) != nullptr && events.MouseClickLeft( panel.button( "menu_button" )->area ) ) {
+            if ( panel.button( "menu_button" ) != nullptr && clickSound( events, panel.button( "menu_button" )->area ) ) {
                 townMenu();
                 continue;
             }
             bool opened = false;
             for ( const auto & [ring, building] : dwellingRings( panel, *purchase.town ) ) {
-                if ( events.MouseClickLeft( ring ) ) {
+                if ( clickSound( events, ring ) ) {
                     runRecruitDialog( faction, purchase, building );
                     redraw();
                     opened = true;
@@ -2816,21 +3112,13 @@ namespace Game
             }
             if ( opened )
                 continue;
-            if ( clicked( "lord_portrait" ) ) {
-                open( "choose_governor" );
-                continue;
-            }
-            if ( clicked( "split_button" ) || clicked( "single_split_button" ) ) {
-                open( "split_creatures" );
-                continue;
-            }
             // The buildings, above the panel's top edge (the panel covers the view's bottom).
             {
                 const engine4heroes::Point mouse = events.getMouseCursorPos();
                 const Piece * view = panel.find( "town_image" );
                 const bool inView = view == nullptr || view->rect() & mouse;
                 const int32_t building = inView ? buildingAt( art, factionIndex, visible(), mouse ) : -1;
-                if ( building >= 0 && events.MouseClickLeft() ) {
+                if ( building >= 0 && clickSound( events ) ) {
                     clickBuilding( building );
                     continue;
                 }
@@ -2860,6 +3148,13 @@ namespace Game
             for ( const Button & b : panel.buttons )
                 if ( events.isMouseCursorPosInArea( b.area ) )
                     hover = b.area;
+            // The town list scroll bar's arrows press like buttons (drawTownListScrollbar).
+            if ( const Piece * bar = listMaximum > 0 ? panel.find( "scrollbar" ) : nullptr ) {
+                const engine4heroes::Rect r = bar->rect();
+                for ( const engine4heroes::Rect arrow : { engine4heroes::Rect{ r.x, r.y, r.width, 50 }, engine4heroes::Rect{ r.x, r.y + r.height - 56, r.width, 56 } } )
+                    if ( events.isMouseCursorPosInArea( arrow ) )
+                        hover = arrow;
+            }
             const bool held = events.isMouseLeftButtonPressedInArea( hover );
             if ( !( hover == lastHover ) || held != lastHeld || changed ) {
                 lastHover = hover;

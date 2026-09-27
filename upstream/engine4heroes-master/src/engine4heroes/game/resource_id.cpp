@@ -187,6 +187,8 @@ namespace
         { AudioId::TOWN_CHAOS, "sound.town.chaos.h4d" },
         { AudioId::TOWN_NATURE, "sound.town.nature.h4d" },
         { AudioId::TOWN_MIGHT, "sound.town.might.h4d" },
+        { AudioId::MISCELLANEOUS_TOWN_BUILD, "sound.miscellaneous.town_build.h4d" },
+        { AudioId::DIALOGUE_RECRUIT, "sound.dialogue.recruit.h4d" },
     } };
     static_assert( isIndexedById( imageNames ), "imageNames must be ordered by ImageId - see isIndexedById" );
     static_assert( isIndexedById( audioNames ), "audioNames must be ordered by AudioId - see isIndexedById" );

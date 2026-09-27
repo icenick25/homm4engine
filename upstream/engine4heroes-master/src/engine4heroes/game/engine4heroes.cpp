@@ -1160,6 +1160,46 @@ int main( int argc, char ** argv )
                       << " artifacts without a table name or icon." << std::endl;
             return missing == 0 && placeholder == 0 && unpresentable == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
         }
+        if ( argc == 2 && std::string( argv[1] ) == "--check-creature-previews" ) {
+            // Every creature id: does the animated preview (the army screen, the recruit and castle
+            // windows, the split dialog - CreaturePreview) find its combat figure, and does that have
+            // the SW sequences it measures and plays (walk, else base_frame, else wait; then wait)?
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            int32_t good = 0, bad = 0;
+            for ( int32_t id = 0; id <= 83; ++id ) {
+                const std::string keyword = AdvActor::creatureKeyword( id );
+                if ( keyword.empty() || AdvActor::creatureResource( id ).empty() )
+                    continue;
+                const std::string resource = AdvActor::creatureCombatResource( id );
+                const AdvActor::Model * model = resource.empty() ? nullptr : AdvActor::combatModel( resource );
+                std::string problem;
+                if ( resource.empty() )
+                    problem = "no combat_actor resource";
+                else if ( model == nullptr )
+                    problem = "combat_actor does not parse";
+                else {
+                    const auto sw = [&]( const char * group ) -> const AdvActor::Sequence * {
+                        const AdvActor::ActionGroup * found = model->group( group );
+                        return found == nullptr || found->facings[AdvActor::SW].empty() ? nullptr : AdvActor::sequence( found->facings[AdvActor::SW] );
+                    };
+                    if ( sw( "walk" ) == nullptr && sw( "base_frame" ) == nullptr && sw( "wait" ) == nullptr )
+                        problem = "no walk / base_frame / wait sequence facing SW";
+                    else if ( sw( "wait" ) == nullptr )
+                        problem = "no wait sequence facing SW (still picture only)";
+                }
+                if ( problem.empty() )
+                    ++good;
+                else {
+                    ++bad;
+                    std::cout << "  id " << id << " \"" << keyword << "\" (" << ( resource.empty() ? "-" : resource ) << "): " << problem << std::endl;
+                }
+            }
+            std::cout << "creature previews: " << good << " fine, " << bad << " with problems" << std::endl;
+            return bad == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+        }
         if ( argc == 2 && std::string( argv[1] ) == "--check-actors" ) {
             // Every creature id the .h4c can hold: does it resolve to an adv_actor, does its idle
             // group have all eight facings, and do the frames decode? One line per problem, then
@@ -2535,13 +2575,18 @@ int main( int argc, char ** argv )
 
         const AudioManager::AudioInitializer audioInitializer;
         if ( argc == 2 && std::string( argv[1] ) == "--probe-music-ramp" ) {
-            // Plays the grass terrain music with the adventure map's fades (no fade-in, 12.5 s crossfade),
-            // switches to snow after 22 s, and prints the music's loudness
-            // (the voices' combined power as a gain) and the loudest decoded sample every second.
-            AudioManager::PlayMusicAsync( AudioId::TERRAIN_GRASS, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE, 0, 12500 );
-            for ( int second = 0; second < 32; ++second ) {
-                if ( second == 22 )
-                    AudioManager::PlayMusicAsync( AudioId::TERRAIN_SNOW, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE, 0, 12500 );
+            // Plays the grass terrain music with the adventure map's fades (no fade-in, 15 s crossfade),
+            // opens a town at 5 s (its music, 3 s crossfade), leaves it at 12 s (grass back, 3 s) and
+            // switches to snow at 18 s, printing the streamed music's loudness (the voices' combined power as a
+            // gain; 0 when the music is off the faded stream) and the loudest decoded sample every second.
+            AudioManager::PlayMusicAsync( AudioId::TERRAIN_GRASS, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE, 0, 15000 );
+            for ( int second = 0; second < 36; ++second ) {
+                if ( second == 5 )
+                    AudioManager::PlayMusicAsync( AudioId::TOWN_LIFE, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE, 0, Game::townMusicCrossfadeMs );
+                if ( second == 12 )
+                    AudioManager::PlayMusicAsync( AudioId::TERRAIN_GRASS, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE, 0, Game::townMusicCrossfadeMs );
+                if ( second == 18 )
+                    AudioManager::PlayMusicAsync( AudioId::TERRAIN_SNOW, Music::PlaybackMode::RESUME_AND_PLAY_INFINITE, 0, 15000 );
                 std::this_thread::sleep_for( std::chrono::seconds( 1 ) );
                 std::cout << second + 1 << " s: gain " << Music::currentGain() << ", decoded peak " << Music::decodedPeak() << ( Music::isPlaying() ? "" : " (not playing)" ) << std::endl;
             }

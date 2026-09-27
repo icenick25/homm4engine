@@ -215,6 +215,10 @@ namespace H4Map
         // A windmill's or weekly generator's days until it restocks (their +0x6C,
         // ADVENTURE_MAP.md 44): 0 means the stock in material / materialAmount waits to be taken.
         int32_t stockDays{ 0 };
+        // A creature dwelling (heroes4.exe t_creature_dwelling): its creatures ready in 1/14ths of a
+        // creature (+0xAC; -1 until set, Game::Town::initializeDwellings) - hired 14 a creature, grown by
+        // the creature's weekly growth each day it is owned (FUN_0043CDB0).
+        int32_t dwellingPopulation{ -1 };
         // A town's own name from the map (H4CastleInfo); empty when the map leaves it to the game.
         std::string townName;
         // A town's buildings (H4CastleInfo, heroes4.exe FUN_00417C10; TOWN_SCREEN.md 4a): bit N is
@@ -428,6 +432,11 @@ namespace H4Map
     MaterialSite weeklyGeneratorSite( const std::string & objectName );
     // The mine a vein becomes once paid for ("mine.Vein.Wood Pile R" -> "mine.Sawmill R").
     std::string mineOfVein( const std::string & veinName );
+
+    // The creature (id) a creature dwelling generates: its model in heroes4.exe's dwelling list
+    // (0x009740D0, "creature generators.<name>"), else its minor type ("halfling_dwelling" ->
+    // halfling); -1 when neither names a creature.
+    int32_t dwellingCreature( const PlacedObject & object );
     // A windmill's or weekly generator's next stock, as its daily tick re-rolls it (FUN_004787F0 /
     // FUN_008CCBE0): a windmill 4-6 crystal, sulfur, mercury or gems; a generator its material's
     // amount from 0x00997FF0, or half the time 500 gold instead of a non-gold material.

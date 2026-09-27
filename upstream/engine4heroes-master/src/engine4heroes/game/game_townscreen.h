@@ -98,6 +98,11 @@ namespace Game
         engine4heroes::Point mapMarker{ -1, -1 };
     };
 
+    // The town music and the map's music replace each other with this crossfade, through the faded
+    // stream the terrain music plays on (a plain switch would take the music off it, and the next
+    // terrain change would then start with nothing to fade from).
+    constexpr int townMusicCrossfadeMs = 3000;
+
     struct TownContext
     {
         H4Map::PlacedObject * town{ nullptr };
@@ -119,6 +124,11 @@ namespace Game
         std::vector<TownListEntry> townList;
         int32_t townListCurrent{ -1 };
         engine4heroes::Sprite townListMap;
+        // The second click on a selected stack opens the army screen on the town's two rows (heroes4.exe
+        // FUN_008B0E90 -> FUN_00538B70): the garrison above, the army at the gate below (null: none),
+        // the stack at `row` (0 garrison, 1 visitors) and `slot` selected; both rows are edited in place.
+        // Empty: the click does nothing (the main menu's sandbox town).
+        std::function<void( TownArmy & garrison, TownArmy * visitors, int32_t row, int32_t slot )> openArmyScreen;
     };
 
     // Opens the town screen for that faction and returns when the player leaves it (the panel's
@@ -127,6 +137,12 @@ namespace Game
     // "snow", ... - see townBackdropTerrain; an unknown name falls back to grass) and `name` is the
     // town's own name from the map, shown on the title scroll (the faction's town name when empty).
     int32_t showTownScreen( const std::string & faction, const std::string & terrain = "grass", const std::string & name = {}, const TownContext & context = {} );
+
+    // The recruit dialog for creatures outside a town - an adventure-map dwelling (heroes4.exe
+    // FUN_0043DEE0 -> FUN_007F5B00): `available` of creature `creatureId` ready, paid from `owned` with
+    // the gold `discount` % off. Pays for what the player buys and returns how many (0: none); the
+    // caller puts them in the army and takes them from the dwelling.
+    int32_t showRecruitDialog( int32_t creatureId, int32_t available, std::array<int32_t, H4Map::MATERIAL_COUNT> & owned, int32_t discount = 0 );
 
     // Paints the town screen's art onto any surface, which is what showTownScreen draws with. Kept
     // separate so the "--shot-town" diagnostic can render it headlessly, without a window.

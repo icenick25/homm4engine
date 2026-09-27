@@ -47,11 +47,13 @@ namespace AudioManager
     // Please note that this class will attempt to restore playback of the music track
     // that was last requested to play at the time of initialization of an instance of
     // this class, which is not necessarily the same music track that was actually
-    // playing at the time.
+    // playing at the time. With a crossfade (fadeInMs / crossfadeMs as PlayMusicAsync) the track
+    // comes back through the faded stream, so later crossfades still have something to fade from.
     class MusicRestorer
     {
     public:
         MusicRestorer();
+        MusicRestorer( const int fadeInMs, const int crossfadeMs );
         MusicRestorer( const MusicRestorer & ) = delete;
 
         ~MusicRestorer();
@@ -60,6 +62,8 @@ namespace AudioManager
 
     private:
         const int _music;
+        const int _fadeInMs{ -1 };
+        const int _crossfadeMs{ -1 };
     };
 
     // Holds the music, silent, while an instance lives: heroes4.exe's message dialogs stop the music
