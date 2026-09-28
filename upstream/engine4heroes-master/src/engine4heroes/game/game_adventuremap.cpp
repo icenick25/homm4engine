@@ -5806,6 +5806,29 @@ namespace Game
                 refreshAfterVisit();
                 return true;
             }
+
+            if ( type == "lighthouse" ) {
+                // t_lighthouse, visit FUN_0075BF60 (ADVENTURE_MAP.md 56b): one of the visitor's own
+                // says "Empty"; an army with no living hero (FUN_0063FA40) "no_heroes"; otherwise
+                // vtable +0xB4 (FUN_0075C450) makes it the visitor's - its flag, and the owners'
+                // lighthouse counts (player +0x104) moved - with "Initial". No sound. ❓ Not yet:
+                // "refused_ally" (no alliances) and the count's effect on boats (no boats).
+                const std::string name = adventureObjectText( "lighthouse", "", "name" );
+                std::string keyword = "Initial";
+                if ( object.owner == player )
+                    keyword = "Empty";
+                else if ( playingArmy || std::none_of( army.begin(), army.end(), []( const ArmySlotInfo & slot ) { return slot.hero; } ) )
+                    keyword = "no_heroes";
+                else
+                    object.owner = player;
+                const std::string text = replaceToken( adventureObjectText( "lighthouse", "", keyword ), "%object_name", name );
+                std::cout << name << where << ": " << text << std::endl;
+                visitDialogSound = AudioId::NONE;
+                visitDialog = [name, text]() { Game::showAdventureMessage( name, text, {} ); };
+                if ( keyword == "Initial" )
+                    refreshAfterVisit();
+                return true;
+            }
             return false;
         };
         // The played hero's record starts from what the map gives it: its level's experience and the
@@ -7172,6 +7195,59 @@ namespace Game
                 visitDialogSound = AudioId::DIALOGUE_MARKETPLACE;
                 visitDialog = [&kingdom, &drawMaterials, title, player]() {
                     Game::showMarketplaceDialog( title, "", kingdom.materials[player], 2 );
+                    drawMaterials( true );
+                };
+                return true;
+            }
+            if ( object.majorType == "blacksmith" ) {
+                // t_adv_blacksmith, visit FUN_00435A50 (ADVENTURE_MAP.md 56a): marks the player as having
+                // seen its stock (+0x38C, for its right-click help), plays sound 9 (dialogue.marketplace)
+                // and opens the shop (FUN_00670D90) on the visiting army. Its stock never runs out.
+                // contentArtifacts: 5 potions, the three plain pieces, the better one; the top row shows
+                // plain, better, plain, plain (FUN_00670D90 puts +0x32C second).
+                const std::vector<std::string> & stock = object.contentArtifacts;
+                if ( stock.size() < 9 )
+                    return true;
+                const std::vector<std::string> gear{ stock[5], stock[8], stock[6], stock[7] };
+                const std::vector<std::string> potions( stock.begin(), stock.begin() + 5 );
+                const std::string title = adventureObjectText( "blacksmith", "", "name" );
+                std::cout << title << where << ": selling";
+                for ( const std::string & artifact : gear )
+                    std::cout << " " << Game::artifactDisplayName( artifact ) << " (" << Game::artifactCost( artifact ) << ")";
+                for ( const std::string & artifact : potions )
+                    std::cout << " " << Game::artifactDisplayName( artifact ) << " (" << Game::artifactCost( artifact ) << ")";
+                std::cout << std::endl;
+                visitDialogSound = AudioId::DIALOGUE_MARKETPLACE;
+                visitDialog = [&, title, gear, potions, player]() {
+                    const int32_t playedHero = heroPlayed ? static_cast<int32_t>( kingdom.activeHero ) : -1;
+                    const Game::TownArmy visitors = toTownArmy( kingdom.heroes[player], playedHero );
+                    std::map<int32_t, engine4heroes::Sprite> large;
+                    const auto portrait52 = [&]( const int32_t index ) -> const engine4heroes::Sprite * {
+                        ArmySlotInfo slot{};
+                        slot.hero = true;
+                        slot.heroIndex = index;
+                        return slotHeroPortrait( slot );
+                    };
+                    const auto portrait82 = [&]( const int32_t index ) -> const engine4heroes::Sprite * {
+                        if ( index < 0 || static_cast<size_t>( index ) >= map.heroes.size() )
+                            return nullptr;
+                        auto found = large.find( index );
+                        if ( found == large.end() )
+                            found = large.emplace( index, heroPortrait52( heroKeyword( map.heroes[static_cast<size_t>( index )], map.gameSeed ), 82 ) ).first;
+                        return &found->second;
+                    };
+                    int32_t gold = kingdom.materials[player][H4Map::MATERIAL_GOLD];
+                    Game::showBlacksmithDialog( title, gear, potions, gold, visitors, portrait52, portrait82,
+                                                [&]( const int32_t slot, const std::vector<std::string> & artifacts ) {
+                                                    kingdom.materials[player][H4Map::MATERIAL_GOLD] = gold;
+                                                    Kingdom::HeroState * buyer = heroStateOf( visitors[static_cast<size_t>( slot )].heroIndex );
+                                                    if ( buyer == nullptr )
+                                                        return;
+                                                    buyer->artifacts.insert( buyer->artifacts.end(), artifacts.begin(), artifacts.end() );
+                                                    std::cout << "Bought " << artifacts.size() << " artifacts; " << buyer->artifacts.size() << " carried, " << gold
+                                                              << " gold left" << std::endl;
+                                                } );
+                    kingdom.materials[player][H4Map::MATERIAL_GOLD] = gold;
                     drawMaterials( true );
                 };
                 return true;
@@ -11401,5 +11477,17 @@ namespace Game
         std::array<int32_t, H4Map::MATERIAL_COUNT> owned{ 12500, 20, 15, 4, 6, 3, 9 };
         setObjectDialogPreview( "marketplace-dialog-preview.png" );
         showMarketplaceDialog( "Trading Post", "", owned, 2 );
+        TownArmy army{};
+        army[0] = { true, -1, 0, 0 };
+        army[1] = { false, 0, 12, -1 };
+        army[2] = { false, 1, 5, -1 };
+        const engine4heroes::Sprite face52 = heroPortrait52( "knight_1" ), face82 = heroPortrait52( "knight_1", 82 );
+        int32_t gold = 12500;
+        setObjectDialogPreview( "blacksmith-dialog-preview.png" );
+        showBlacksmithDialog( adventureObjectText( "blacksmith", "", "name" ),
+                              { "artifacts.weapons.Axe", "artifacts.weapons.LongSword", "artifacts.armor.Chain Mail", "artifacts.shields.Shield" },
+                              { "artifacts.potions.Potion of Luck", "artifacts.potions.Potion of Healing", "artifacts.potions.Holy Water", "artifacts.potions.Vial of Acid",
+                                "artifacts.potions.Potion of Mana" },
+                              gold, army, [&]( int32_t ) { return &face52; }, [&]( int32_t ) { return &face82; }, {} );
     }
 }

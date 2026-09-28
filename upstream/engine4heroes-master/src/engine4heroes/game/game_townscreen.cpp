@@ -3676,4 +3676,231 @@ namespace Game
         engine4heroes::Copy( under, display );
         display.render();
     }
+
+    void showBlacksmithDialog( const std::string & title, const std::vector<std::string> & gear, const std::vector<std::string> & potions, int32_t & gold,
+                               const TownArmy & army, const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52,
+                               const std::function<const engine4heroes::Sprite *( int32_t )> & portrait82,
+                               const std::function<void( int32_t slot, const std::vector<std::string> & artifacts )> & buy )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        DialogView view;
+        if ( !prepareDialog( view, "", "blacksmith.layout", display.width(), display.height() ) )
+            return;
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        // The adventure version (FUN_00670D90) lays the one-row "Border" over the background's
+        // two-row ring area and draws the rest itself; the town's hero list pieces are not used.
+        const auto own = []( const std::string & name ) {
+            return name.rfind( "army_display", 0 ) == 0 || name == "hero_portrait" || name == "large_portrait_frame" || name == "picture" || name == "title_banner"
+                   || name.find( "_text" ) != std::string::npos;
+        };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
+                               view.layout.art.end() );
+        const Piece * frame = findPiece( view.layout.pieces, "large_portrait_frame" );
+        const std::optional<engine4heroes::Rect> picture = areaOf( "picture" );
+        const std::optional<engine4heroes::Rect> row = areaOf( "army_display_single" );
+        const std::optional<engine4heroes::Rect> portraitArea = areaOf( "hero_portrait" );
+        const Button * purchase = view.layout.button( "purchase_button" );
+        const std::optional<engine4heroes::Rect> closeArea = areaOf( "close_button" );
+        if ( !picture || !row || purchase == nullptr )
+            return;
+        const engine4heroes::Rect purchaseArea{ purchase->area.x + view.offsetX, purchase->area.y + view.offsetY, purchase->area.width, purchase->area.height };
+
+        // The shelves (blacksmith.generic, at the layout's Picture): per slot "item_N" / "potion_N"
+        // where the item's own art goes (layers.dialog.blacksmith.<keyword>: its Released /
+        // Highlighted / Pressed looks, relative to that corner), "l_arrow_" / "r_arrow_" its count
+        // buttons, "number_" the count and "text_" the price (FUN_00672520).
+        const std::vector<Piece> shelves = loadPieces( "layers.dialog.blacksmith.generic.h4d" );
+        const std::vector<Piece> leftArrow = loadPieces( "layers.dialog.blacksmith.l_arrow.h4d" );
+        const std::vector<Piece> rightArrow = loadPieces( "layers.dialog.blacksmith.r_arrow.h4d" );
+        const auto shelfArea = [&]( const std::string & name ) -> engine4heroes::Rect {
+            const Piece * piece = findPiece( shelves, name );
+            if ( piece == nullptr )
+                return { -1000, -1000, 0, 0 };
+            return { picture->x + piece->sprite.x(), picture->y + piece->sprite.y(), piece->sprite.width(), piece->sprite.height() };
+        };
+        struct Ware
+        {
+            std::string artifact;
+            int32_t cost{ 0 };
+            int32_t count{ 0 };
+            std::vector<Piece> art; // its blacksmith looks, empty when it has none
+            engine4heroes::Sprite icon; // drawn instead when it has none (🟡)
+            engine4heroes::Rect item, left, right, number, price, iconArea;
+        };
+        std::vector<Ware> wares;
+        const auto addWare = [&]( const std::string & artifact, const std::string & kind, const int32_t index ) {
+            if ( artifact.empty() )
+                return;
+            Ware ware;
+            ware.artifact = artifact;
+            ware.cost = artifactCost( artifact );
+            const std::string keyword = artifactKeyword( artifact );
+            if ( !keyword.empty() )
+                ware.art = loadPieces( "layers.dialog.blacksmith." + lowerCase( keyword ) + ".h4d" );
+            if ( ware.art.empty() )
+                ware.icon = artifactIcon( artifact );
+            const std::string suffix = kind + "_" + std::to_string( index );
+            ware.item = shelfArea( suffix );
+            ware.left = shelfArea( "l_arrow_" + suffix );
+            ware.right = shelfArea( "r_arrow_" + suffix );
+            ware.number = shelfArea( "number_" + suffix );
+            ware.price = shelfArea( "text_" + suffix );
+            ware.iconArea = shelfArea( "icon_" + suffix );
+            wares.push_back( std::move( ware ) );
+        };
+        for ( size_t i = 0; i < gear.size() && i < 4; ++i )
+            addWare( gear[i], "item", static_cast<int32_t>( i ) + 1 );
+        for ( size_t i = 0; i < potions.size() && i < 5; ++i )
+            addWare( potions[i], "potion", static_cast<int32_t>( i ) + 1 );
+        // A ware's clickable area: its Released look.
+        const auto wareHit = [&]( const Ware & ware ) -> engine4heroes::Rect {
+            const Piece * look = findPiece( ware.art, "released" );
+            if ( look == nullptr )
+                return ware.icon.empty() ? ware.item : ware.iconArea;
+            return { ware.item.x + look->sprite.x(), ware.item.y + look->sprite.y(), look->sprite.width(), look->sprite.height() };
+        };
+
+        // The ring row (one row, "left" / "middle" / "right"), centred in Army_Display_Single's height.
+        const RingArt & rings = townRingArt();
+        const Piece * leftRing = rings.find( "left" );
+        const engine4heroes::Point rowOrigin{ row->x, row->y + ( leftRing != nullptr ? ( row->height - leftRing->sprite.height() ) / 2 : 0 ) };
+        engine4heroes::Image scratch( 1, 1 );
+        const std::array<engine4heroes::Rect, 7> ringAreas = drawRingRow( scratch, 0, rowOrigin, false );
+        // Who gets what is bought (the army display's selection, +0x5C8): the first hero here.
+        int32_t selected = -1;
+        for ( size_t i = 0; i < army.size() && selected < 0; ++i )
+            if ( army[i].hero )
+                selected = static_cast<int32_t>( i );
+
+        int32_t total = 0;
+        // FUN_006740C0: Purchase only for a picked army member, something chosen, and gold enough.
+        // 🟡 Only a hero carries artifacts here, so a creature stack cannot be the buyer.
+        const auto canBuy = [&]() {
+            return selected >= 0 && army[static_cast<size_t>( selected )].hero && total > 0 && total <= gold;
+        };
+        const auto drawLook = [&]( const std::vector<Piece> & looks, const engine4heroes::Rect & area, const bool enabled ) {
+            const bool hovered = enabled && events.isMouseCursorPosInArea( area );
+            const bool pressed = enabled && events.isMouseLeftButtonPressedAndHeldInArea( area );
+            const Piece * look = findPiece( looks, !enabled ? "disabled" : pressed ? "pressed" : hovered ? "highlighted" : "released" );
+            if ( look == nullptr )
+                look = findPiece( looks, "released" );
+            if ( look != nullptr )
+                engine4heroes::Blit( look->sprite, display, area.x + look->sprite.x(), area.y + look->sprite.y() );
+        };
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events, canBuy() ? std::string() : std::string( "purchase_button" ) );
+            if ( !canBuy() && purchase->released != nullptr )
+                engine4heroes::Blit( *purchase->released, display, purchase->released->x() + view.offsetX, purchase->released->y() + view.offsetY );
+            if ( const Piece * backdrop = findPiece( shelves, "bg_picture" ) )
+                engine4heroes::Blit( backdrop->sprite, display, picture->x + backdrop->sprite.x(), picture->y + backdrop->sprite.y() );
+            for ( const Ware & ware : wares ) {
+                const engine4heroes::Rect hit = wareHit( ware );
+                if ( !ware.art.empty() ) {
+                    const bool hovered = events.isMouseCursorPosInArea( hit );
+                    const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( hit );
+                    const Piece * look = findPiece( ware.art, pressed ? "pressed" : hovered ? "highlighted" : "released" );
+                    if ( look == nullptr )
+                        look = findPiece( ware.art, "released" );
+                    if ( look != nullptr )
+                        engine4heroes::Blit( look->sprite, display, ware.item.x + look->sprite.x(), ware.item.y + look->sprite.y() );
+                }
+                else if ( !ware.icon.empty() )
+                    engine4heroes::Blit( ware.icon, display, ware.iconArea.x + ( ware.iconArea.width - ware.icon.width() ) / 2,
+                                         ware.iconArea.y + ( ware.iconArea.height - ware.icon.height() ) / 2 );
+                drawLook( leftArrow, ware.left, ware.count > 0 );
+                drawLook( rightArrow, ware.right, true );
+                drawCentred( std::to_string( ware.count ), ware.number, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+                drawCentred( std::to_string( ware.cost ), ware.price, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            }
+            drawRingRow( display, 0, rowOrigin, true, selected );
+            for ( size_t i = 0; i < army.size(); ++i )
+                if ( !army[i].empty() )
+                    drawStack( display, army[i], ringAreas[i], &portrait52 );
+            if ( portraitArea && selected >= 0 && army[static_cast<size_t>( selected )].hero && portrait82 )
+                if ( const engine4heroes::Sprite * face = portrait82( army[static_cast<size_t>( selected )].heroIndex ) )
+                    engine4heroes::Blit( *face, display, portraitArea->x + ( portraitArea->width - face->width() ) / 2,
+                                         portraitArea->y + ( portraitArea->height - face->height() ) / 2 );
+            if ( frame != nullptr )
+                engine4heroes::Blit( frame->sprite, display, frame->sprite.x() + view.offsetX, frame->sprite.y() + view.offsetY );
+            if ( const auto area = areaOf( "title_banner" ) )
+                drawCentred( title, *area, engine4heroes::FontSize::LARGE, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "kingdom_gold_text" ) )
+                drawCentred( std::to_string( gold ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "total_spent_text" ) )
+                drawCentred( std::to_string( total ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
+                break;
+            if ( closeArea && clickSound( events, *closeArea ) )
+                break;
+            bool changed = false;
+            // FUN_00673790 (the ware or its right arrow): one more, up to 9999; the left arrow one less.
+            for ( Ware & ware : wares ) {
+                if ( ( events.MouseClickLeft( wareHit( ware ) ) || clickSound( events, ware.right ) ) && ware.count < 9999 ) {
+                    ++ware.count;
+                    total += ware.cost;
+                    changed = true;
+                }
+                else if ( clickSound( events, ware.left ) && ware.count > 0 ) {
+                    --ware.count;
+                    total -= ware.cost;
+                    changed = true;
+                }
+            }
+            for ( size_t i = 0; i < ringAreas.size(); ++i )
+                if ( !army[i].empty() && events.MouseClickLeft( ringAreas[i] ) ) {
+                    selected = static_cast<int32_t>( i );
+                    changed = true;
+                }
+            // FUN_00673DC0: every chosen ware, count times, to the picked army member; the counts
+            // back to 0, the total paid in gold.
+            if ( ( clickSound( events, purchaseArea ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) && canBuy() ) {
+                std::vector<std::string> bought;
+                for ( Ware & ware : wares ) {
+                    for ( int32_t n = 0; n < ware.count; ++n )
+                        bought.push_back( ware.artifact );
+                    ware.count = 0;
+                }
+                gold -= total;
+                total = 0;
+                if ( buy )
+                    buy( selected, bought );
+                changed = true;
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const Ware & ware : wares )
+                for ( const engine4heroes::Rect & area : { wareHit( ware ), ware.left, ware.right } )
+                    if ( events.isMouseCursorPosInArea( area ) )
+                        hover = area;
+            for ( const std::optional<engine4heroes::Rect> & area : { std::optional<engine4heroes::Rect>( purchaseArea ), closeArea } )
+                if ( area && events.isMouseCursorPosInArea( *area ) )
+                    hover = *area;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+    }
 }

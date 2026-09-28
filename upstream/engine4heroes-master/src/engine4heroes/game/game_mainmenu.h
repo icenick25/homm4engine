@@ -109,6 +109,10 @@ namespace Game
     // An artifact's name as table.artifacts.h4d spells it ("artifacts.rings.Warlords Ring" ->
     // "Warlord's Ring"), or with its article from the "Name With Article" column ("a Warlord's Ring").
     std::string artifactDisplayName( const std::string & artifact, bool withArticle = false );
+    // Its keyword in table.artifacts.h4d ("potion_of_luck", "chainmail"; empty without a row) and its
+    // "Cost" column in gold (0 without a row).
+    std::string artifactKeyword( const std::string & artifact );
+    int32_t artifactCost( const std::string & artifact );
     // Its 44 px icon (empty when there is none).
     engine4heroes::Sprite artifactIcon( const std::string & artifact );
     // Its "Pick Up Text" column: what the message says when a hero picks it up (empty if none).

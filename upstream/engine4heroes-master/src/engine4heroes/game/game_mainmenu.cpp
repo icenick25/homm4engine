@@ -409,6 +409,7 @@ namespace
         std::string name;
         std::string nameWithArticle;
         std::string pickUpText; // "Pick Up Text", shown when a hero picks it up from the map
+        int32_t cost{ 0 }; // "Cost", in gold: what a Blacksmith asks for it (FUN_00548710)
     };
 
     const ArtifactText * findArtifactText( const std::string & artifact )
@@ -429,7 +430,8 @@ namespace
                 }
                 // Keyword, File, Name, Name With Article, Slot, Cost, Level, Help Text, Pick Up Text, ...
                 if ( cells.size() >= 4 && !cells[0].empty() )
-                    result[looseKey( cells[0] )] = { cells[0], cells[2], cells[3], cells.size() >= 9 ? cells[8] : std::string() };
+                    result[looseKey( cells[0] )]
+                        = { cells[0], cells[2], cells[3], cells.size() >= 9 ? cells[8] : std::string(), cells.size() >= 6 ? std::atoi( cells[5].c_str() ) : 0 };
             }
             return result;
         }();
@@ -3014,6 +3016,18 @@ namespace Game
     {
         const ArtifactText * text = findArtifactText( artifact );
         return text != nullptr ? text->pickUpText : std::string();
+    }
+
+    std::string artifactKeyword( const std::string & artifact )
+    {
+        const ArtifactText * text = findArtifactText( artifact );
+        return text != nullptr ? text->keyword : std::string();
+    }
+
+    int32_t artifactCost( const std::string & artifact )
+    {
+        const ArtifactText * text = findArtifactText( artifact );
+        return text != nullptr ? text->cost : 0;
     }
 
     std::string artifactDisplayName( const std::string & artifact, const bool withArticle )

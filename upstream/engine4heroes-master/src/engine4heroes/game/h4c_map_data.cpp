@@ -2607,6 +2607,58 @@ namespace H4Map
             }
         }
 
+        // Blacksmiths (t_adv_blacksmith, stock rolled by FUN_00436940 when placed; ADVENTURE_MAP.md 56a):
+        // five potions (every Potion-slot artifact not on the never-random list), three of the plain
+        // weapons and armour at 0x00A4C7CC and one of the better weapons at 0x00A4C7E8, each draw
+        // (the global LCG, % the list's size) redrawn while it repeats a pick or - as long as the
+        // allowed ones left to count down last - is not allowed on the map. The last pick tests list
+        // B's entry at the drawn index but takes list C's (the original's quirk, kept). Stored as
+        // contentArtifacts: the potions, then B, then C. Here from the game seed and the tile.
+        for ( PlacedObject & object : map.objects ) {
+            if ( object.majorType != "blacksmith" )
+                continue;
+            static const std::vector<const char *> plainGear{ "artifacts.weapons.Axe",    "artifacts.armor.Chain Mail", "artifacts.bows.Crossbow",
+                                                              "artifacts.armor.Leather",  "artifacts.armor.Plate Mail", "artifacts.shields.Shield",
+                                                              "artifacts.item.Telescope" };
+            static const std::vector<const char *> betterGear{ "artifacts.weapons.GreatSword", "artifacts.bows.Longbow", "artifacts.weapons.LongSword",
+                                                               "artifacts.staves.Mage Staff" };
+            const auto allowed = []( const char * name ) {
+                for ( const ArtifactInfo & artifact : artifactTable() )
+                    if ( name == std::string( artifact.name ) )
+                        return artifact.allowed;
+                return false;
+            };
+            std::vector<const char *> potions;
+            for ( const ArtifactInfo & artifact : artifactTable() )
+                if ( artifact.potion && !artifact.never )
+                    potions.push_back( artifact.name );
+            GameRandom random{ mixSeed( map.gameSeed + static_cast<uint32_t>( object.row ) * 40503u + static_cast<uint32_t>( object.col ) * 29u ) };
+            object.contentArtifacts.clear();
+            const auto pickDistinct = [&]( const std::vector<const char *> & list, const int32_t count ) {
+                if ( list.size() < static_cast<size_t>( count ) )
+                    return;
+                std::vector<bool> taken( list.size(), false );
+                int32_t allowedLeft = static_cast<int32_t>( std::count_if( list.begin(), list.end(), allowed ) );
+                for ( int32_t pick = 0; pick < count; ++pick ) {
+                    size_t index = 0;
+                    do
+                        index = static_cast<size_t>( random.below( static_cast<int32_t>( list.size() ) ) );
+                    while ( taken[index] || ( !allowed( list[index] ) && allowedLeft > 0 ) );
+                    taken[index] = true;
+                    --allowedLeft;
+                    object.contentArtifacts.emplace_back( list[index] );
+                }
+            };
+            pickDistinct( potions, 5 );
+            pickDistinct( plainGear, 3 );
+            const int32_t betterAllowed = static_cast<int32_t>( std::count_if( betterGear.begin(), betterGear.end(), allowed ) );
+            size_t index = 0;
+            do
+                index = static_cast<size_t>( random.below( static_cast<int32_t>( betterGear.size() ) ) );
+            while ( !allowed( plainGear[index] ) && betterAllowed > 0 );
+            object.contentArtifacts.emplace_back( betterGear[index] );
+        }
+
         // Random weekly generators (t_random_weekly_generator, FUN_008CD090): one draw, r % 6 + 1 -
         // wood..gems, never the water wheel's gold - picks the generator from the names at
         // 0x00A874FC. Then every windmill and weekly generator gets its first stock, taken by the

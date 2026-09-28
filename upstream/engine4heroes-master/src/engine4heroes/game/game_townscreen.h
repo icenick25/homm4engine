@@ -183,6 +183,17 @@ namespace Game
     // adventure screen. Trades straight out of `owned`.
     void showMarketplaceDialog( const std::string & title, const std::string & text, std::array<int32_t, H4Map::MATERIAL_COUNT> & owned, int32_t factor );
 
+    // The adventure map's Blacksmith (heroes4.exe FUN_00435A50 -> FUN_00670D90; ADVENTURE_MAP.md 56a):
+    // layers.dialog.blacksmith.layout around the blacksmith.generic shelves, `gear` on the top row
+    // (4) and `potions` on the bottom (5), each with a price and a count set by clicking it or its
+    // arrows. Purchase takes the total out of `gold` and calls `buy(slot, artifacts)` for the army
+    // member picked in the ring row below; the dialog stays open until Close / Escape. `army`: the
+    // visiting army, `portrait52` / `portrait82` a hero's portraits by MapData::heroes index.
+    void showBlacksmithDialog( const std::string & title, const std::vector<std::string> & gear, const std::vector<std::string> & potions, int32_t & gold,
+                               const TownArmy & army, const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52,
+                               const std::function<const engine4heroes::Sprite *( int32_t )> & portrait82,
+                               const std::function<void( int32_t slot, const std::vector<std::string> & artifacts )> & buy );
+
     // Paints the town screen's art onto any surface, which is what showTownScreen draws with. Kept
     // separate so the "--shot-town" diagnostic can render it headlessly, without a window.
     // `built` is the town's built mask (Game::Town bits); the buildings drawn are those it shows.
