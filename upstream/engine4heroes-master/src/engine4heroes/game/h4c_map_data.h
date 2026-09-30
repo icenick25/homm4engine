@@ -188,6 +188,19 @@ namespace H4Map
         bool giveStartingTroops{ false };
     };
 
+    // A placed ship: an H4ArmyObject whose "ship alignment" byte is not -1 (ADVENTURE_MAP.md 58).
+    // The alignment picks the art, adv_actor.ships.<faction>. A ship holds no army of its own on
+    // the map; a hero saved on it is in `heroes` as usual and `heroOnBoard` says so.
+    struct Ship
+    {
+        int32_t row{};
+        int32_t col{};
+        int32_t level{};
+        uint8_t player{}; // 6 = nobody's
+        int8_t alignment{ -1 }; // 0 life, 1 order, 2 death, 3 chaos, 4 nature, 5 might, 6 generic (a bought ship, hero class unknown)
+        bool heroOnBoard{ false };
+    };
+
     // A placed non-army object (decoration, building, wall piece, ...), as saved in the map. Rock
     // walls are ordinary objects of this kind - "internal.Walls.cavern.NNx" / "...stone.NNx",
     // one per wall tile (ADVENTURE_MAP.md 39e). row/col use the same convention as
@@ -216,6 +229,25 @@ namespace H4Map
         // A windmill's or weekly generator's days until it restocks (their +0x6C,
         // ADVENTURE_MAP.md 44): 0 means the stock in material / materialAmount waits to be taken.
         int32_t stockDays{ 0 };
+        // A tavern (t_adv_tavern, ADVENTURE_MAP.md 56c): a hero was hired here (+0x48), and its day
+        // counter (+0x4C), which counts every day and restocks the tavern once it is past 6.
+        bool tavernHired{ false };
+        int32_t tavernDays{ 0 };
+        // A Sanctuary or Sea Sanctuary (t_sanctuary / t_sea_sanctuary, ADVENTURE_MAP.md 56d): the army
+        // sheltered inside - a hero (shelterHero, a MapData::heroes index) or an army without one
+        // (shelterArmy, a MapData::armies index), -1 when empty; the army is off the map (level -1)
+        // meanwhile. shelterRow/Col/Level: the tile it came from, where it comes out again. The
+        // players who paid for today's stay (the bytes at +0x9C, one bit per player here).
+        int32_t shelterHero{ -1 };
+        int32_t shelterArmy{ -1 };
+        int32_t shelterRow{ 0 };
+        int32_t shelterCol{ 0 };
+        int32_t shelterLevel{ 0 };
+        uint8_t sanctuaryPaid{ 0 };
+        bool sheltering() const
+        {
+            return shelterHero >= 0 || shelterArmy >= 0;
+        }
         // A creature dwelling (heroes4.exe t_creature_dwelling): its creatures ready in 1/14ths of a
         // creature (+0xAC; -1 until set, Game::Town::initializeDwellings) - hired 14 a creature, grown by
         // the creature's weekly growth each day it is owned (FUN_0043CDB0).
@@ -417,6 +449,7 @@ namespace H4Map
         std::vector<VertexGrid> vertices; // one per level, zero-based game coordinates (see VertexGrid)
         std::vector<Hero> heroes;
         std::vector<PlacedObject> objects;
+        std::vector<Ship> ships;
         std::vector<ArmyStack> armies; // every placed army stack (wandering monsters and hero escorts)
         // Every placed object's (row, col, level), including heroes and decorations - used for the
         // simplified "anything placed here blocks movement" passability rule. Not used for

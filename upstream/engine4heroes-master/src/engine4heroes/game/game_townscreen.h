@@ -173,6 +173,12 @@ namespace Game
     int32_t showTeacherDialog( const std::string & dialog, const std::string & title, const std::string & text, const std::vector<TeacherOffer> & offers,
                                const std::string & gold, const std::function<std::string( int32_t )> & statusOf = {} );
 
+    // The Sanctuary's and Sea Sanctuary's dialog (heroes4.exe FUN_0080C0D0, layers.dialog.sanctuary;
+    // ADVENTURE_MAP.md 56d): the object's name and text, the Enter button with "Enter Sanctuary"
+    // under it (strings.text sanctuary_entry.misc) - drawn disabled when `canEnter` is false - and
+    // Close. True for Enter.
+    bool showSanctuaryDialog( const std::string & title, const std::string & text, bool canEnter );
+
     // Diagnostic: the next teleporter or teacher dialog saves the screen to `path` once drawn and
     // returns -1 at once (--preview-object-dialogs).
     void setObjectDialogPreview( const std::string & path );
@@ -193,6 +199,35 @@ namespace Game
                                const TownArmy & army, const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52,
                                const std::function<const engine4heroes::Sprite *( int32_t )> & portrait82,
                                const std::function<void( int32_t slot, const std::vector<std::string> & artifacts )> & buy );
+
+    // One of the eleven base hero classes (0 Knight .. 10 Barbarian) as the hire-hero dialog offers it
+    // (heroes4.exe FUN_00743F40; ADVENTURE_MAP.md 56c).
+    struct HireHeroClass
+    {
+        int32_t price{ 0 }; // 0: not offered (FUN_007373E0)
+        std::string classLine; // "<Class>  <Alignment>" (FUN_00746DD0's "%s  %s")
+        bool magic{ false }; // FUN_00737EC0: its ring gets Magic_Highlight, else Might_Highlight
+        std::array<std::vector<std::string>, 2> heroes; // table.heroes keywords: [0] female, [1] male
+        std::vector<engine4heroes::Sprite> skills; // its starting skills' 52 px icons (Skill_1..3)
+    };
+
+    struct HireHeroChoice
+    {
+        int32_t heroClass{ -1 };
+        uint8_t gender{ 1 };
+        std::string keyword;
+    };
+
+    // The hire-hero dialog (heroes4.exe FUN_00743F40, layers.dialog.hire_hero; ADVENTURE_MAP.md 56c):
+    // the class wheel, one rolled hero per offered class, the Male / Female boxes, the scroll bar
+    // through the class's heroes of that sex, and Buy while the price is within `gold`. `lcg` is the
+    // random state the rolls draw from (s = s * 0x343FD + 0x269EC3). `portrait(keyword, size)` gives a
+    // hero's 52 or 82 px portrait, `nameOf` / `biographyOf` its table.heroes texts. Returns the hero
+    // bought, or heroClass -1 when closed.
+    HireHeroChoice showHireHeroDialog( const std::string & title, const std::array<HireHeroClass, 11> & classes, int32_t gold, uint32_t & lcg,
+                                       const std::function<const engine4heroes::Sprite *( const std::string & keyword, int32_t size )> & portrait,
+                                       const std::function<std::string( const std::string & keyword )> & nameOf,
+                                       const std::function<std::string( const std::string & keyword )> & biographyOf );
 
     // Paints the town screen's art onto any surface, which is what showTownScreen draws with. Kept
     // separate so the "--shot-town" diagnostic can render it headlessly, without a window.

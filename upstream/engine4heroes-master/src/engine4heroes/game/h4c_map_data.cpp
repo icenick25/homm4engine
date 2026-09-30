@@ -690,7 +690,8 @@ namespace
     }
 
     // H4ArmyObject: a placed army (a wandering monster stack, garrison, or a hero).
-    void parseArmyObject( ROStreamBuf & in, const ObjectProperties & props, std::vector<H4Map::Hero> & heroes, std::vector<H4Map::ArmyStack> & armies )
+    void parseArmyObject( ROStreamBuf & in, const ObjectProperties & props, std::vector<H4Map::Hero> & heroes, std::vector<H4Map::ArmyStack> & armies,
+                          std::vector<H4Map::Ship> & ships )
     {
         readU16( in ); // lead short
         const uint8_t player = in.get();
@@ -702,10 +703,12 @@ namespace
             in.get(); // patrol radius
         }
         skipObjectEvents( in );
-        in.get(); // ship alignment
+        const int8_t shipAlignment = static_cast<int8_t>( in.get() );
         in.get(); // AI importance
         army.giveStartingTroops = in.get() != 0;
         // File coordinates are zero-based game coordinates; TileGrid is one-based.
+        if ( shipAlignment >= 0 )
+            ships.push_back( { props.row + 1, props.col + 1, props.level, player, shipAlignment, hasHero } );
         if ( hasHero ) {
             hero.row = props.row + 1;
             hero.col = props.col + 1;
@@ -874,7 +877,8 @@ namespace
         // Otherwise: a decoration object, which has no extra fields to consume.
     }
 
-    void parsePlacedObjects( ROStreamBuf & in, std::vector<H4Map::Hero> & heroes, std::vector<H4Map::ArmyStack> & armies, std::vector<H4Map::PlacedObject> & objects,
+    void parsePlacedObjects( ROStreamBuf & in, std::vector<H4Map::Hero> & heroes, std::vector<H4Map::ArmyStack> & armies, std::vector<H4Map::Ship> & ships,
+                             std::vector<H4Map::PlacedObject> & objects,
                              std::vector<std::tuple<int32_t, int32_t, int32_t>> & occupiedTiles )
     {
         const uint32_t numObjects = readU32( in );
@@ -884,7 +888,7 @@ namespace
                 std::cerr << "object " << i << " at " << props.row << "," << props.col << " left " << in.size() << ( props.isArmy == 1 ? " army" : "" ) << std::endl;
             occupiedTiles.emplace_back( props.row + 1, props.col + 1, props.level ); // TileGrid convention, like Hero
             if ( props.isArmy == 1 ) {
-                parseArmyObject( in, props, heroes, armies );
+                parseArmyObject( in, props, heroes, armies, ships );
             }
             else {
                 const NameProperties nameProps = readNameProperties( in );
@@ -2878,7 +2882,7 @@ namespace H4Map
         if ( parseTrace() )
             std::cerr << "skipAiProperties done, left " << in.size() << std::endl;
 
-        parsePlacedObjects( in, result.heroes, result.armies, result.objects, result.occupiedTiles );
+        parsePlacedObjects( in, result.heroes, result.armies, result.ships, result.objects, result.occupiedTiles );
 
         result.levels.resize( result.numLevels );
         for ( auto & level : result.levels )

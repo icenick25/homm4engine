@@ -45,6 +45,9 @@ namespace Game
     bool confirmEndTurnWithMovementLeft( const std::function<void()> & updateBackground = {} );
     // The army screen's Dismiss: "Are you sure you want to dismiss these creatures?" - true to dismiss.
     bool confirmDismissCreatures();
+    // A Sanctuary's "exit" question ("Do you wish to leave this holy place?", heroes4.exe FUN_0080B890:
+    // FUN_00844F60(text, 0, 0)) - true to leave.
+    bool confirmLeaveSanctuary( const std::string & text );
     bool confirmRestartGame( const std::function<void()> & updateBackground = {} );
     // An adventure-map message (heroes4.exe's t_basic_dialog) under a title, with what it gave:
     // materials as (material, amount) pairs in H4Map::Material order ids, then artifacts by their

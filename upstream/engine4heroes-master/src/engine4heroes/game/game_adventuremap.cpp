@@ -82,6 +82,7 @@
 #include <queue>
 #include <random>
 #include <sstream>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -232,12 +233,63 @@ namespace
     {
         int32_t row{};
         int32_t col{};
+        // heroes4.exe's point has a fourth field, the plane: 0 the ground, 1 a bridge's deck
+        // (ADVENTURE_MAP.md 57). Paths carry it per step; equality and hashing ignore it.
+        uint8_t plane{ 0 };
 
         bool operator==( const TileCoord & other ) const
         {
             return row == other.row && col == other.col;
         }
     };
+
+    // The tile counters heroes4.exe keeps for bridges (tile record of 0x44 bytes, filled by
+    // FUN_004D6530 from each placed object; ADVENTURE_MAP.md 57), for one map level in TileGrid
+    // coordinates (row = game x + 1, col = game y + 1). Edges are kept on the tile on their high
+    // side: `edgeCol` is the edge between (row, col-1) and (row, col), `edgeRow` the one between
+    // (row-1, col) and (row, col).
+    struct BridgeTile
+    {
+        uint8_t groundBlocked{ 0 }; // +0x14: a bridge's blocked cell (only bridges are kept here)
+        uint8_t deck{ 0 }; // +0x15: any bridge piece covers it - the deck plane exists
+        uint8_t ramp{ 0 }; // +0x1C: a ramp covers it
+        uint8_t rampEdgeCol{ 0 }; // +0x1D: a ramp's way on / off across the column edge
+        uint8_t rampEdgeRow{ 0 }; // +0x1E: across the row edge
+        std::array<uint8_t, 2> edgeCol{}; // +0x16 / +0x17: the column edge blocked, per plane
+        std::array<uint8_t, 2> edgeRow{}; // +0x18 / +0x19: the row edge blocked, per plane
+        int32_t deckHeight{ 0 }; // the deck's height at the tile's middle (its corners' mean), px
+    };
+
+    struct BridgeGrid
+    {
+        int32_t size{ 0 };
+        std::vector<BridgeTile> tiles;
+
+        bool empty() const
+        {
+            return tiles.empty();
+        }
+        const BridgeTile * at( const int32_t row, const int32_t col ) const
+        {
+            if ( tiles.empty() || row < 0 || col < 0 || row >= size || col >= size )
+                return nullptr;
+            return &tiles[static_cast<size_t>( row ) * static_cast<size_t>( size ) + static_cast<size_t>( col )];
+        }
+        BridgeTile * at( const int32_t row, const int32_t col )
+        {
+            return const_cast<BridgeTile *>( static_cast<const BridgeGrid *>( this )->at( row, col ) );
+        }
+    };
+
+    // Per map level; filled by buildBridgeGrid when the adventure screen shows a level.
+    std::vector<BridgeGrid> bridgeGrids;
+
+    const BridgeTile * bridgeTile( const int32_t level, const int32_t row, const int32_t col )
+    {
+        if ( level < 0 || static_cast<size_t>( level ) >= bridgeGrids.size() )
+            return nullptr;
+        return bridgeGrids[static_cast<size_t>( level )].at( row, col );
+    }
 
     struct TileCoordHash
     {
@@ -247,13 +299,209 @@ namespace
         }
     };
 
+    // Whether the tile is open water to a ship (not land as FUN_00405350 counts it, not solid rock).
+    bool seaWater( const H4Map::MapData & map, const int32_t level, const int32_t row, const int32_t col )
+    {
+        const H4Map::Tile & tile = map.levels[static_cast<size_t>( level )].at( row, col );
+        return tile.exists && !H4Map::isStoneTile( tile ) && !isLandTerrain( tile );
+    }
+
+    // Sea travel (ADVENTURE_MAP.md 58): set by the screen while the played army is on a ship. Its
+    // path finder then walks water only (FUN_004FEA80's ship rule: a tile FUN_00405350 calls land is
+    // shut, and a diagonal step needs both tiles beside it to be water) at 100 a step.
+    bool seaMode = false;
+    // The ships standing free on the shown level: a walking army may end its path on one - it
+    // boards - but never goes through one. In heroes4.exe a ship is an army object like any other.
+    std::unordered_set<TileCoord, TileCoordHash> boardableShips;
+
+    // Whether a land army can stand on the tile on that plane (heroes4.exe FUN_004CBC10 with the
+    // land rule of FUN_004FEA80): the ground needs land terrain and no blocking cell, a bridge's
+    // deck only needs a bridge piece there (it is land whatever lies under it). Armies and heroes
+    // (`occupied`) block both. In sea mode the ground needs water instead.
     bool isPassable( const H4Map::MapData & map, const int32_t level, const int32_t row, const int32_t col,
-                      const std::unordered_set<TileCoord, TileCoordHash> & occupied )
+                      const std::unordered_set<TileCoord, TileCoordHash> & occupied, const uint8_t plane = 0 )
     {
         const auto & tile = map.levels[static_cast<size_t>( level )].at( row, col );
-        if ( !tile.exists || H4Map::isStoneTile( tile ) || !isLandTerrain( tile ) )
-            return false;
+        const BridgeTile * bridge = bridgeTile( level, row, col );
+        if ( seaMode ) {
+            if ( plane != 0 || !tile.exists || H4Map::isStoneTile( tile ) || isLandTerrain( tile ) )
+                return false;
+            if ( bridge != nullptr && bridge->groundBlocked != 0 )
+                return false;
+            return occupied.find( TileCoord{ row, col } ) == occupied.end();
+        }
+        if ( plane == 0 && boardableShips.count( TileCoord{ row, col } ) != 0 )
+            return true;
+        if ( plane == 1 ) {
+            if ( !tile.exists || bridge == nullptr || bridge->deck == 0 )
+                return false;
+        }
+        else {
+            if ( !tile.exists || H4Map::isStoneTile( tile ) || !isLandTerrain( tile ) )
+                return false;
+            if ( bridge != nullptr && bridge->groundBlocked != 0 )
+                return false;
+        }
         return occupied.find( TileCoord{ row, col } ) == occupied.end();
+    }
+
+    // Fills bridgeGrids[level] from the level's bridge pieces as heroes4.exe's FUN_004D6530 counts
+    // them into its tiles (ADVENTURE_MAP.md 57): every cell of a bridge (majorType 10) gets a deck
+    // (object vtable +0x3C), every cell of a ramp (minor 1) is a ramp (+0x44); a blocked cell blocks
+    // the ground there and its four edges on the ground; each per-plane edge the model sets blocks
+    // that edge on that plane (model flag 1 = ground = plane 0, flag 0 = deck = plane 1); and a
+    // ramp's rim edges that the model leaves open on the ground are its ways on and off.
+    void buildBridgeGrid( const H4Map::MapData & map, const int32_t level )
+    {
+        if ( level < 0 || static_cast<size_t>( level ) >= map.levels.size() )
+            return;
+        if ( bridgeGrids.size() < map.levels.size() )
+            bridgeGrids.resize( map.levels.size() );
+        BridgeGrid & grid = bridgeGrids[static_cast<size_t>( level )];
+        grid = BridgeGrid{};
+        const int32_t size = map.levels[static_cast<size_t>( level )].size();
+        for ( const H4Map::PlacedObject & object : map.objects ) {
+            if ( object.level != level || object.majorType != "bridge" )
+                continue;
+            const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
+            if ( model == nullptr )
+                continue;
+            if ( grid.tiles.empty() ) {
+                grid.size = size;
+                grid.tiles.assign( static_cast<size_t>( size ) * static_cast<size_t>( size ), BridgeTile{} );
+            }
+            std::string minor = model->minorType;
+            std::transform( minor.begin(), minor.end(), minor.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+            const bool ramp = minor == "ramp";
+            // The art stands at its anchor vertex's height; the deck heights are above that.
+            const int32_t anchorHeight = static_cast<size_t>( level ) < map.vertices.size() ? map.vertices[static_cast<size_t>( level )].height( object.row, object.col ) : 0;
+            const int32_t h = model->footprintHeight, w = model->footprintWidth;
+            // Footprint cell (x, y) is TileGrid (row + 1 + x, col + 1 + y).
+            const auto tile = [&]( const int32_t x, const int32_t y ) { return grid.at( object.row + 1 + x, object.col + 1 + y ); };
+            for ( int32_t x = 0; x <= h; ++x )
+                for ( int32_t y = 0; y <= w; ++y ) {
+                    BridgeTile * t = tile( x, y );
+                    if ( t == nullptr )
+                        continue;
+                    const bool inside = x < h && y < w;
+                    if ( inside ) {
+                        ++t->deck;
+                        t->deckHeight = std::max( t->deckHeight, anchorHeight + ( model->cornerHeight( x, y ) + model->cornerHeight( x + 1, y ) + model->cornerHeight( x, y + 1 )
+                                                                   + model->cornerHeight( x + 1, y + 1 ) )
+                                                                     / 4 );
+                        if ( ramp )
+                            ++t->ramp;
+                        if ( model->blocksCell( x, y ) ) {
+                            ++t->groundBlocked;
+                            ++t->edgeCol[0];
+                            ++t->edgeRow[0];
+                            if ( BridgeTile * right = tile( x, y + 1 ) )
+                                ++right->edgeCol[0];
+                            if ( BridgeTile * below = tile( x + 1, y ) )
+                                ++below->edgeRow[0];
+                        }
+                    }
+                    // The column edge between (x, y-1) and (x, y), for x inside the footprint.
+                    if ( x < h ) {
+                        for ( int32_t plane = 0; plane < 2; ++plane )
+                            if ( model->planeEdge( true, x, y, plane == 0 ? 1 : 0 ) )
+                                ++t->edgeCol[static_cast<size_t>( plane )];
+                        if ( ramp && ( y == 0 || y == w ) && !model->planeEdge( true, x, y, 1 ) )
+                            ++t->rampEdgeCol;
+                    }
+                    // The row edge between (x-1, y) and (x, y), for y inside the footprint.
+                    if ( y < w ) {
+                        for ( int32_t plane = 0; plane < 2; ++plane )
+                            if ( model->planeEdge( false, x, y, plane == 0 ? 1 : 0 ) )
+                                ++t->edgeRow[static_cast<size_t>( plane )];
+                        if ( ramp && ( x == 0 || x == h ) && !model->planeEdge( false, x, y, 1 ) )
+                            ++t->rampEdgeRow;
+                    }
+                }
+        }
+    }
+
+    // The height a hero on a bridge's deck is drawn at: the deck's over the tile (the terrain height
+    // plus the model's corner heights; -1 off the deck).
+    int32_t bridgeDeckHeight( const int32_t level, const TileCoord & tile )
+    {
+        if ( tile.plane == 0 )
+            return -1;
+        const BridgeTile * bridge = bridgeTile( level, tile.row, tile.col );
+        return bridge != nullptr ? bridge->deckHeight : -1;
+    }
+
+    // The plane an army standing on the tile is on: the deck when there is one and the ground there
+    // is no place to stand (water, or a bridge's blocked cell). 🟡 The original keeps the plane in
+    // the army's position; the engine only has row and column, so it works it out.
+    // The tiles (level, row, col) where a hero stepped onto a bridge's deck and stands: over land a
+    // deck tile has both planes, so where the walk ended decides.
+    std::set<std::tuple<int32_t, int32_t, int32_t>> deckStands;
+
+    uint8_t standingPlane( const H4Map::MapData & map, const int32_t level, const int32_t row, const int32_t col )
+    {
+        const BridgeTile * bridge = bridgeTile( level, row, col );
+        if ( bridge == nullptr || bridge->deck == 0 )
+            return 0;
+        if ( deckStands.count( { level, row, col } ) != 0 )
+            return 1;
+        const H4Map::Tile & tile = map.levels[static_cast<size_t>( level )].at( row, col );
+        return bridge->groundBlocked != 0 || !isLandTerrain( tile ) ? 1 : 0;
+    }
+
+    // FUN_004D7BD0: whether the step from `from` (with its plane) changes plane - onto a ramp from
+    // the ground or off a ramp from the deck, across one of the ramp's way-on edges. A diagonal
+    // does when either of its straight halves does, from either end.
+    bool bridgeTransition( const H4Map::MapData & map, const int32_t level, const TileCoord & from, const int32_t dRow, const int32_t dCol )
+    {
+        const TileCoord to{ from.row + dRow, from.col + dCol, from.plane };
+        if ( !map.levels[static_cast<size_t>( level )].at( to.row, to.col ).exists )
+            return false;
+        if ( dRow != 0 && dCol != 0 )
+            return bridgeTransition( map, level, from, dRow, 0 ) || bridgeTransition( map, level, from, 0, dCol ) || bridgeTransition( map, level, to, -dRow, 0 )
+                   || bridgeTransition( map, level, to, 0, -dCol );
+        const BridgeTile * source = bridgeTile( level, from.row, from.col );
+        const BridgeTile * target = bridgeTile( level, to.row, to.col );
+        if ( from.plane == 1 && ( source == nullptr || source->ramp == 0 ) )
+            return false;
+        const bool targetRamp = target != nullptr && target->ramp != 0;
+        if ( ( from.plane == 1 ) == targetRamp )
+            return false;
+        // The edge sits on the tile on its high side.
+        const bool upward = dRow > 0 || dCol > 0;
+        const BridgeTile * high = upward ? target : source;
+        if ( high == nullptr )
+            return false;
+        return ( dCol != 0 ? high->rampEdgeCol : high->rampEdgeRow ) != 0;
+    }
+
+    // FUN_004D79D0: whether the edge crossed by the step is closed on the army's plane. A step that
+    // changes plane is closed only when the other plane is missing at the target (no deck there,
+    // or the ground blocked); a diagonal is closed when any of the four straight edges around its
+    // corner is.
+    bool bridgeEdgeBlocked( const H4Map::MapData & map, const int32_t level, const TileCoord & from, const int32_t dRow, const int32_t dCol )
+    {
+        const TileCoord to{ from.row + dRow, from.col + dCol, from.plane };
+        if ( !map.levels[static_cast<size_t>( level )].at( to.row, to.col ).exists )
+            return true;
+        const bool diagonal = dRow != 0 && dCol != 0;
+        if ( diagonal
+             && ( bridgeEdgeBlocked( map, level, from, dRow, 0 ) || bridgeEdgeBlocked( map, level, from, 0, dCol ) || bridgeEdgeBlocked( map, level, to, -dRow, 0 )
+                  || bridgeEdgeBlocked( map, level, to, 0, -dCol ) ) )
+            return true;
+        const BridgeTile * target = bridgeTile( level, to.row, to.col );
+        if ( bridgeTransition( map, level, from, dRow, dCol ) ) {
+            if ( from.plane == 0 )
+                return target == nullptr || target->deck == 0;
+            return target != nullptr && target->groundBlocked != 0;
+        }
+        if ( diagonal )
+            return false;
+        const bool upward = dRow > 0 || dCol > 0;
+        const BridgeTile * high = upward ? target : bridgeTile( level, from.row, from.col );
+        if ( high == nullptr )
+            return false;
+        return ( dCol != 0 ? high->edgeCol : high->edgeRow )[from.plane == 0 ? 0 : 1] != 0;
     }
 
     // Cheapest path over 8-directional adjacency (Dijkstra). Returns the path from (excluding) the
@@ -289,6 +537,8 @@ namespace
 
     int32_t stepCost( const H4Map::MapData & map, const int32_t level, const TileCoord & from, const TileCoord & to )
     {
+        if ( seaMode ) // a ship: 100 a step whatever the water, half as much again for a diagonal (FUN_004FF180)
+            return to.row != from.row && to.col != from.col ? 150 : 100;
         const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( level )];
         const H4Map::Tile & fromTile = grid.at( from.row, from.col );
         const H4Map::Tile & toTile = grid.at( to.row, to.col );
@@ -333,20 +583,30 @@ namespace
                                       const std::unordered_set<TileCoord, TileCoordHash> & occupied,
                                       const std::unordered_set<TileCoord, TileCoordHash> & objectBlocked )
     {
-        if ( start == target || !isPassable( map, level, target.row, target.col, occupied ) )
+        if ( start == target
+             || ( !isPassable( map, level, target.row, target.col, occupied, 0 ) && !isPassable( map, level, target.row, target.col, occupied, 1 ) ) )
             return {};
 
         constexpr std::array<std::pair<int32_t, int32_t>, 8> directions{
             { { -1, -1 }, { -1, 0 }, { -1, 1 }, { 0, -1 }, { 0, 1 }, { 1, -1 }, { 1, 0 }, { 1, 1 } } };
         constexpr int32_t noDirection = 8; // the start state, entered from nowhere
         constexpr int32_t stateDirections = 9;
+        // The state is (tile, plane, direction entered in): a bridge's deck and the water under it
+        // are different places (ADVENTURE_MAP.md 57).
+        const bool bridges = static_cast<size_t>( level ) < bridgeGrids.size() && !bridgeGrids[static_cast<size_t>( level )].empty();
 
         const int32_t size = map.levels[static_cast<size_t>( level )].size();
         const auto stateOf = [size]( const TileCoord & tile, const int32_t direction ) {
-            return ( static_cast<size_t>( tile.row ) * static_cast<size_t>( size ) + static_cast<size_t>( tile.col ) ) * stateDirections
+            return ( ( static_cast<size_t>( tile.row ) * static_cast<size_t>( size ) + static_cast<size_t>( tile.col ) ) * 2 + tile.plane ) * stateDirections
                    + static_cast<size_t>( direction );
         };
-        const size_t stateCount = static_cast<size_t>( size ) * static_cast<size_t>( size ) * stateDirections;
+        const auto tileOf = [size]( const size_t state ) {
+            const size_t cell = state / stateDirections;
+            const size_t tileIndex = cell / 2;
+            return TileCoord{ static_cast<int32_t>( tileIndex / static_cast<size_t>( size ) ), static_cast<int32_t>( tileIndex % static_cast<size_t>( size ) ),
+                              static_cast<uint8_t>( cell % 2 ) };
+        };
+        const size_t stateCount = static_cast<size_t>( size ) * static_cast<size_t>( size ) * 2 * stateDirections;
         std::vector<int64_t> cost( stateCount, std::numeric_limits<int64_t>::max() );
         std::vector<size_t> cameFrom( stateCount, std::numeric_limits<size_t>::max() );
 
@@ -363,23 +623,36 @@ namespace
             if ( currentCost != cost[state] )
                 continue; // a stale entry, beaten since it was queued
             const int32_t direction = static_cast<int32_t>( state % stateDirections );
-            const size_t tileIndex = state / stateDirections;
-            const TileCoord current{ static_cast<int32_t>( tileIndex / static_cast<size_t>( size ) ), static_cast<int32_t>( tileIndex % static_cast<size_t>( size ) ) };
+            const TileCoord current = tileOf( state );
             if ( current == target ) {
                 reached = state;
                 break;
             }
+            // A ship in the way is boarded, not sailed or walked through.
+            if ( !seaMode && current.plane == 0 && boardableShips.count( current ) != 0 )
+                continue;
             for ( int32_t next = 0; next < 8; ++next ) {
                 const auto [dRow, dCol] = directions[static_cast<size_t>( next )];
-                const TileCoord to{ current.row + dRow, current.col + dCol };
+                TileCoord to{ current.row + dRow, current.col + dCol, current.plane };
                 if ( to.row < 0 || to.col < 0 || to.row >= size || to.col >= size )
                     continue;
-                if ( !isPassable( map, level, to.row, to.col, occupied ) )
+                // FUN_00497810: a ramp's edge moves the army to the other plane; then the edge must
+                // be open on its plane and the target standable on the new one.
+                if ( bridges ) {
+                    if ( bridgeTransition( map, level, current, dRow, dCol ) )
+                        to.plane = current.plane == 0 ? 1 : 0;
+                    if ( bridgeEdgeBlocked( map, level, current, dRow, dCol ) )
+                        continue;
+                }
+                if ( !isPassable( map, level, to.row, to.col, occupied, to.plane ) )
                     continue;
                 const bool diagonal = dRow != 0 && dCol != 0;
-                if ( diagonal
+                if ( diagonal && current.plane == 0 && to.plane == 0
                      && ( objectBlocked.count( TileCoord{ current.row + dRow, current.col } ) != 0
                           || objectBlocked.count( TileCoord{ current.row, current.col + dCol } ) != 0 ) )
+                    continue;
+                // A ship's diagonal step needs both tiles beside it to be water (FUN_004FEA80).
+                if ( seaMode && diagonal && !( seaWater( map, level, current.row + dRow, current.col ) && seaWater( map, level, current.row, current.col + dCol ) ) )
                     continue;
                 const int64_t step = stepCost( map, level, current, to );
                 const int64_t turn = ( direction != noDirection && direction != next ) ? 1 : 0;
@@ -397,10 +670,8 @@ namespace
             return {};
 
         std::vector<TileCoord> path;
-        for ( size_t state = reached; state != startState; state = cameFrom[state] ) {
-            const size_t tileIndex = state / stateDirections;
-            path.push_back( { static_cast<int32_t>( tileIndex / static_cast<size_t>( size ) ), static_cast<int32_t>( tileIndex % static_cast<size_t>( size ) ) } );
-        }
+        for ( size_t state = reached; state != startState; state = cameFrom[state] )
+            path.push_back( tileOf( state ) );
         std::reverse( path.begin(), path.end() );
         return path;
     }
@@ -1632,12 +1903,48 @@ namespace
                         mask |= 1u << terrain;
                 return mask;
             }
-            int32_t dailyMovement() const
+            // Aboard a ship (ADVENTURE_MAP.md 58): the ship's alignment 0-5 (its art is
+            // adv_actor.ships.<faction>), -1 ashore. `movement` is always the pool of where the hero
+            // is; `restMovement` keeps the other one's left today (-1: not started, a whole day's).
+            // The path finder keeps both, and a new day refills both (FUN_004FF180's two daily
+            // amounts).
+            int32_t ship{ -1 };
+            int32_t restMovement{ -1 };
+            // The player owns a lighthouse: 1000 more a day at sea (FUN_00642740, the owner's
+            // lighthouse count above 0).
+            bool lighthouse{ false };
+            bool aboard() const
+            {
+                return ship >= 0;
+            }
+            // The daily movement at sea: 1500 x Seamanship's table at 0x0098912C (100 without the
+            // skill; 125 / 150 / 200 / 250 / 300 from Basic to Grandmaster - the help texts' +25% to
+            // +200%), + 1000 with a lighthouse. ❓ Not yet: the artifacts' percentage.
+            int32_t dailySea() const
+            {
+                static constexpr std::array<int32_t, 5> percent{ 125, 150, 200, 250, 300 };
+                const int32_t mastery = skillMastery( 16 ); // seamanship
+                const int32_t table = mastery >= 0 && mastery < 5 ? percent[static_cast<size_t>( mastery )] : 100;
+                return 1500 * table / 100 + ( lighthouse ? 1000 : 0 );
+            }
+            int32_t dailyLand() const
             {
                 int32_t total = 1500;
                 for ( const TimedBonus & bonus : movementBonuses )
                     total += bonus.amount;
                 return total;
+            }
+            // The day's movement where the hero is now.
+            int32_t dailyMovement() const
+            {
+                return aboard() ? dailySea() : dailyLand();
+            }
+            // Embarking or landing: the pools trade places.
+            void swapMovementPools( const bool toShip )
+            {
+                const int32_t other = restMovement >= 0 ? restMovement : ( toShip ? dailySea() : dailyLand() );
+                restMovement = movement;
+                movement = other;
             }
             // The hero's skills as (skill id, mastery 0-4), filled from startingSkills when the hero
             // starts and changed by what teaches it (skillsSet: filled).
@@ -2242,11 +2549,12 @@ namespace
         return text;
     }
 
-    // table.heroes.h4d (text.h4r): keyword -> Name, and the keywords of every allowed hero by
-    // "<class>/<sex>", in table order.
+    // table.heroes.h4d (text.h4r): keyword -> Name and Biography, and the keywords of every allowed
+    // hero by "<class>/<sex>", in table order.
     struct HeroTable
     {
         std::map<std::string, std::string> names;
+        std::map<std::string, std::string> biographies;
         std::map<std::string, std::vector<std::string>> byClass;
     };
     const HeroTable & heroTable()
@@ -2270,6 +2578,8 @@ namespace
                     std::string key = cells[0];
                     std::transform( key.begin(), key.end(), key.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
                     result.names[key] = cells[1];
+                    if ( cells.size() >= 5 )
+                        result.biographies[key] = cells[4];
                     if ( cells.size() >= 6 && cells[5] == "X" && !cells[1].empty() ) {
                         std::string group = cells[3] + "/" + cells[2];
                         std::transform( group.begin(), group.end(), group.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
@@ -2382,6 +2692,84 @@ namespace
             }
         }
         return {};
+    }
+
+    // The eleven base classes (0 Knight .. 10 Barbarian): table keys, strings.text names ("knight")
+    // and their alignments' "<alignment>.town" names (0 life, 1 order, 2 death, 3 chaos, 4 nature,
+    // 5 might; the class record's alignment, SKILLS.md 7c).
+    constexpr std::array<const char *, 11> baseClassKeys{ "knight", "priest", "lord", "mage", "death_knight", "necromancer",
+                                                          "thief", "sorcerer", "archer", "druid", "barbarian" };
+    constexpr std::array<const char *, 11> baseClassNames{ "Knight", "Priest", "Lord", "Mage", "Death Knight", "Necromancer",
+                                                           "Thief", "Sorcerer", "Archer", "Druid", "Barbarian" };
+    constexpr std::array<const char *, 6> alignmentNames{ "Life", "Order", "Death", "Chaos", "Nature", "Might" };
+
+    // What a tavern offers (ADVENTURE_MAP.md 56c). The price per class is heroes4.exe FUN_007373E0:
+    // `alignment` -1 (the map's taverns) 2000 for every class; a Might town 1500 for the Barbarian,
+    // 2500 for the other might classes and none of the magic ones; any other town by FUN_0051ECF0's
+    // relation of the two alignments - the same 1500, a neighbour on the wheel 2000, anything else
+    // (Might included) none. The heroes are the roster's allowed ones of each class and sex
+    // (FUN_006681E0); 🟡 "least used first" is approximated by leaving out the heroes on the map
+    // (all of them when that leaves none).
+    std::array<Game::HireHeroClass, 11> hireHeroClasses( const int32_t alignment, const std::vector<H4Map::Hero> & heroesInPlay, const uint32_t gameSeed )
+    {
+        const auto relation = [alignment]( const int32_t other ) {
+            if ( alignment == other )
+                return 0;
+            if ( alignment == 5 || other == 5 )
+                return 2;
+            const int32_t step = ( ( alignment - other ) + 5 ) % 5;
+            return step == 1 || step == 4 ? 1 : 3;
+        };
+        std::unordered_set<std::string> inPlay;
+        for ( const H4Map::Hero & hero : heroesInPlay )
+            inPlay.insert( heroKeyword( hero, gameSeed ) );
+        std::array<Game::HireHeroClass, 11> classes;
+        for ( size_t i = 0; i < classes.size(); ++i ) {
+            Game::HireHeroClass & offer = classes[i];
+            const int32_t classAlignment = i < 10 ? static_cast<int32_t>( i / 2 ) : 5;
+            offer.magic = i < 10 && i % 2 == 1;
+            if ( alignment == -1 )
+                offer.price = 2000;
+            else if ( alignment == 5 )
+                offer.price = i == 10 ? 1500 : offer.magic ? 0 : 2500;
+            else
+                offer.price = relation( classAlignment ) == 0 ? 1500 : relation( classAlignment ) == 1 ? 2000 : 0;
+            offer.classLine = std::string( baseClassNames[i] ) + "  " + alignmentNames[static_cast<size_t>( classAlignment )];
+            for ( const uint8_t gender : { uint8_t{ 0 }, uint8_t{ 1 } } ) {
+                const auto group = heroTable().byClass.find( std::string( baseClassKeys[i] ) + ( gender == 1 ? "/male" : "/female" ) );
+                if ( group == heroTable().byClass.end() )
+                    continue;
+                for ( const std::string & keyword : group->second )
+                    if ( inPlay.count( keyword ) == 0 )
+                        offer.heroes[gender].push_back( keyword );
+                if ( offer.heroes[gender].empty() )
+                    offer.heroes[gender] = group->second;
+            }
+            H4Map::Hero sample;
+            sample.mainClass = static_cast<uint8_t>( i );
+            for ( const auto & [skill, mastery] : startingSkills( sample ) )
+                offer.skills.push_back( skillIconSprite( skill, mastery, 52 ) );
+        }
+        return classes;
+    }
+
+    // showHireHeroDialog over `classes`, with portraits (cached per dialog) and table.heroes texts.
+    Game::HireHeroChoice runHireHeroDialog( const std::string & title, const std::array<Game::HireHeroClass, 11> & classes, const int32_t gold, uint32_t & lcg )
+    {
+        std::map<std::pair<std::string, int32_t>, engine4heroes::Sprite> portraits;
+        const auto portrait = [&portraits]( const std::string & keyword, const int32_t size ) -> const engine4heroes::Sprite * {
+            auto found = portraits.find( { keyword, size } );
+            if ( found == portraits.end() )
+                found = portraits.emplace( std::make_pair( keyword, size ), heroPortrait52( keyword, size ) ).first;
+            return &found->second;
+        };
+        const auto textOf = []( const std::map<std::string, std::string> & column, const std::string & keyword ) {
+            const auto found = column.find( keyword );
+            return found != column.end() ? found->second : std::string();
+        };
+        return Game::showHireHeroDialog(
+            title, classes, gold, lcg, portrait, [&textOf]( const std::string & keyword ) { return textOf( heroTable().names, keyword ); },
+            [&textOf]( const std::string & keyword ) { return textOf( heroTable().biographies, keyword ); } );
     }
 
     // The experience a hero needs for `level` (heroes4.exe FUN_0072B4E0, ADVENTURE_MAP.md 45): 0 for
@@ -2621,34 +3009,107 @@ namespace Game
     // ❓ Not yet: the new week's and month's messages.
     constexpr int32_t dailyLandMovement = 1500;
 
-    void startNewDay( H4Map::MapData & map, Kingdom & kingdom )
+    // A Sanctuary's army comes out onto the tile it went in from (ADVENTURE_MAP.md 56d): a hero with
+    // its army record (hidden as a garrison's, hideHero), or an army without one. The object is
+    // nobody's again (vtable +0xB4 with -1). False, and it stays in, when the tile is taken.
+    // `played`: the played army's tile, which its map record may not show yet.
+    bool leaveSanctuary( H4Map::MapData & map, H4Map::PlacedObject & object, const std::optional<std::array<int32_t, 3>> & played = std::nullopt )
     {
+        if ( !object.sheltering() )
+            return false;
+        const int32_t row = object.shelterRow, col = object.shelterCol, level = object.shelterLevel;
+        const auto here = [&]( const int32_t r, const int32_t c, const int32_t l ) { return r == row && c == col && l == level; };
+        if ( played && here( ( *played )[0], ( *played )[1], ( *played )[2] ) )
+            return false;
+        for ( const H4Map::Hero & hero : map.heroes )
+            if ( here( hero.row, hero.col, hero.level ) )
+                return false;
+        for ( const H4Map::ArmyStack & stack : map.armies )
+            if ( here( stack.row, stack.col, stack.level ) && ( stack.hasHero || !stack.creatures.empty() ) )
+                return false;
+        for ( const H4Map::Ship & ship : map.ships )
+            if ( here( ship.row, ship.col, ship.level ) )
+                return false;
+        if ( object.shelterHero >= 0 && static_cast<size_t>( object.shelterHero ) < map.heroes.size() ) {
+            H4Map::Hero & hero = map.heroes[static_cast<size_t>( object.shelterHero )];
+            for ( H4Map::ArmyStack & stack : map.armies )
+                if ( stack.hasHero && stack.level == hero.level && stack.row == hero.row && stack.col == hero.col ) {
+                    stack.row = row;
+                    stack.col = col;
+                    stack.level = level;
+                    break;
+                }
+            hero.row = row;
+            hero.col = col;
+            hero.level = level;
+        }
+        else if ( object.shelterArmy >= 0 && static_cast<size_t>( object.shelterArmy ) < map.armies.size() ) {
+            H4Map::ArmyStack & stack = map.armies[static_cast<size_t>( object.shelterArmy )];
+            stack.row = row;
+            stack.col = col;
+            stack.level = level;
+        }
+        object.shelterHero = -1;
+        object.shelterArmy = -1;
+        object.owner = 6;
+        return true;
+    }
+
+    // Returns true when an army left a Sanctuary (the screen has to show it again).
+    bool startNewDay( H4Map::MapData & map, Kingdom & kingdom, const std::optional<std::array<int32_t, 3>> & played = std::nullopt )
+    {
+        bool evicted = false;
         ++kingdom.day;
         // Each army's day (ADVENTURE_MAP.md 52): the movement boosters' timed effects count down
         // (FUN_00651E90's day counts) and the day's movement includes those still running; a hero's
         // new day (the function around 0x0072DAC2) zeroes the day's mana-source share (+0x7E8) and,
         // below the maximum, regains 2 + (2 m + 2) for each spell point skill at mastery m (the ids
         // at 0x00989000) + its artifacts' bonus (FUN_00725AD0, not in yet), up to the maximum.
-        const auto newDay = []( Kingdom::HeroState & state ) {
+        // A player owning a lighthouse gives its ships 1000 more movement a day (FUN_00642740).
+        const auto ownsLighthouse = [&map]( const size_t player ) {
+            return std::any_of( map.objects.begin(), map.objects.end(),
+                                [player]( const H4Map::PlacedObject & object ) { return object.level >= 0 && object.majorType == "lighthouse" && object.owner == player; } );
+        };
+        const auto newDay = [&ownsLighthouse]( Kingdom::HeroState & state, const size_t player ) {
             for ( auto bonus = state.movementBonuses.begin(); bonus != state.movementBonuses.end(); )
                 bonus = --bonus->days <= 0 ? state.movementBonuses.erase( bonus ) : bonus + 1;
             for ( auto ease = state.terrainEase.begin(); ease != state.terrainEase.end(); )
                 ease = --ease->second <= 0 ? state.terrainEase.erase( ease ) : std::next( ease );
+            state.lighthouse = ownsLighthouse( player );
             state.movement = state.dailyMovement();
+            state.restMovement = -1; // the other pool starts the day full
             state.manaRestoredPercent = 0;
             state.regainSpellPoints();
         };
-        for ( Kingdom::HeroState & hero : kingdom.heroes )
-            newDay( hero );
-        for ( Kingdom::HeroState & hero : kingdom.parked )
-            newDay( hero );
+        for ( size_t player = 0; player < kingdom.heroes.size(); ++player )
+            newDay( kingdom.heroes[player], player );
+        for ( size_t index = 0; index < kingdom.parked.size(); ++index )
+            newDay( kingdom.parked[index], index < map.heroes.size() ? map.heroes[index].player : 6 );
         for ( auto & [index, army] : kingdom.parkedArmies )
-            newDay( army );
+            newDay( army, index < map.armies.size() ? map.armies[index].player : 6 );
         static constexpr std::array<int32_t, H4Map::MATERIAL_COUNT> perDay{ 1000, 2, 2, 1, 1, 1, 1 };
         for ( H4Map::PlacedObject & object : map.objects ) {
             if ( object.level < 0 )
                 continue;
             const bool owned = object.owner < kingdom.materials.size();
+            if ( object.majorType == "sanctuary" || object.majorType == "port" ) {
+                // FUN_0080B7C0 (ADVENTURE_MAP.md 56d): an occupied one whose owner has not paid for
+                // today charges 200 gold, or evicts the army when the owner has less (vtable +0xBC:
+                // FUN_0080B630, the Sea Sanctuary's FUN_0080CEA0 puts it back on its ship); then
+                // every player's "paid" byte is cleared. ❓ Not here: it also resets the sheltered
+                // heroes' +0x1FB (health) - the engine keeps no hero health.
+                if ( object.sheltering() && owned && ( object.sanctuaryPaid & ( 1u << object.owner ) ) == 0 ) {
+                    int32_t & gold = kingdom.materials[object.owner][H4Map::MATERIAL_GOLD];
+                    if ( gold >= 200 )
+                        gold -= 200;
+                    else if ( leaveSanctuary( map, object, played ) ) {
+                        std::cout << "Evicted from the " << object.majorType << " at " << object.row + 1 << "," << object.col + 1 << ": less than 200 gold" << std::endl;
+                        evicted = true;
+                    }
+                }
+                object.sanctuaryPaid = 0;
+                continue;
+            }
             if ( object.townReady ) {
                 Game::Town::newDay( object, owned ? &kingdom.materials[object.owner] : nullptr );
                 continue;
@@ -2662,6 +3123,17 @@ namespace Game
                 const H4Map::MaterialSite site = H4Map::mineSite( object.name );
                 if ( owned && site.material >= 0 )
                     kingdom.materials[object.owner][static_cast<size_t>( site.material )] += perDay[static_cast<size_t>( site.material )];
+                continue;
+            }
+            if ( object.majorType == "tavern" ) {
+                // FUN_00470DF0: a tavern a hero was hired from restocks once its counter is past 6;
+                // otherwise the counter goes on, hired or not.
+                if ( object.tavernHired && object.tavernDays > 6 ) {
+                    object.tavernHired = false;
+                    object.tavernDays = 0;
+                }
+                else
+                    ++object.tavernDays;
                 continue;
             }
             if ( object.majorType == "mana_recharger" ) {
@@ -2687,6 +3159,7 @@ namespace Game
             H4Map::rollWeeklyStock( object, seed );
             object.stockDays = 7;
         }
+        return evicted;
     }
 
     int32_t showAdventureMapLevel( H4Map::MapData & map, Kingdom & kingdom, const std::filesystem::path & h4cPath, const int32_t viewLevel, int32_t & heroRow,
@@ -2744,9 +3217,19 @@ namespace Game
         const uint8_t heroPlayer = startingHero.player;
         // The player's heroes, in map order: the army list's rings.
         std::vector<size_t> ownHeroes;
-        // (A hero in a town's garrison is off the map, level -1, and not in the list.)
+        // (A hero in a town's garrison is off the map, level -1, and not in the list. One sheltering
+        // in a Sanctuary is off the map too, but stays in the list: picking it asks whether it
+        // leaves, ADVENTURE_MAP.md 56d.)
+        // The Sanctuary each sheltered hero / army is in (map.objects indices).
+        std::unordered_map<size_t, size_t> sanctuaryOfHero, sanctuaryOfArmy;
+        for ( size_t i = 0; i < map.objects.size(); ++i ) {
+            if ( map.objects[i].shelterHero >= 0 )
+                sanctuaryOfHero[static_cast<size_t>( map.objects[i].shelterHero )] = i;
+            if ( map.objects[i].shelterArmy >= 0 )
+                sanctuaryOfArmy[static_cast<size_t>( map.objects[i].shelterArmy )] = i;
+        }
         for ( size_t i = 0; i < map.heroes.size(); ++i )
-            if ( map.heroes[i].player == heroPlayer && map.heroes[i].level >= 0 )
+            if ( map.heroes[i].player == heroPlayer && ( map.heroes[i].level >= 0 || sanctuaryOfHero.count( i ) != 0 ) )
                 ownHeroes.push_back( i );
         // ... and its armies without a hero (map.armies indices), after the heroes in the list.
         std::vector<size_t> ownArmies;
@@ -2856,8 +3339,11 @@ namespace Game
             const int32_t colour = keyColour( object.name );
             return colour >= 0 && ( kingdom.keys[heroPlayer] >> colour & 1 ) != 0;
         };
+        // Bridges keep their blocking in the bridge grid: a blocked bridge cell is closed on the
+        // ground only, its deck is walked on (ADVENTURE_MAP.md 57).
+        buildBridgeGrid( map, viewLevel );
         for ( const H4Map::PlacedObject & object : map.objects ) {
-            if ( object.level != viewLevel || gateOpen( object ) )
+            if ( object.level != viewLevel || gateOpen( object ) || object.majorType == "bridge" )
                 continue;
             // Objects are zero-based game coordinates; `occupied` is TileGrid (+1).
             const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
@@ -2992,6 +3478,9 @@ namespace Game
         // Two hands passing a stack (cursor.exchange in heroes4.exe), over another of the player's
         // armies; the same layout as the horses.
         const MoveCursor exchangeCursor = loadMoveCursor( "layers.cursor.exchange.h4d" );
+        const MoveCursor boatMoveCursor = loadMoveCursor( "layers.cursor.boat_move.h4d" );
+        const MoveCursor boatActivateCursor = loadMoveCursor( "layers.cursor.boat_activate.h4d" );
+        const MoveCursor anchorCursor = loadMoveCursor( "layers.cursor.anchor.h4d" );
         struct MenuButtonArt {
             engine4heroes::Sprite normal;
             engine4heroes::Sprite glow;
@@ -3508,10 +3997,47 @@ namespace Game
             const bool toFriend = friendAt.count( target ) != 0;
             if ( toFriend )
                 occupied.erase( target );
+            const TileCoord heroTile{ heroRow, heroCol, standingPlane( map, heroLevel, heroRow, heroCol ) };
+            // From a ship, a free land tile is reached by sailing to a water tile beside it (the cheapest
+            // way there) and landing in one step from that tile; the diagonal may not cut the corner of a
+            // blocked tile (ADVENTURE_MAP.md 58d). A path over land, or to water, is the plain search.
+            const auto routeTo = [&]( const TileCoord & goal ) -> std::vector<TileCoord> {
+                if ( !seaMode || seaWater( map, heroLevel, goal.row, goal.col ) )
+                    return findPath( map, heroLevel, heroTile, goal, occupied, objectBlocked );
+                seaMode = false;
+                const bool free = isPassable( map, heroLevel, goal.row, goal.col, occupied, 0 ) && boardableShips.count( goal ) == 0;
+                seaMode = true;
+                if ( !free )
+                    return {};
+                std::vector<TileCoord> best;
+                int64_t bestCost = std::numeric_limits<int64_t>::max();
+                for ( int32_t dRow = -1; dRow <= 1; ++dRow )
+                    for ( int32_t dCol = -1; dCol <= 1; ++dCol ) {
+                        const TileCoord from{ goal.row + dRow, goal.col + dCol };
+                        if ( ( dRow == 0 && dCol == 0 ) || from.row < 0 || from.col < 0 || from.row >= map.levels[static_cast<size_t>( heroLevel )].size() || from.col >= map.levels[static_cast<size_t>( heroLevel )].size()
+                             || !seaWater( map, heroLevel, from.row, from.col ) )
+                            continue;
+                        if ( dRow != 0 && dCol != 0 && ( objectBlocked.count( TileCoord{ from.row, goal.col } ) != 0 || objectBlocked.count( TileCoord{ goal.row, from.col } ) != 0 ) )
+                            continue;
+                        std::vector<TileCoord> way;
+                        if ( !( from == TileCoord{ heroRow, heroCol } ) ) {
+                            way = findPath( map, heroLevel, heroTile, from, occupied, objectBlocked );
+                            if ( way.empty() )
+                                continue;
+                        }
+                        way.push_back( goal );
+                        const int64_t cost = pathCost( map, heroLevel, TileCoord{ heroRow, heroCol }, way );
+                        if ( cost < bestCost ) {
+                            bestCost = cost;
+                            best = std::move( way );
+                        }
+                    }
+                return best;
+            };
             std::vector<TileCoord> path;
             const auto visitable = visitableAt.find( target );
             if ( visitable == visitableAt.end() ) {
-                path = findPath( map, heroLevel, TileCoord{ heroRow, heroCol }, target, occupied, objectBlocked );
+                path = routeTo( target );
             }
             else {
                 // Pointing at one of the object's gate cells (a town has two side by side) picks that
@@ -3521,9 +4047,20 @@ namespace Game
                 for ( const auto & [outside, inside] : gates ) {
                     if ( onGate && !( inside == target ) )
                         continue;
+                    // A ship steps onto land only where the object's class accepts it: t_adv_ferry, whirlpool,
+                    // shipwreck survivor, ocean bottle, lighthouse, the luck and morale objects and the sea
+                    // sanctuary answer non-zero at vtable +0x34 (FUN_004FEA80's ship rule, ADVENTURE_MAP.md 58c);
+                    // any other object is visited from the water where it stands, or from the shore after
+                    // landing beside it (its entrance then faces land).
+                    if ( seaMode && seaWater( map, heroLevel, outside.row, outside.col ) && !seaWater( map, heroLevel, inside.row, inside.col ) ) {
+                        static const std::unordered_set<std::string> fromBoat{ "lighthouse", "ocean_bottle", "ferry", "whirlpool", "shipwreck_survivor", "port", "buoy",
+                                                                             "clover_field", "dolphin_school", "faerie_ring", "oyster", "rainbow", "fountain" };
+                        if ( fromBoat.count( map.objects[visitables[visitable->second].object].majorType ) == 0 )
+                            continue;
+                    }
                     std::vector<TileCoord> way;
                     if ( !( outside == TileCoord{ heroRow, heroCol } ) ) {
-                        way = findPath( map, heroLevel, TileCoord{ heroRow, heroCol }, outside, occupied, objectBlocked );
+                        way = routeTo( outside );
                         if ( way.empty() )
                             continue;
                     }
@@ -5108,8 +5645,49 @@ namespace Game
         // - most of them do, the game rolls it at start - falls back to the coloured marker.
         // A played heroless army walks as its leading creature (the adventure map's own creature
         // actor, as ObjectRenderer::addArmies draws a stack without a hero).
-        const std::string heroActor = idle ? std::string() : playingArmy ? AdvActor::creatureResource( armyLeader )
+        const std::string landActor = idle ? std::string() : playingArmy ? AdvActor::creatureResource( armyLeader )
                                                   : AdvActor::heroResource( startingHero.mainClass, startingHero.gender, startingHero.portrait );
+        // On a ship (ADVENTURE_MAP.md 58) the army is drawn as the ship, in its faction's art. A hero
+        // the map saves aboard (a ship at its start tile with the hero on board) starts that way: the
+        // ship becomes the hero's, and is no longer a separate object on the map.
+        bool startedAboard = false;
+        if ( !idle && heroPlayer < kingdom.heroes.size() ) {
+            Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+            if ( !state.started && !state.aboard() && !playingArmy ) {
+                const auto boat = std::find_if( map.ships.begin(), map.ships.end(), [&startingHero]( const H4Map::Ship & ship ) {
+                    return ship.heroOnBoard && ship.level == startingHero.level && ship.row == startingHero.row && ship.col == startingHero.col;
+                } );
+                if ( boat != map.ships.end() ) {
+                    state.ship = boat->alignment < 0 ? 6 : boat->alignment; // never "not aboard"
+                    map.ships.erase( boat );
+                    state.lighthouse = std::any_of( map.objects.begin(), map.objects.end(), [heroPlayer]( const H4Map::PlacedObject & object ) {
+                        return object.level >= 0 && object.majorType == "lighthouse" && object.owner == heroPlayer;
+                    } );
+                    startedAboard = true; // its sea movement is worked out once the skills are known
+                }
+            }
+        }
+        // H4_TEST_ABOARD=<row>,<col>: for tests only - the played hero starts aboard a generic ship on that tile.
+        if ( const char * spec = std::getenv( "H4_TEST_ABOARD" ); spec != nullptr && !idle && heroPlayer < kingdom.heroes.size() && !kingdom.heroes[heroPlayer].started
+             && !kingdom.heroes[heroPlayer].aboard() ) {
+            if ( const char * comma = std::strchr( spec, ',' ) ) {
+                occupied.erase( TileCoord{ heroRow, heroCol } );
+                heroRow = std::atoi( spec );
+                heroCol = std::atoi( comma + 1 );
+                occupied.insert( TileCoord{ heroRow, heroCol } );
+                kingdom.heroes[heroPlayer].ship = 6;
+                startedAboard = true;
+            }
+        }
+        std::string heroActor = landActor;
+        if ( !idle && heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].aboard() )
+            heroActor = AdvActor::shipResource( kingdom.heroes[heroPlayer].ship );
+        // The path finder's sea rules follow the played army; the ships free to board are the level's.
+        seaMode = !idle && heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].aboard();
+        boardableShips.clear();
+        for ( const H4Map::Ship & ship : map.ships )
+            if ( ship.level == heroLevel )
+                boardableShips.insert( TileCoord{ ship.row, ship.col } );
 
         // How the hero is animated (ADVENTURE_MAP.md 43f). A hero actor has six action groups -
         // wait, fidget, prewalk, walk, postwalk, attack - each with its own art per facing, all at
@@ -5277,8 +5855,11 @@ namespace Game
             const H4Map::VertexGrid * vertices = heroLevel < static_cast<int32_t>( map.vertices.size() ) ? &map.vertices[static_cast<size_t>( heroLevel )] : nullptr;
             if ( vertices == nullptr )
                 return 0;
-            const int32_t fromHeight = vertices->height( heroRow - 1, heroCol - 1 );
-            const int32_t toHeight = vertices->height( heroStepTo.row - 1, heroStepTo.col - 1 );
+            // On a bridge's deck, the deck's height (ADVENTURE_MAP.md 57).
+            const int32_t fromDeck = bridgeDeckHeight( heroLevel, TileCoord{ heroRow, heroCol, standingPlane( map, heroLevel, heroRow, heroCol ) } );
+            const int32_t toDeck = heroStepTo == TileCoord{ heroRow, heroCol } ? fromDeck : bridgeDeckHeight( heroLevel, heroStepTo );
+            const int32_t fromHeight = fromDeck >= 0 ? fromDeck : vertices->height( heroRow - 1, heroCol - 1 );
+            const int32_t toHeight = toDeck >= 0 ? toDeck : vertices->height( heroStepTo.row - 1, heroStepTo.col - 1 );
             return fromHeight + ( toHeight - fromHeight ) * heroStepProgress / 1000;
         };
         // Where the hero is drawn on the view surface: what an animated neighbour's repaint is
@@ -5494,6 +6075,33 @@ namespace Game
             int32_t level{};
         };
         std::optional<Relocation> pendingRelocation;
+        // The Sanctuary (a map.objects index) the played army goes into once its dialog is done
+        // (ADVENTURE_MAP.md 56d): it leaves the map and another army is played.
+        std::optional<size_t> pendingShelter;
+        // The played army goes into pendingShelter's Sanctuary: off the map as a garrisoned hero is
+        // (level -1, hideHero; an army without a hero hidden the same way), a ship with it, its
+        // state parked; it stays in the army list and comes out onto the tile it stands on now.
+        const auto shelterPlayedArmy = [&]() {
+            H4Map::PlacedObject & sanctuary = map.objects[*pendingShelter];
+            pendingShelter.reset();
+            sanctuary.shelterRow = heroRow;
+            sanctuary.shelterCol = heroCol;
+            sanctuary.shelterLevel = heroLevel;
+            if ( playingArmy ) {
+                const size_t index = *kingdom.activeArmy;
+                H4Map::ArmyStack & stack = map.armies[index];
+                stack.row = -2000 - static_cast<int32_t>( index );
+                stack.col = 0;
+                stack.level = -1;
+                sanctuary.shelterArmy = static_cast<int32_t>( index );
+                kingdom.parkedArmies[index] = kingdom.heroes[heroPlayer];
+            }
+            else {
+                hideHero( kingdom.activeHero );
+                sanctuary.shelterHero = static_cast<int32_t>( kingdom.activeHero );
+            }
+            std::cout << "Sheltered in the " << sanctuary.majorType << " at " << sanctuary.row + 1 << "," << sanctuary.col + 1 << std::endl;
+        };
         // The dialog's sound (FUN_005022A0): dialogue.treasure (0x1B), or dialogue.treasure_chest
         // (0x1C) for a treasure chest. The music is held while the dialog is open.
         int visitDialogSound = AudioId::NONE;
@@ -5846,6 +6454,8 @@ namespace Game
             kingdom.heroes[heroPlayer].skills = startingSkills( startingHero );
             kingdom.heroes[heroPlayer].skillsSet = true;
         }
+        if ( startedAboard )
+            kingdom.heroes[heroPlayer].movement = kingdom.heroes[heroPlayer].dailySea();
         easedTerrainMask = !playingArmy && heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].terrainEaseMask() : 0;
         // The hero boosters (ADVENTURE_MAP.md 45): Learning Stone, Arena, Training Grounds, Mercenary
         // Camp, Dream Teacher, the magic gems and the Tree of Knowledge. False for any other object.
@@ -6422,7 +7032,7 @@ namespace Game
             // Where an army can come out of an object: in front of one of its entrances, on land, not
             // on an object's blocked cell, not on another army (FUN_004F9EA0). Empty when every
             // entrance is taken; `blocker` then says whether an army stands there.
-            const auto landingTile = [&]( const size_t objectIndex, bool & armyInTheWay ) -> std::optional<TileCoord> {
+            const auto landingTile = [&]( const size_t objectIndex, bool & armyInTheWay, const bool water = false ) -> std::optional<TileCoord> {
                 armyInTheWay = false;
                 const H4Map::PlacedObject & target = map.objects[objectIndex];
                 const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( target.name ) );
@@ -6456,7 +7066,7 @@ namespace Game
                 for ( const AdvObject::Model::Entrance & e : model->entrances() ) {
                     const TileCoord tile{ target.row + 1 + e.outsideDx, target.col + 1 + e.outsideDy };
                     const H4Map::Tile & terrain = grid.at( tile.row, tile.col );
-                    if ( !terrain.exists || !isLandTerrain( terrain ) || blockedByObject( tile ) )
+                    if ( !terrain.exists || ( water ? isLandTerrain( terrain ) : !isLandTerrain( terrain ) ) || blockedByObject( tile ) )
                         continue;
                     if ( armyThere( tile ) ) {
                         armyInTheWay = true;
@@ -6472,6 +7082,79 @@ namespace Game
                 visitDialogSound = sound;
                 visitDialog = [title, text]() { Game::showAdventureMessage( title, text, {} ); };
             };
+
+            if ( type == "whirlpool" ) {
+                // t_adv_whirlpool, visit FUN_00477220 (ADVENTURE_MAP.md 58c): the other whirlpools that have
+                // room at an entrance (FUN_004F9EA0), one drawn by the global LCG. None: "Denied" (an army
+                // of one's own in every exit's way: "Denied_own_army"). Otherwise "initial", the ship is taken
+                // there (FUN_00723E70) and the callback FUN_004776E0 costs the troops.
+                const std::string title = objectTextFor( "whirlpool", "", "name" );
+                std::vector<std::pair<size_t, TileCoord>> exits;
+                bool blocked = false;
+                for ( size_t i = 0; i < map.objects.size(); ++i ) {
+                    if ( i == visited.object || map.objects[i].majorType != "whirlpool" || map.objects[i].level < 0 )
+                        continue;
+                    bool inTheWay = false;
+                    if ( const std::optional<TileCoord> tile = landingTile( i, inTheWay, true ) )
+                        exits.emplace_back( i, *tile );
+                    else
+                        blocked = blocked || inTheWay;
+                }
+                if ( exits.empty() ) {
+                    show( title, objectTextFor( "whirlpool", "", blocked ? "Denied_own_army" : "Denied" ), AudioId::NONE );
+                    return true;
+                }
+                // 🟡 The original draws from the game's global LCG; the engine seeds one per visit.
+                uint32_t lcg = map.gameSeed ^ ( static_cast<uint32_t>( kingdom.day ) * 0x9E3779B9u ) ^ ( static_cast<uint32_t>( visited.object ) * 7919u );
+                lcg = lcg * 0x343FDu + 0x269EC3u;
+                const auto & [otherIndex, exit] = exits[( ( lcg >> 16 ) & 0x7FFF ) % exits.size()];
+                const std::string text = objectTextFor( "whirlpool", "", "initial" );
+                const int32_t level = map.objects[otherIndex].level;
+                const TileCoord to = exit;
+                std::cout << title << where << ": " << text << " -> " << to.row << "," << to.col << std::endl;
+                visitDialogSound = AudioId::NONE;
+                visitDialog = [&, title, text, to, level]() {
+                    if ( std::getenv( "H4_AUTO_YES" ) == nullptr )
+                        Game::showAdventureMessage( title, text, {} );
+                    // FUN_004776E0: every creature type in the army loses a tenth of its number (rounded
+                    // up; one creature alone is spared unless something else in the army was hurt).
+                    // ❓ Not yet: the hero's own health, and the battle an enemy at the exit means.
+                    bool heroAffected = false, reduced = false;
+                    for ( const ArmySlotInfo & slot : army )
+                        heroAffected = heroAffected || slot.hero;
+                    std::vector<int32_t> types;
+                    for ( const ArmySlotInfo & slot : army )
+                        if ( !slot.hero && slot.count > 0 && std::find( types.begin(), types.end(), slot.creature ) == types.end() )
+                            types.push_back( slot.creature );
+                    for ( size_t t = 0; t < types.size(); ++t ) {
+                        int32_t total = 0;
+                        for ( const ArmySlotInfo & slot : army )
+                            if ( !slot.hero && slot.creature == types[t] )
+                                total += slot.count;
+                        int32_t kill = total < 2 ? 1 : ( total + 9 ) / 10;
+                        if ( kill < total )
+                            reduced = true;
+                        else if ( !heroAffected && !reduced && t + 1 == types.size() )
+                            kill = total - 1;
+                        for ( ArmySlotInfo & slot : army ) {
+                            if ( kill <= 0 )
+                                break;
+                            if ( slot.hero || slot.creature != types[t] || slot.count <= 0 )
+                                continue;
+                            if ( kill < slot.count ) {
+                                slot.count -= kill;
+                                kill = 0;
+                            }
+                            else {
+                                kill -= slot.count;
+                                slot = ArmySlotInfo{};
+                            }
+                        }
+                    }
+                    pendingRelocation = Relocation{ to, level };
+                };
+                return true;
+            }
 
             if ( type == "subterranean_gate" ) {
                 // t_adv_subterranean_gate, visit FUN_0046E8B0: the tunnel paired with it at game start
@@ -7252,6 +7935,183 @@ namespace Game
                 };
                 return true;
             }
+            if ( object.majorType == "sanctuary" || object.majorType == "port" ) {
+                // t_sanctuary / t_sea_sanctuary ("port"), both visited by FUN_0080B120 (ADVENTURE_MAP.md
+                // 56d): the dialog FUN_0080C0D0 with sound 0x13 (dialogue.sanctuary) and one of three
+                // texts - "Denied" with Enter disabled while an army is inside (FUN_0063FCB0), "paid"
+                // when the visitor's player paid today (+0x9C + player), else "Initial" with Enter
+                // disabled under 200 gold. Enter (result 1): 200 gold unless paid (FUN_007E3D80, the
+                // paid byte set), the Sanctuary becomes the visitor's (vtable +0xB4, FUN_0080BCE0) and
+                // the army goes inside (FUN_004BAF30).
+                const std::string type = object.majorType;
+                const std::string title = adventureObjectText( type, "", "name" );
+                visitDialogSound = AudioId::DIALOGUE_SANCTUARY;
+                const bool full = object.sheltering();
+                const bool paid = ( object.sanctuaryPaid & ( 1u << player ) ) != 0;
+                const std::string text = adventureObjectText( type, "", full ? "Denied" : paid ? "paid" : "Initial" );
+                const bool canEnter = !full && ( paid || kingdom.materials[player][H4Map::MATERIAL_GOLD] >= 200 );
+                std::cout << title << where << ": " << text << ( canEnter ? "" : " (Enter disabled)" ) << std::endl;
+                const size_t objectIndex = visited.object;
+                visitDialog = [&, title, text, canEnter, paid, objectIndex, player]() {
+                    const bool enter = std::getenv( "H4_AUTO_YES" ) != nullptr ? canEnter : Game::showSanctuaryDialog( title, text, canEnter );
+                    if ( !enter )
+                        return;
+                    H4Map::PlacedObject & sanctuary = map.objects[objectIndex];
+                    if ( !paid ) {
+                        kingdom.materials[player][H4Map::MATERIAL_GOLD] -= 200;
+                        sanctuary.sanctuaryPaid |= static_cast<uint8_t>( 1u << player );
+                    }
+                    sanctuary.owner = player;
+                    pendingShelter = objectIndex;
+                    drawMaterials( true );
+                };
+                return true;
+            }
+            if ( object.majorType == "shipyard" ) {
+                // t_adv_shipyard, visit FUN_0046A3B0 (ADVENTURE_MAP.md 58a): a visitor who is not the
+                // owner and has no living hero gets "no_heroes"; otherwise the shipyard becomes the
+                // visitor's (vtable +0xB4) and FUN_00469CA0 runs: no free water beside it - "full"; not
+                // enough of 1000 gold and 10 wood - "denied"; else the question "initial" with the price
+                // and, on Okay, a new ship of the visitor's faction on the free water (FUN_005200B0).
+                const std::string title = adventureObjectText( "shipyard", "", "name" );
+                visitDialogSound = AudioId::DIALOGUE_SHIPYARD;
+                const bool hasHero = !playingArmy && std::any_of( army.begin(), army.end(), []( const ArmySlotInfo & slot ) { return slot.hero; } );
+                const auto say = [&]( const char * keyword, const std::vector<std::pair<int32_t, int32_t>> & list = {} ) {
+                    std::string text = adventureObjectText( "shipyard", "", keyword );
+                    std::vector<std::string> names;
+                    for ( const auto & [material, amount] : list )
+                        names.push_back( std::to_string( amount ) + " " + std::array<const char *, 7>{ "gold", "wood", "ore", "crystal", "sulfur", "mercury", "gems" }[static_cast<size_t>( material )] );
+                    text = replaceToken( text, "%material_list", joinList( names ) );
+                    text = replaceToken( text, "%object_name", title );
+                    std::cout << title << where << ": " << text << std::endl;
+                    visitDialog = [title, text]() { Game::showAdventureMessage( title, text, {} ); };
+                };
+                if ( object.owner != player && !hasHero ) {
+                    say( "no_heroes" );
+                    return true;
+                }
+                object.owner = player;
+                // The free water: within 2 tiles of the yard's footprint, nearest first (🟡 the original
+                // scans the ring in its own order, FUN_0046A770 / FUN_004DE5E0).
+                const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
+                const int32_t h = model != nullptr ? model->footprintHeight : 1, w = model != nullptr ? model->footprintWidth : 1;
+                const int32_t r0 = object.row + 1, c0 = object.col + 1;
+                std::optional<TileCoord> spot;
+                int32_t best = 1 << 30;
+                for ( int32_t r = r0 - 2; r < r0 + h + 2; ++r )
+                    for ( int32_t c = c0 - 2; c < c0 + w + 2; ++c ) {
+                        if ( r < 0 || c < 0 || r >= map.dimension || c >= map.dimension || ( r >= r0 && r < r0 + h && c >= c0 && c < c0 + w ) )
+                            continue;
+                        const TileCoord tile{ r, c };
+                        if ( !seaWater( map, object.level, r, c ) || occupied.count( tile ) != 0 || objectBlocked.count( tile ) != 0 || boardableShips.count( tile ) != 0 )
+                            continue;
+                        const int32_t distance = std::max( std::max( r0 - r, r - ( r0 + h - 1 ) ), std::max( c0 - c, c - ( c0 + w - 1 ) ) );
+                        if ( distance < best ) {
+                            best = distance;
+                            spot = tile;
+                        }
+                    }
+                const std::vector<std::pair<int32_t, int32_t>> price{ { H4Map::MATERIAL_GOLD, 1000 }, { H4Map::MATERIAL_WOOD, 10 } };
+                if ( !spot ) {
+                    say( "full" );
+                    return true;
+                }
+                if ( kingdom.materials[player][H4Map::MATERIAL_GOLD] < 1000 || kingdom.materials[player][H4Map::MATERIAL_WOOD] < 10 ) {
+                    say( "Denied", price );
+                    return true;
+                }
+                const std::string question = replaceToken( replaceToken( adventureObjectText( "shipyard", "", "Initial" ), "%material_list", "1000 gold and 10 wood" ), "%object_name", title );
+                std::cout << title << where << ": " << question << std::endl;
+                // The ship takes its faction from the visiting hero's class (Knight/Priest life ... Barbarian
+                // might); 🟡 not traced in FUN_005200B0.
+                int32_t alignment = 6; // the archive's generic ship, for a hero whose class the map left random
+                if ( heroPlayed && !startingHero.randomClass && startingHero.mainClass < 11 )
+                    alignment = std::min<int32_t>( startingHero.mainClass / 2, 5 );
+                const TileCoord launch = *spot;
+                const int32_t level = object.level;
+                visitDialog = [&, title, question, price, alignment, launch, level, player]() {
+                    if ( std::getenv( "H4_AUTO_YES" ) == nullptr && !Game::askAdventureQuestion( title, question, price ) )
+                        return;
+                    kingdom.materials[player][H4Map::MATERIAL_GOLD] -= 1000;
+                    kingdom.materials[player][H4Map::MATERIAL_WOOD] -= 10;
+                    map.ships.push_back( { launch.row, launch.col, level, player, static_cast<int8_t>( alignment ), false } );
+                    boardableShips.insert( launch );
+                    occupied.insert( launch );
+                    std::cout << "A ship is launched at " << launch.row << "," << launch.col << std::endl;
+                    refreshAfterVisit();
+                };
+                return true;
+            }
+            if ( object.majorType == "tavern" ) {
+                // t_adv_tavern, visit FUN_004705E0 (ADVENTURE_MAP.md 56c): "empty" once a hero was hired
+                // here (until the restock, FUN_00470DF0), "denied" with no free army slot (FUN_0063FC80),
+                // otherwise the hire-hero dialog (FUN_00743F40) with every class at 2000 gold
+                // (FUN_007373E0 with no alignment). The hero bought joins the army (FUN_0063FAA0) and
+                // is paid for (FUN_007E3D80).
+                const std::string title = adventureObjectText( "tavern", "", "name" );
+                visitDialogSound = AudioId::DIALOGUE_TAVERN;
+                bool room = false;
+                for ( const ArmySlotInfo & slot : army )
+                    room = room || slot.empty();
+                if ( object.tavernHired || !room ) {
+                    const std::string text = adventureObjectText( "tavern", "", object.tavernHired ? "empty" : "denied" );
+                    std::cout << title << where << ": " << text << std::endl;
+                    visitDialog = [title, text]() { Game::showAdventureMessage( title, text, {} ); };
+                    return true;
+                }
+                std::cout << title << where << ": hire a hero for 2000 gold" << std::endl;
+                const size_t objectIndex = visited.object;
+                visitDialog = [&, objectIndex, player]() {
+                    const std::array<Game::HireHeroClass, 11> classes = hireHeroClasses( -1, map.heroes, map.gameSeed );
+                    // 🟡 The original draws from the game's global LCG; the engine seeds one per visit.
+                    uint32_t lcg = map.gameSeed ^ ( static_cast<uint32_t>( kingdom.day ) * 0x9E3779B9u ) ^ ( static_cast<uint32_t>( objectIndex ) * 7919u );
+                    int32_t & gold = kingdom.materials[player][H4Map::MATERIAL_GOLD];
+                    const Game::HireHeroChoice choice = runHireHeroDialog( adventureObjectText( "tavern", "", "name" ), classes, gold, lcg );
+                    if ( choice.heroClass < 0 )
+                        return;
+                    ArmySlotInfo * slot = nullptr;
+                    for ( ArmySlotInfo & candidate : army )
+                        if ( slot == nullptr && candidate.empty() )
+                            slot = &candidate;
+                    if ( slot == nullptr )
+                        return;
+                    H4Map::Hero hired;
+                    hired.mainClass = static_cast<uint8_t>( choice.heroClass );
+                    hired.gender = choice.gender;
+                    hired.player = player;
+                    hired.keyword = choice.keyword;
+                    for ( int32_t portraitIndex = 0; !AdvActor::portraitKeyword( portraitIndex ).empty(); ++portraitIndex ) {
+                        std::string key = AdvActor::portraitKeyword( portraitIndex );
+                        std::transform( key.begin(), key.end(), key.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                        if ( key == choice.keyword ) {
+                            hired.portrait = static_cast<uint16_t>( portraitIndex );
+                            break;
+                        }
+                    }
+                    // The hero rides with the army, off the map (level -1), as a freed prisoner does.
+                    hired.level = -1;
+                    map.heroes.push_back( hired );
+                    const size_t index = map.heroes.size() - 1;
+                    if ( kingdom.parked.size() < map.heroes.size() )
+                        kingdom.parked.resize( map.heroes.size() );
+                    Kingdom::HeroState & state = kingdom.parked[index];
+                    state.started = true;
+                    state.experience = experienceForLevel( 1 );
+                    state.skills = startingSkills( hired );
+                    state.skillsSet = true;
+                    state.armyFilled = true;
+                    *slot = ArmySlotInfo{};
+                    slot->hero = true;
+                    slot->heroIndex = static_cast<int32_t>( index );
+                    gold -= classes[static_cast<size_t>( choice.heroClass )].price;
+                    map.objects[objectIndex].tavernHired = true;
+                    std::cout << "Hired " << heroDisplayName( hired, map.gameSeed ) << " (" << baseClassNames[static_cast<size_t>( choice.heroClass )]
+                              << ", map hero " << index << "); " << gold << " gold left" << std::endl;
+                    drawMaterials( true );
+                    drawArmyInfo( true );
+                };
+                return true;
+            }
             return false;
         };
         // Towers, the Cartographer, the Window of the Magi and oracles (ADVENTURE_MAP.md 55). False for
@@ -7689,6 +8549,49 @@ namespace Game
             };
             return false;
         };
+        // Boarding and landing (ADVENTURE_MAP.md 58). A ship is an army object of its own; a hero
+        // steps onto its tile and it becomes the hero's, drawn in its place from then on and moving
+        // with it on the sea pool of movement. Stepping ashore leaves the ship standing on the tile
+        // it was on, free for any hero to board, and the hero walks on as itself on the land pool.
+        std::optional<TileCoord> droppedShip; // the tile a ship was left on, until the step ashore is done
+        const auto embark = [&]() {
+            if ( idle || heroPlayer >= kingdom.heroes.size() || kingdom.heroes[heroPlayer].aboard() )
+                return;
+            const auto boat = std::find_if( map.ships.begin(), map.ships.end(),
+                                            [&]( const H4Map::Ship & ship ) { return ship.level == heroLevel && ship.row == heroRow && ship.col == heroCol; } );
+            if ( boat == map.ships.end() )
+                return;
+            Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+            state.ship = boat->alignment < 0 ? 6 : boat->alignment; // never "not aboard"
+            map.ships.erase( boat );
+            boardableShips.erase( TileCoord{ heroRow, heroCol } );
+            state.lighthouse = std::any_of( map.objects.begin(), map.objects.end(), [player = heroPlayer]( const H4Map::PlacedObject & object ) {
+                return object.level >= 0 && object.majorType == "lighthouse" && object.owner == player;
+            } );
+            state.swapMovementPools( true );
+            seaMode = true;
+            heroActor = AdvActor::shipResource( state.ship );
+            heroModel = heroModelFor( "wait", heroFacing );
+            heroFrame = -1;
+            std::cout << "Boarded a ship at " << heroRow << "," << heroCol << ": movement " << state.movement << " at sea (" << state.restMovement << " left on land)" << std::endl;
+            refreshAfterVisit();
+        };
+        const auto disembark = [&]( const TileCoord & to ) {
+            if ( idle || heroPlayer >= kingdom.heroes.size() || !kingdom.heroes[heroPlayer].aboard() || seaWater( map, heroLevel, to.row, to.col ) )
+                return;
+            Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+            map.ships.push_back( { heroRow, heroCol, heroLevel, heroPlayer, static_cast<int8_t>( state.ship ), false } );
+            boardableShips.insert( TileCoord{ heroRow, heroCol } );
+            droppedShip = TileCoord{ heroRow, heroCol };
+            state.ship = -1;
+            state.swapMovementPools( false );
+            seaMode = false;
+            heroActor = landActor;
+            heroModel = heroModelFor( "wait", heroFacing );
+            heroFrame = -1;
+            std::cout << "Landed at " << to.row << "," << to.col << ": movement " << state.movement << " on land (" << state.restMovement << " left at sea)" << std::endl;
+            refreshAfterVisit();
+        };
         // Out of movement also means the next step costs more than is left today: the hero stops
         // on the last green arrow instead of spending the remainder on a red one. A hero with a
         // full day's movement may always take a step, so no single step can strand it.
@@ -7725,9 +8628,16 @@ namespace Game
                     left = cost < left ? left - cost : 0;
                 }
                 occupied.erase( TileCoord{ heroRow, heroCol } );
+                deckStands.erase( { heroLevel, heroRow, heroCol } );
                 heroRow = heroStepTo.row;
                 heroCol = heroStepTo.col;
+                if ( heroStepTo.plane == 1 )
+                    deckStands.insert( { heroLevel, heroRow, heroCol } );
                 occupied.insert( TileCoord{ heroRow, heroCol } );
+                if ( droppedShip ) { // the ship the hero stepped off stays where it was, blocking the tile
+                    occupied.insert( *droppedShip );
+                    droppedShip.reset();
+                }
                 // A new tile can mean new terrain music (heroes4.exe FUN_004D7800).
                 playTerrainMusic( heroTerrainType() );
                 // ... and other objects in earshot (FUN_005039F0).
@@ -7737,6 +8647,9 @@ namespace Game
                 heroStepProgress = 0;
                 // The arrows the hero has walked past are gone; the rest of the path stays lit.
                 buildArrowScene( pendingPath );
+                // Onto a free ship: the hero boards it (the path ends there).
+                if ( boardableShips.count( TileCoord{ heroRow, heroCol } ) != 0 )
+                    embark();
                 // The follow camera, started with the walk, keeps the hero centred from here; a
                 // player who panned away during the walk is not pulled back on every tile.
             };
@@ -7787,6 +8700,7 @@ namespace Game
                 heroPhaseStart = nowMs;
                 heroStepTo = pendingPath.front();
                 pendingPath.pop_front();
+                disembark( heroStepTo );
                 finishStep();
                 centerCameraOnHero(); // no walk phases to start the follow from: every hop does
                 return true;
@@ -7821,6 +8735,7 @@ namespace Game
                 heroStepTo = pendingPath.front();
                 pendingPath.pop_front();
                 heroFacing = facingOf( heroStepTo.row - heroRow, heroStepTo.col - heroCol );
+                disembark( heroStepTo ); // a step onto land leaves the ship behind and the hero walks as itself
                 useGroup( "walk" );
                 // A step straight after another starts where that one ended exactly, not at this
                 // frame, so no time is lost at tile boundaries and the pace stays even; the walk
@@ -7990,8 +8905,21 @@ namespace Game
 
         // Moves the hero on and lets the camera follow it. Returns true when anything about the
         // hero changed; `cameraMoved` is set when the view moved, which needs the terrain re-rendered.
+        // An army on the move plays its walk sound in a loop - a ship "hero ship.walk", a hero "hero horse.walk" (🟡 the
+        // horse for a hero is inferred from the resource; a creature army has none yet) (FUN_00545AC0 loads "hero ship.walk" for the
+        // mover, FUN_00545D90 starts it as the move begins; ADVENTURE_MAP.md 58b); it ends with the move
+        // and with this screen.
+        struct MoveSoundGuard
+        {
+            ~MoveSoundGuard()
+            {
+                AudioManager::stopMoveSound();
+            }
+        } moveSoundGuard;
         const auto advanceHero = [&]( const uint32_t nowMs, bool & cameraMoved ) -> bool {
             const bool changed = stepHero( nowMs );
+            AudioManager::setMoveSound( heroPhase == HeroPhase::Stand ? std::string()
+                                        : seaMode ? "sound.hero ship.walk.h4d" : !playingArmy && !idle ? "sound.hero horse.walk.h4d" : std::string() );
             followHero( cameraMoved );
             glideCamera( cameraMoved );
             return changed;
@@ -8194,6 +9122,12 @@ namespace Game
         constexpr int32_t cursorMove = -3;
         constexpr int32_t cursorActivate = -4; // the rearing horse: the path ends by visiting an object
         constexpr int32_t cursorExchange = -6; // the path ends by meeting another of the player's armies
+        // On a ship (layers.cursor.boat_move / boat_activate / anchor, the same layout as the horses):
+        // over water the ship can sail to, over an object it can visit, over a free shore tile it can
+        // land on (ADVENTURE_MAP.md 58).
+        constexpr int32_t cursorBoatMove = -7;
+        constexpr int32_t cursorBoatActivate = -8;
+        constexpr int32_t cursorAnchor = -9;
         int32_t shownCursor = -2;
         int32_t shownCursorTurns = 1;
         // A stack being dragged in the army strip: the pressed slot (-1 for none), whether the
@@ -8223,7 +9157,15 @@ namespace Game
                 wanted = ( step.y + 1 ) * 3 + ( step.x + 1 );
             else if ( exchangeCursor.valid() && !hoverPath.empty() && friendAt.count( hoverTile ) != 0 )
                 wanted = cursorExchange;
-            else if ( activateCursor.valid() && !hoverPath.empty() && visitableAt.count( hoverTile ) != 0 )
+            else if ( seaMode && boatActivateCursor.valid() && !hoverPath.empty() && visitableAt.count( hoverTile ) != 0 )
+                wanted = cursorBoatActivate;
+            // The anchor over any land tile the ship's path ends on: the path sails to the shore
+            // beside it and lands from there, from any distance (ADVENTURE_MAP.md 58d).
+            else if ( seaMode && anchorCursor.valid() && !hoverPath.empty() && !seaWater( map, heroLevel, hoverTile.row, hoverTile.col ) )
+                wanted = cursorAnchor;
+            else if ( seaMode && boatMoveCursor.valid() && !hoverPath.empty() )
+                wanted = cursorBoatMove;
+            else if ( activateCursor.valid() && !hoverPath.empty() && ( visitableAt.count( hoverTile ) != 0 || boardableShips.count( hoverTile ) != 0 ) )
                 wanted = cursorActivate;
             else if ( moveCursor.valid() && !hoverPath.empty() )
                 wanted = cursorMove;
@@ -8231,15 +9173,18 @@ namespace Game
             // 2, 3, 4+): the path walked day by day with today's movement left and 1500 each day
             // after, every step paid in full or ending the day (ADVENTURE_MAP.md 49).
             int32_t turns = 1;
-            if ( wanted == cursorMove || wanted == cursorActivate || wanted == cursorExchange ) {
+            const bool isJourney = wanted == cursorMove || wanted == cursorActivate || wanted == cursorExchange || wanted == cursorBoatMove || wanted == cursorBoatActivate || wanted == cursorAnchor;
+            if ( isJourney ) {
                 int32_t left = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].movement : dailyLandMovement;
+                // At sea a day brings the sea pool (ADVENTURE_MAP.md 58).
+                const int32_t daily = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].dailyMovement() : dailyLandMovement;
                 TileCoord previous{ heroRow, heroCol };
                 for ( const TileCoord & tile : hoverPath ) {
                     const int32_t cost = stepCost( map, heroLevel, previous, tile );
                     // A step that costs more than is left waits for tomorrow (see outOfMovement).
-                    if ( left <= 0 || ( cost > left && left < dailyLandMovement ) ) {
+                    if ( left <= 0 || ( cost > left && left < daily ) ) {
                         ++turns;
-                        left = dailyLandMovement;
+                        left = daily;
                     }
                     left = cost < left ? left - cost : 0;
                     previous = tile;
@@ -8250,8 +9195,8 @@ namespace Game
                 return;
             shownCursor = wanted;
             shownCursorTurns = turns;
-            if ( wanted == cursorMove || wanted == cursorActivate || wanted == cursorExchange ) {
-                const MoveCursor & cursor = wanted == cursorMove ? moveCursor : wanted == cursorExchange ? exchangeCursor : activateCursor;
+            if ( isJourney ) {
+                const MoveCursor & cursor = wanted == cursorMove ? moveCursor : wanted == cursorExchange ? exchangeCursor : wanted == cursorBoatMove ? boatMoveCursor : wanted == cursorBoatActivate ? boatActivateCursor : wanted == cursorAnchor ? anchorCursor : activateCursor;
                 const engine4heroes::Sprite * horse = cursor.forTurns( turns );
                 if ( horse != nullptr ) {
                     Cursor::Get().setCustomImage( *horse, { cursor.hotspot.x - horse->x(), cursor.hotspot.y - horse->y() } );
@@ -9257,12 +10202,14 @@ namespace Game
             stack.creatures.clear();
             stack.level = -1;
             kingdom.parkedArmies.erase( *kingdom.activeArmy );
-            if ( !ownHeroes.empty() ) {
-                kingdom.requestedHero = ownHeroes.front();
-                return true;
-            }
+            // (Not one sheltering in a Sanctuary, which is off the map but in the list.)
+            for ( const size_t hero : ownHeroes )
+                if ( map.heroes[hero].level >= 0 ) {
+                    kingdom.requestedHero = hero;
+                    return true;
+                }
             for ( const size_t other : ownArmies )
-                if ( other != *kingdom.activeArmy && !map.armies[other].creatures.empty() ) {
+                if ( other != *kingdom.activeArmy && !map.armies[other].creatures.empty() && map.armies[other].level >= 0 ) {
                     kingdom.requestedArmy = other;
                     return true;
                 }
@@ -9601,6 +10548,12 @@ namespace Game
                             if ( t > 0 && heroPhase == HeroPhase::Stand && pendingPath.empty() )
                                 break;
                         }
+                        // H4_AUTO_YES: the dialog a visit left is run at once, its questions answered Okay.
+                        if ( visitDialog && std::getenv( "H4_AUTO_YES" ) != nullptr ) {
+                            const std::function<void()> dialog = std::move( visitDialog );
+                            visitDialog = nullptr;
+                            dialog();
+                        }
                         if ( shownPath.empty() )
                             break; // arrived, or the visit ended the journey
                         startNewDay( map, kingdom );
@@ -9609,6 +10562,29 @@ namespace Game
                     if ( pendingRelocation ) {
                         std::cout << "  would be taken to " << pendingRelocation->tile.row << "," << pendingRelocation->tile.col << " on level " << pendingRelocation->level << std::endl;
                         pendingRelocation.reset();
+                    }
+                    // Into a Sanctuary: the army goes in; H4_TEST_SHELTER_GOLD=<n> sets the player's
+                    // gold, H4_TEST_SHELTER_DAYS=<n> lets that many days pass (the upkeep or the
+                    // eviction), then the army is asked out. The trip ends there.
+                    if ( pendingShelter ) {
+                        const size_t index = *pendingShelter;
+                        shelterPlayedArmy();
+                        H4Map::PlacedObject & sanctuary = map.objects[index];
+                        int32_t & gold = kingdom.materials[heroPlayer][H4Map::MATERIAL_GOLD];
+                        if ( const char * setGold = std::getenv( "H4_TEST_SHELTER_GOLD" ) )
+                            gold = std::atoi( setGold );
+                        std::cout << "  inside: owner " << static_cast<int>( sanctuary.owner ) << ", gold " << gold << ", hero level " << map.heroes[kingdom.activeHero].level << std::endl;
+                        for ( int32_t day = std::getenv( "H4_TEST_SHELTER_DAYS" ) != nullptr ? std::atoi( std::getenv( "H4_TEST_SHELTER_DAYS" ) ) : 0; day > 0; --day ) {
+                            const bool evicted = startNewDay( map, kingdom );
+                            std::cout << "  new day: gold " << gold << ( evicted ? ", evicted" : sanctuary.sheltering() ? ", still inside" : "" ) << std::endl;
+                        }
+                        if ( sanctuary.sheltering() ) {
+                            const bool left = leaveSanctuary( map, sanctuary );
+                            std::cout << "  asked out: " << ( left ? "left" : "blocked" ) << std::endl;
+                        }
+                        const H4Map::Hero & hero = map.heroes[kingdom.activeHero];
+                        std::cout << "  hero at " << hero.row << "," << hero.col << " level " << hero.level << ", sanctuary owner " << static_cast<int>( sanctuary.owner ) << std::endl;
+                        break;
                     }
                     std::cout << "trip leg to " << target.row << "," << target.col << ": standing on " << heroRow << "," << heroCol << " after " << days << " new days (day "
                               << kingdom.day + 1 << "), movement left " << ( heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].movement : -1 ) << std::endl;
@@ -10381,6 +11357,17 @@ namespace Game
                         Cursor::Get().SetThemes( Cursor::POINTER, true );
                         return to.level;
                     }
+                    // Into a Sanctuary: the army leaves the map as a garrisoned hero does (level -1,
+                    // hideHero), a ship with it; it stays in the army list. It comes out onto the
+                    // tile it stands on now. Another army is played, or none is left.
+                    if ( pendingShelter ) {
+                        shelterPlayedArmy();
+                        if ( !requestAnotherArmy( heroPlayed ? std::optional<size_t>( kingdom.activeHero ) : std::nullopt, kingdom.activeArmy ) )
+                            goIdle();
+                        savedViewCenter = viewCenter;
+                        Cursor::Get().SetThemes( Cursor::POINTER, true );
+                        return -7;
+                    }
                     shownCursor = -2;
                     hoverTile = TileCoord{ -1, -1 };
                     hoverPath.clear();
@@ -10452,7 +11439,8 @@ namespace Game
                             const TileCoord to{ here.row + dRow, here.col + dCol };
                             if ( ( dRow == 0 && dCol == 0 ) || to.row < 0 || to.col < 0 || to.row >= size || to.col >= size )
                                 continue;
-                            if ( isPassable( map, level, to.row, to.col, occupied ) && stepCost( map, level, here, to ) <= left )
+                            if ( ( isPassable( map, level, to.row, to.col, occupied ) || isPassable( map, level, to.row, to.col, occupied, 1 ) )
+                                 && stepCost( map, level, here, to ) <= left )
                                 return true;
                         }
                     return false;
@@ -10483,8 +11471,14 @@ namespace Game
                     if ( !endTurn )
                         continue;
                 }
-                startNewDay( map, kingdom );
+                const bool evicted = startNewDay( map, kingdom, idle ? std::nullopt : std::optional<std::array<int32_t, 3>>( { heroRow, heroCol, heroLevel } ) );
                 easedTerrainMask = !playingArmy && heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].terrainEaseMask() : 0;
+                if ( evicted ) {
+                    // An army put out of a Sanctuary stands on the map again: the screen is rebuilt
+                    // with it drawn, blocking and in the army list.
+                    savedViewCenter = viewCenter;
+                    return -6;
+                }
                 // A fresh day's movement: the path on screen turns green again and the horse's count drops.
                 buildArrowScene( shownPath );
                 sceneChanged = true;
@@ -10719,6 +11713,37 @@ namespace Game
                         continue;
                     ringClick = true;
                     const size_t k = armyListOffset + i;
+                    // An army in a Sanctuary is asked whether it leaves (the "exit" question,
+                    // FUN_0080B890); on Okay it comes out where it went in (FUN_0080B630 /
+                    // FUN_0080CEA0) and is played. 🟡 In the original the pick selects it inside
+                    // and the question comes with its first move; here it comes with the pick,
+                    // and Cancel leaves the list as it was.
+                    const auto sanctuaryFor = [&]( const std::unordered_map<size_t, size_t> & of, const size_t index ) -> std::optional<size_t> {
+                        const auto found = of.find( index );
+                        return found != of.end() ? std::optional<size_t>( found->second ) : std::nullopt;
+                    };
+                    const std::optional<size_t> sanctuary = static_cast<int>( k ) == active ? std::nullopt
+                                                            : k < ownHeroes.size()           ? sanctuaryFor( sanctuaryOfHero, ownHeroes[k] )
+                                                            : k < listCount                  ? sanctuaryFor( sanctuaryOfArmy, ownArmies[k - ownHeroes.size()] )
+                                                                                             : std::nullopt;
+                    if ( sanctuary ) {
+                        H4Map::PlacedObject & object = map.objects[*sanctuary];
+                        const bool leave = Game::confirmLeaveSanctuary( adventureObjectText( object.majorType, "", "exit" ) );
+                        drawFrame();
+                        drawArmyList( false );
+                        drawArmyInfo( false );
+                        drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                        redraw();
+                        if ( !leave )
+                            break;
+                        if ( !leaveSanctuary( map, object, idle ? std::nullopt : std::optional<std::array<int32_t, 3>>( { heroRow, heroCol, heroLevel } ) ) ) {
+                            // 🟡 The original looks for any free tile around (FUN_004F9EA0); the
+                            // engine only uses the one the army came from.
+                            std::cout << "The way out of the " << object.majorType << " is blocked" << std::endl;
+                            break;
+                        }
+                        std::cout << "Left the " << object.majorType << " at " << object.row + 1 << "," << object.col + 1 << std::endl;
+                    }
                     if ( static_cast<int>( k ) != active && k < ownHeroes.size() ) {
                         kingdom.requestedHero = ownHeroes[k];
                         savedViewCenter = viewCenter; // the view glides on from here
@@ -11086,8 +12111,11 @@ namespace Game
                     kingdom.requestedHero.reset();
                     kingdom.requestedArmy.reset();
                     const bool armyNow = kingdom.activeArmy.has_value() && *kingdom.activeArmy < map.armies.size();
-                    const bool validHero = nextHero.has_value() && *nextHero < map.heroes.size() && ( armyNow || kingdom.noArmy || *nextHero != kingdom.activeHero );
-                    const bool validArmy = nextArmy.has_value() && *nextArmy < map.armies.size() && !( armyNow && *nextArmy == *kingdom.activeArmy );
+                    // Only an army on the map can be played (not one in a garrison or a Sanctuary).
+                    const bool validHero = nextHero.has_value() && *nextHero < map.heroes.size() && ( armyNow || kingdom.noArmy || *nextHero != kingdom.activeHero )
+                                           && map.heroes[*nextHero].level >= 0;
+                    const bool validArmy = nextArmy.has_value() && *nextArmy < map.armies.size() && !( armyNow && *nextArmy == *kingdom.activeArmy )
+                                           && map.armies[*nextArmy].level >= 0;
                     if ( !validHero && !validArmy )
                         continue;
                     // Park what was played (nothing, when no army was).
@@ -11122,6 +12150,10 @@ namespace Game
                             kingdom.parked.resize( map.heroes.size() );
                         if ( player < kingdom.heroes.size() )
                             kingdom.parked[kingdom.activeHero] = kingdom.heroes[player];
+                        // A hero left aboard stays on the map as its ship (the army record moved with it, and
+                        // the object renderer draws an army on a ship as the ship).
+                        if ( player < kingdom.heroes.size() && kingdom.heroes[player].aboard() && previous.level >= 0 )
+                            map.ships.push_back( { heroRow, heroCol, previous.level, player, static_cast<int8_t>( kingdom.heroes[player].ship ), true } );
                     }
                     // Take out the chosen one.
                     int32_t level = viewLevel;
@@ -11142,6 +12174,13 @@ namespace Game
                             kingdom.parked.resize( map.heroes.size() );
                         if ( chosen.player < kingdom.heroes.size() )
                             kingdom.heroes[chosen.player] = kingdom.parked[*nextHero];
+                        // A hero picked up aboard takes its ship off the map again: it is the hero's now.
+                        if ( chosen.player < kingdom.heroes.size() && kingdom.heroes[chosen.player].aboard() )
+                            map.ships.erase( std::remove_if( map.ships.begin(), map.ships.end(),
+                                                             [&chosen]( const H4Map::Ship & ship ) {
+                                                                 return ship.heroOnBoard && ship.level == chosen.level && ship.row == chosen.row && ship.col == chosen.col;
+                                                             } ),
+                                             map.ships.end() );
                         kingdom.activeArmy.reset();
                         kingdom.activeHero = *nextHero;
                         heroRow = chosen.row;
@@ -11449,6 +12488,47 @@ namespace Game
 
 namespace Game
 {
+    bool checkPath( const H4Map::MapData & map, const int32_t level, const int32_t fromRow, const int32_t fromCol, const int32_t toRow, const int32_t toCol )
+    {
+        if ( level < 0 || static_cast<size_t>( level ) >= map.levels.size() )
+            return false;
+        buildBridgeGrid( map, level );
+        std::unordered_set<TileCoord, TileCoordHash> occupied;
+        std::unordered_set<TileCoord, TileCoordHash> objectBlocked;
+        for ( const H4Map::PlacedObject & object : map.objects ) {
+            if ( object.level != level || object.majorType == "bridge" )
+                continue;
+            const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
+            if ( model == nullptr )
+                continue;
+            for ( int32_t dx = 0; dx < model->footprintHeight; ++dx )
+                for ( int32_t dy = 0; dy < model->footprintWidth; ++dy )
+                    if ( model->blocksCell( dx, dy ) ) {
+                        occupied.insert( TileCoord{ object.row + 1 + dx, object.col + 1 + dy } );
+                        objectBlocked.insert( TileCoord{ object.row + 1 + dx, object.col + 1 + dy } );
+                    }
+        }
+        for ( const H4Map::ArmyStack & army : map.armies )
+            if ( army.level == level )
+                occupied.insert( TileCoord{ army.row, army.col } );
+        occupied.erase( TileCoord{ fromRow, fromCol } );
+        const TileCoord start{ fromRow, fromCol, standingPlane( map, level, fromRow, fromCol ) };
+        const std::vector<TileCoord> path = findPath( map, level, start, TileCoord{ toRow, toCol }, occupied, objectBlocked );
+        std::cout << "path " << fromRow << "," << fromCol << " (plane " << static_cast<int>( start.plane ) << ") -> " << toRow << "," << toCol << ": "
+                  << path.size() << " steps" << std::endl;
+        for ( const TileCoord & step : path ) {
+            const H4Map::Tile & tile = map.levels[static_cast<size_t>( level )].at( step.row, step.col );
+            const BridgeTile * bridge = bridgeTile( level, step.row, step.col );
+            std::cout << "  " << step.row << "," << step.col << " plane " << static_cast<int>( step.plane ) << " terrain " << ( tile.terrainCode & 0x1F )
+                      << ( isLandTerrain( tile ) ? " land" : " water" );
+            if ( bridge != nullptr && bridge->deck != 0 )
+                std::cout << " deck" << ( bridge->ramp != 0 ? " ramp" : "" ) << ( bridge->groundBlocked != 0 ? " ground-blocked" : "" ) << " height "
+                          << bridge->deckHeight;
+            std::cout << std::endl;
+        }
+        return !path.empty();
+    }
+
     void previewObjectDialogs()
     {
         engine4heroes::drawMainMenuScreen();
@@ -11489,5 +12569,14 @@ namespace Game
                               { "artifacts.potions.Potion of Luck", "artifacts.potions.Potion of Healing", "artifacts.potions.Holy Water", "artifacts.potions.Vial of Acid",
                                 "artifacts.potions.Potion of Mana" },
                               gold, army, [&]( int32_t ) { return &face52; }, [&]( int32_t ) { return &face82; }, {} );
+        uint32_t lcg = 12345;
+        setObjectDialogPreview( "tavern-dialog-preview.png" );
+        runHireHeroDialog( adventureObjectText( "tavern", "", "name" ), hireHeroClasses( -1, {}, 0 ), 2500, lcg );
+        setObjectDialogPreview( "tavern-order-dialog-preview.png" );
+        runHireHeroDialog( "Tavern", hireHeroClasses( 1, {}, 0 ), 1000, lcg );
+        setObjectDialogPreview( "sanctuary-dialog-preview.png" );
+        showSanctuaryDialog( adventureObjectText( "sanctuary", "", "name" ), adventureObjectText( "sanctuary", "", "Initial" ), true );
+        setObjectDialogPreview( "sea-sanctuary-denied-dialog-preview.png" );
+        showSanctuaryDialog( adventureObjectText( "port", "", "name" ), adventureObjectText( "port", "", "Denied" ), false );
     }
 }

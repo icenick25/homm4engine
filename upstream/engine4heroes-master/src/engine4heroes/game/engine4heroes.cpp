@@ -371,6 +371,30 @@ int main( int argc, char ** argv )
                         std::cout << ( i == 0 ? " skills:" : "" ) << " " << static_cast<int>( hero.customSkills[i] );
                     std::cout << "\n";
                 }
+                std::cout << "  ships=" << map.ships.size() << "\n";
+                for ( const auto & ship : map.ships )
+                    std::cout << "    ship row=" << ship.row << " col=" << ship.col << " level=" << ship.level << " player=" << static_cast<int>( ship.player )
+                              << " alignment=" << static_cast<int>( ship.alignment ) << ( ship.heroOnBoard ? " hero-aboard" : "" ) << "\n";
+                // H4_LIST_OBJECTS=<text>: the placed objects whose type or name contains it (row, col
+                // in TileGrid coordinates, like the ships).
+                if ( const char * filter = std::getenv( "H4_LIST_OBJECTS" ) ) {
+                    for ( const auto & object : map.objects )
+                        if ( object.majorType.find( filter ) != std::string::npos || object.name.find( filter ) != std::string::npos ) {
+                            static const bool assetsReady = Assets::initializeResources();
+                            const AdvObject::Model * model = assetsReady ? AdvObject::model( AdvObject::resourceName( object.name ) ) : nullptr;
+                            int32_t blocked = 0;
+                            if ( model != nullptr )
+                                for ( int32_t dx = 0; dx < model->footprintHeight; ++dx )
+                                    for ( int32_t dy = 0; dy < model->footprintWidth; ++dy )
+                                        blocked += model->blocksCell( dx, dy ) ? 1 : 0;
+                            std::cout << "    object " << object.majorType << "/" << object.minorType << " \"" << object.name << "\" row=" << object.row + 1 << " col=" << object.col + 1
+                                      << " level=" << object.level << " owner=" << static_cast<int>( object.owner ) << " model "
+                                      << ( model != nullptr ? std::to_string( model->footprintHeight ) + "x" + std::to_string( model->footprintWidth ) + " blocked " + std::to_string( blocked ) + " entrances "
+                                                                  + std::to_string( model->entrances().size() )
+                                                            : std::string( "none" ) )
+                                      << "\n";
+                        }
+                }
                 std::cout << "  armies=" << map.armies.size() << "\n";
                 {
                     std::map<int, int> creatureIds;
@@ -679,6 +703,22 @@ int main( int argc, char ** argv )
                 std::cerr << "Parse failed: " << ex.what() << std::endl;
                 return EXIT_FAILURE;
             }
+        }
+        if ( argc == 3 && std::string( argv[1] ) == "--sound-info" ) {
+            // <resource.h4d>: the decoded sound's size and, when it is a WAV, its format and length.
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            const std::vector<uint8_t> sound = File::getAudioStream( argv[2], Assets::getRawResource( argv[2] ) );
+            std::cout << argv[2] << ": " << sound.size() << " bytes";
+            if ( sound.size() > 44 && std::string( sound.begin(), sound.begin() + 4 ) == "RIFF" ) {
+                const auto u32 = [&sound]( const size_t at ) { return static_cast<uint32_t>( sound[at] | ( sound[at + 1] << 8 ) | ( sound[at + 2] << 16 ) | ( static_cast<uint32_t>( sound[at + 3] ) << 24 ) ); };
+                const uint32_t rate = u32( 24 ), byteRate = u32( 28 );
+                std::cout << ", " << rate << " Hz, " << ( sound[22] | ( sound[23] << 8 ) ) << " ch, " << ( byteRate != 0 ? ( sound.size() - 44 ) * 1000 / byteRate : 0 ) << " ms";
+            }
+            std::cout << std::endl;
+            return EXIT_SUCCESS;
         }
         if ( argc == 3 && std::string( argv[1] ) == "--list-resources" ) {
             // Lists archive resource names containing a substring.
@@ -2634,6 +2674,28 @@ int main( int argc, char ** argv )
         if ( argc == 2 && std::string( argv[1] ) == "--preview-artifact-dialog" ) {
             Game::previewArtifactDialog();
             return EXIT_SUCCESS;
+        }
+        if ( argc == 5 && std::string( argv[1] ) == "--check-path" ) {
+            // <map.h4c> <row,col> <row,col>: the land path between two TileGrid tiles of level 0,
+            // step by step with its plane (bridges, ADVENTURE_MAP.md 57).
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            try {
+                const H4Map::MapData map = H4Map::parseFullMap( argv[2] );
+                const auto coord = []( const char * text ) {
+                    const char * comma = std::strchr( text, ',' );
+                    return std::make_pair( std::atoi( text ), comma != nullptr ? std::atoi( comma + 1 ) : 0 );
+                };
+                const auto from = coord( argv[3] );
+                const auto to = coord( argv[4] );
+                return Game::checkPath( map, 0, from.first, from.second, to.first, to.second ) ? EXIT_SUCCESS : EXIT_FAILURE;
+            }
+            catch ( const std::exception & ex ) {
+                std::cerr << ex.what() << std::endl;
+                return EXIT_FAILURE;
+            }
         }
         if ( argc == 2 && std::string( argv[1] ) == "--preview-object-dialogs" ) {
             // The portal picker and the skill teachers' dialogs, saved as <name>-dialog-preview.png.

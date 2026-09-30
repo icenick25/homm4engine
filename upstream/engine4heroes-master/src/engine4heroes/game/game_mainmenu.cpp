@@ -2984,6 +2984,11 @@ namespace Game
         return showMessageDialog( "Are you sure you want to dismiss these creatures?", true, false, true );
     }
 
+    bool confirmLeaveSanctuary( const std::string & text )
+    {
+        return showMessageDialog( text, true, false, true );
+    }
+
     bool confirmReturnToMainMenu( const std::function<void()> & updateBackground )
     {
         return showMessageDialog( "Are you sure you want to return to the Main Menu? Your current game will be lost.", true, false, true, updateBackground );

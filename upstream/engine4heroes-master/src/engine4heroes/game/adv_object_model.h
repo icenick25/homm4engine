@@ -107,6 +107,45 @@ namespace AdvObject
             }
             return result;
         }
+        // Format 6 goes on after the trigger edges (heroes4.exe FUN_0044CEA0, ADVENTURE_MAP.md 57):
+        // the per-plane edges - "column" 2*(w+1)*h bits, bit (x + y*h)*2 + flag = the edge between
+        // (x, y-1) and (x, y) (model +0x2C, vtable +0x1C); "row" 2*(h+1)*w bits, bit (y + x*w)*2 +
+        // flag = the edge between (x-1, y) and (x, y) (+0x58, vtable +0x24); flag 1 is the ground
+        // plane, 0 the bridge deck - then (h+1)*(w+1) corner heights, byte y + x*(w+1) (+0x80,
+        // vtable +0x0C): a bridge's deck height in pixels at each corner.
+        size_t planeEdgeOffset() const
+        {
+            const int32_t h = footprintHeight, w = footprintWidth;
+            return static_cast<size_t>( ( h * w + 7 ) / 8 + ( ( w + 1 ) * h + 7 ) / 8 + ( ( h + 1 ) * w + 7 ) / 8 );
+        }
+        bool planeEdge( const bool column, const int32_t x, const int32_t y, const int32_t flag ) const
+        {
+            const int32_t h = footprintHeight, w = footprintWidth;
+            size_t offset = planeEdgeOffset();
+            int32_t index = 0;
+            if ( column ) {
+                if ( x < 0 || x >= h || y < 0 || y > w )
+                    return false;
+                index = ( x + y * h ) * 2 + flag;
+            }
+            else {
+                if ( x < 0 || x > h || y < 0 || y >= w )
+                    return false;
+                offset += static_cast<size_t>( ( 2 * ( w + 1 ) * h + 7 ) / 8 );
+                index = ( y + x * w ) * 2 + flag;
+            }
+            const size_t byte = offset + static_cast<size_t>( index / 8 );
+            return byte < masks.size() && ( ( masks[byte] >> ( index % 8 ) ) & 1 ) != 0;
+        }
+        int32_t cornerHeight( const int32_t x, const int32_t y ) const
+        {
+            const int32_t h = footprintHeight, w = footprintWidth;
+            if ( x < 0 || x > h || y < 0 || y > w )
+                return 0;
+            const size_t byte = planeEdgeOffset() + static_cast<size_t>( ( 2 * ( w + 1 ) * h + 7 ) / 8 + ( 2 * ( h + 1 ) * w + 7 ) / 8 )
+                                + static_cast<size_t>( y + x * ( w + 1 ) );
+            return byte < masks.size() ? masks[byte] : 0;
+        }
         std::string majorType;
         std::string minorType;
         std::string subType;

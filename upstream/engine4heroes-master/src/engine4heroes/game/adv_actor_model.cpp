@@ -701,6 +701,12 @@ namespace AdvActor
     }
 
 
+    std::string shipResource( const int32_t alignment )
+    {
+        static constexpr std::array<const char *, 6> factions{ "life", "order", "death", "chaos", "nature", "might" };
+        return std::string( "adv_actor.ships." ) + ( alignment >= 0 && alignment < 6 ? factions[static_cast<size_t>( alignment )] : "generic" ) + ".h4d";
+    }
+
     std::string portraitKeyword( const int32_t portrait )
     {
         const std::vector<const char *> & table = portraitKeywords();

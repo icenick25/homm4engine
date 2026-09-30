@@ -774,6 +774,43 @@ namespace AudioManager
         }
     }
 
+
+    // The moving army's sound: one looping channel, and what it plays.
+    std::string moveSoundResource;
+    int moveSoundChannel{ -1 };
+
+    void setMoveSound( const std::string & resource )
+    {
+        if ( !Audio::isValid() ) {
+            return;
+        }
+
+        const std::scoped_lock<std::recursive_mutex> lock( g_asyncSoundManager.resourceMutex() );
+
+        if ( resource == moveSoundResource && ( resource.empty() || Mixer::isPlaying( moveSoundChannel ) ) ) {
+            return;
+        }
+        if ( moveSoundChannel >= 0 && Mixer::isPlaying( moveSoundChannel ) ) {
+            Mixer::Stop( moveSoundChannel );
+        }
+        moveSoundChannel = -1;
+        moveSoundResource = resource;
+        if ( resource.empty() ) {
+            return;
+        }
+        std::vector<uint8_t> & data = ambientSoundData[resource];
+        if ( data.empty() ) {
+            data = File::getAudioStream( resource, Assets::getRawResource( resource ) );
+        }
+        if ( !data.empty() ) {
+            moveSoundChannel = Mixer::Play( data.data(), static_cast<uint32_t>( data.size() ), true );
+        }
+    }
+
+    void stopMoveSound()
+    {
+        setMoveSound( std::string() );
+    }
     void stopSounds()
     {
         if ( !Audio::isValid() ) {

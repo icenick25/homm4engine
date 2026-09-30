@@ -234,6 +234,10 @@ namespace ObjectRenderer
             // The army the player controls is drawn separately, at wherever the hero has walked to.
             if ( army.row == skipRow && army.col == skipCol )
                 continue;
+            // An army on board a ship shows as the ship (drawn below), not as its hero or creatures.
+            if ( std::any_of( map.ships.begin(), map.ships.end(),
+                              [&army]( const H4Map::Ship & ship ) { return ship.level == army.level && ship.row == army.row && ship.col == army.col; } ) )
+                continue;
             // A hero travelling with the army is what the tile shows, so it wins over the escort.
             // Its actor follows from the portrait's custom model (expansion heroes) or else the class
             // and gender, which most maps leave unset because the hero is rolled when the game
@@ -286,6 +290,34 @@ namespace ObjectRenderer
                     scene.entries.push_back( { ring, x, y, height, 0 } );
                     scene.entries.back().seeThrough = true; // the ring is part of the army picture (FUN_004033B0)
                 }
+            }
+        }
+
+        // The ships (ADVENTURE_MAP.md 58): placed like any army, so they turn to SE or SW by the
+        // same roll (🟡 continued after the armies' rolls; the file interleaves them in the
+        // original), and stand in their faction's art with the owner's flag.
+        uint32_t state = map.gameSeed;
+        for ( size_t i = 0; i < map.armies.size(); ++i )
+            state = state * 0x343FDu + 0x269EC3u;
+        for ( size_t index = 0; index < map.ships.size(); ++index ) {
+            const H4Map::Ship & ship = map.ships[index];
+            state = state * 0x343FDu + 0x269EC3u;
+            if ( ship.level != level || ( ship.row == skipRow && ship.col == skipCol ) )
+                continue;
+            const int32_t facing = ( ( state >> 16 ) & 1u ) != 0 ? AdvActor::SW : AdvActor::SE;
+            const AdvObject::Model * model = AdvActor::objectModel( AdvActor::shipResource( ship.alignment ), {}, facing );
+            if ( model == nullptr ) {
+                ++scene.missingModels;
+                continue;
+            }
+            const int32_t x = ship.row - 1, y = ship.col - 1;
+            const int32_t height = vertices != nullptr ? vertices->height( x, y ) : 0;
+            scene.entries.push_back( { model, x, y, height, timeOffset( map.objects.size() + map.armies.size() + index, *model ) } );
+            scene.entries.back().seeThrough = true;
+            if ( ship.player < 6 ) {
+                scene.entries.back().flag = AdvActor::flagModel( ship.player );
+                if ( scene.entries.back().flag != nullptr )
+                    scene.entries.back().flagPhase = timeOffset( map.objects.size() + index * 7 + 5, *scene.entries.back().flag );
             }
         }
         sortEntries( scene.entries );

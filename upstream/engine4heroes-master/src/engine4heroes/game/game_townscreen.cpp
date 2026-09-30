@@ -3481,6 +3481,83 @@ namespace Game
         return chosen;
     }
 
+    bool showSanctuaryDialog( const std::string & title, const std::string & text, const bool canEnter )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        DialogView view;
+        if ( !prepareDialog( view, "", "sanctuary", display.width(), display.height() ) )
+            return canEnter;
+        // FUN_0080C0D0 writes the title, the text and the button's caption itself (enter_text, the
+        // text sanctuary_entry.misc); their layers only mark the places.
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(),
+                                               [&]( const size_t i ) {
+                                                   const std::string & name = view.layout.pieces[i].name;
+                                                   return name == "text" || name == "title" || name == "enter_text";
+                                               } ),
+                               view.layout.art.end() );
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        const auto buttonArea = [&view]( const Button & b ) {
+            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        };
+        const Button * enter = view.layout.button( "enter" );
+        const Button * close = view.layout.button( "close_button" );
+        // The button's disabled look while the visitor cannot pay (FUN_0080B120 sets it when its
+        // gold is under 200).
+        const Piece * enterDisabled = findPiece( view.layout.pieces, "enter_disabled" );
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events, canEnter ? std::string() : std::string( "enter" ) );
+            if ( !canEnter && enterDisabled != nullptr )
+                engine4heroes::Blit( enterDisabled->sprite, display, enterDisabled->sprite.x() + view.offsetX, enterDisabled->sprite.y() + view.offsetY );
+            if ( const auto area = areaOf( "title" ) )
+                drawCentred( title, *area, engine4heroes::FontSize::LARGE, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "text" ) )
+                drawCentred( text, *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "enter_text" ) )
+                drawCentred( "Enter Sanctuary", *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return false;
+        bool entered = false;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
+                break;
+            if ( close != nullptr && clickSound( events, buttonArea( *close ) ) )
+                break;
+            if ( canEnter && ( ( enter != nullptr && clickSound( events, buttonArea( *enter ) ) ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) ) {
+                entered = true;
+                break;
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const Button & b : view.layout.buttons )
+                if ( ( canEnter || b.name != "enter" ) && events.isMouseCursorPosInArea( buttonArea( b ) ) )
+                    hover = buttonArea( b );
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return entered;
+    }
+
     void showMarketplaceDialog( const std::string & title, const std::string & text, std::array<int32_t, H4Map::MATERIAL_COUNT> & owned, const int32_t factor )
     {
         auto & display = engine4heroes::Display::instance();
@@ -3902,5 +3979,252 @@ namespace Game
         }
         engine4heroes::Copy( under, display );
         display.render();
+    }
+
+    HireHeroChoice showHireHeroDialog( const std::string & title, const std::array<HireHeroClass, 11> & classes, int32_t gold, uint32_t & lcg,
+                                       const std::function<const engine4heroes::Sprite *( const std::string & keyword, int32_t size )> & portrait,
+                                       const std::function<std::string( const std::string & keyword )> & nameOf,
+                                       const std::function<std::string( const std::string & keyword )> & biographyOf )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        const std::vector<Piece> pieces = loadPieces( "layers.dialog.hire_hero.h4d" );
+        const Piece * background = findPiece( pieces, "background" );
+        if ( background == nullptr )
+            return {};
+        const int32_t offsetX = ( display.width() - background->sprite.width() ) / 2 - background->sprite.x();
+        const int32_t offsetY = ( display.height() - background->sprite.height() ) / 2 - background->sprite.y();
+        const auto areaOf = [&]( const std::string & name ) -> engine4heroes::Rect {
+            const Piece * piece = findPiece( pieces, name );
+            if ( piece == nullptr )
+                return { -1000, -1000, 0, 0 };
+            const engine4heroes::Rect r = piece->rect();
+            return { r.x + offsetX, r.y + offsetY, r.width, r.height };
+        };
+        const auto drawPiece = [&]( const std::string & name ) {
+            if ( const Piece * piece = findPiece( pieces, name ) )
+                engine4heroes::Blit( piece->sprite, display, piece->sprite.x() + offsetX, piece->sprite.y() + offsetY );
+        };
+        const auto random = [&lcg]() {
+            lcg = lcg * 0x343FDu + 0x269EC3u;
+            return ( lcg >> 16 ) & 0x7FFFu;
+        };
+
+        static constexpr std::array<const char *, 11> classKeys{ "knight", "priest", "lord", "mage", "death_knight", "necromancer",
+                                                                 "thief", "sorcerer", "archer", "druid", "barbarian" };
+        std::array<engine4heroes::Rect, 11> rings;
+        for ( size_t i = 0; i < rings.size(); ++i )
+            rings[i] = areaOf( std::string( classKeys[i] ) + "_portrait" );
+        // The highlight goes where Might_Highlight sits relative to knight_portrait, for every class
+        // (FUN_00746DD0 moves both by knight_portrait - Might_Highlight, +0x33C / +0x340).
+        const engine4heroes::Rect might = areaOf( "might_highlight" );
+        const engine4heroes::Point highlightShift{ rings[0].x - might.x, rings[0].y - might.y };
+
+        // FUN_00746610: every offered class gets the sex with more heroes (a tie: an even roll means
+        // male) and one of them at random; the selection is a random one of the cheapest classes.
+        struct ClassState
+        {
+            uint8_t gender{ 1 };
+            size_t index{ 0 };
+        };
+        std::array<ClassState, 11> state{};
+        const auto heroesOf = [&]( const size_t heroClass, const uint8_t gender ) -> const std::vector<std::string> & {
+            return classes[heroClass].heroes[gender == 0 ? 0 : 1];
+        };
+        int32_t cheapest = INT32_MAX;
+        std::vector<size_t> cheapestClasses;
+        for ( size_t i = 0; i < classes.size(); ++i ) {
+            if ( classes[i].price == 0 )
+                continue;
+            const size_t males = classes[i].heroes[1].size();
+            const size_t females = classes[i].heroes[0].size();
+            bool male = females < males;
+            if ( females == males )
+                male = ( random() & 1u ) == 0;
+            state[i].gender = male ? 1 : 0;
+            const size_t count = heroesOf( i, state[i].gender ).size();
+            state[i].index = count > 0 ? random() % count : 0;
+            if ( classes[i].price < cheapest ) {
+                cheapest = classes[i].price;
+                cheapestClasses.clear();
+            }
+            if ( classes[i].price <= cheapest )
+                cheapestClasses.push_back( i );
+        }
+        if ( cheapestClasses.empty() )
+            return {};
+        size_t selected = cheapestClasses[random() % cheapestClasses.size()];
+
+        const auto currentHero = [&]( const size_t heroClass ) -> std::string {
+            const std::vector<std::string> & list = heroesOf( heroClass, state[heroClass].gender );
+            return state[heroClass].index < list.size() ? list[state[heroClass].index] : std::string();
+        };
+        const auto canBuy = [&]() { return !currentHero( selected ).empty() && classes[selected].price <= gold; };
+
+        // The hero scroll bar (FUN_0083AC10 on "scrollbar", 0 .. heroes - 1): layers.control.vertical_scroll's
+        // Up and Down arrows at the ends and the tiled track between; the thumb only where it fits
+        // (FUN_0083B710), which the 127 px bar here is not.
+        static const std::vector<Piece> scrollArt = loadPieces( "layers.control.vertical_scroll.h4d" );
+        const engine4heroes::Rect bar = areaOf( "scrollbar" );
+        const engine4heroes::Rect upArrow{ bar.x, bar.y, bar.width, 50 };
+        const engine4heroes::Rect downArrow{ bar.x, bar.y + bar.height - 56, bar.width, 56 };
+        const auto drawScrollbar = [&]() {
+            const Piece * up = findPiece( scrollArt, events.isMouseLeftButtonPressedAndHeldInArea( upArrow ) ? "up_pressed" : "up_released" );
+            const Piece * down = findPiece( scrollArt, events.isMouseLeftButtonPressedAndHeldInArea( downArrow ) ? "down_pressed" : "down_released" );
+            const Piece * track = findPiece( scrollArt, "background" );
+            const Piece * thumb = findPiece( scrollArt, "thumb" );
+            if ( up == nullptr || down == nullptr || track == nullptr )
+                return;
+            const int32_t x = bar.x + ( bar.width - up->sprite.width() ) / 2;
+            const int32_t trackTop = bar.y + up->sprite.height();
+            const int32_t trackBottom = bar.y + bar.height - down->sprite.height();
+            for ( int32_t y = trackTop; y < trackBottom; y += track->sprite.height() )
+                engine4heroes::Blit( track->sprite, 0, 0, display, x, y, track->sprite.width(), std::min( track->sprite.height(), trackBottom - y ) );
+            engine4heroes::Blit( up->sprite, display, x, bar.y );
+            engine4heroes::Blit( down->sprite, display, x, trackBottom );
+            const size_t count = heroesOf( selected, state[selected].gender ).size();
+            if ( thumb != nullptr && trackBottom - trackTop >= thumb->sprite.height() && count > 1 ) {
+                const int32_t travel = trackBottom - trackTop - thumb->sprite.height();
+                engine4heroes::Blit( thumb->sprite, display, x + thumb->sprite.x(),
+                                     trackTop + static_cast<int32_t>( state[selected].index * static_cast<size_t>( travel ) / ( count - 1 ) ) );
+            }
+        };
+        // The Buy (button.buy, disabled while the price is above the gold) and close (button.close:
+        // ok_button's art is the "cancel" cross) buttons, centred on their markers.
+        static const std::vector<Piece> buyArt = loadPieces( "layers.button.buy.h4d" );
+        static const std::vector<Piece> closeArt = loadPieces( "layers.button.close.h4d" );
+        const engine4heroes::Rect buyArea = areaOf( "buy_button" );
+        const engine4heroes::Rect closeArea = areaOf( "ok_button" );
+        const auto drawButton = [&]( const std::vector<Piece> & art, const engine4heroes::Rect & area, const bool enabled ) {
+            const bool pressed = enabled && events.isMouseLeftButtonPressedAndHeldInArea( area );
+            const bool hovered = enabled && events.isMouseCursorPosInArea( area );
+            const Piece * look = findPiece( art, !enabled ? "disabled" : pressed ? "pressed" : hovered ? "highlighted" : "released" );
+            if ( look == nullptr )
+                look = findPiece( art, "released" );
+            if ( look != nullptr )
+                engine4heroes::Blit( look->sprite, display, area.x + ( area.width - look->sprite.width() ) / 2, area.y + ( area.height - look->sprite.height() ) / 2 );
+        };
+        const auto drawCheckbox = [&]( const engine4heroes::Rect & area, const bool checked, const bool enabled ) {
+            // Frame 0 is disabled, 1/2 hovered empty/checked, 3/4 checked/empty (as the options dialog).
+            const uint32_t frame = !enabled ? 0 : events.isMouseCursorPosInArea( area ) ? ( checked ? 2 : 1 ) : ( checked ? 3 : 4 );
+            engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_BUTTON_CHECKBOX, frame ), display, area.x, area.y );
+        };
+        const auto drawPortrait = [&]( const std::string & keyword, const int32_t size, const engine4heroes::Rect & area ) {
+            if ( keyword.empty() )
+                return;
+            if ( const engine4heroes::Sprite * face = portrait( keyword, size ) )
+                if ( !face->empty() )
+                    engine4heroes::Blit( *face, display, area.x + ( area.width - face->width() ) / 2, area.y + ( area.height - face->height() ) / 2 );
+        };
+        const engine4heroes::Rect maleBox = areaOf( "male_checkbox" );
+        const engine4heroes::Rect femaleBox = areaOf( "female_checkbox" );
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        // The widgets in the order FUN_00743F40 adds them: the background, the chosen hero's portrait,
+        // the scroll bar, the sex boxes and texts, name, class, title, skills, biography, gold, the
+        // buttons, the class rings' portraits, then the wheel ("Foreground") over them, the highlight,
+        // the portrait ring and the skill frame.
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawPiece( "background" );
+            const std::string hero = currentHero( selected );
+            drawPortrait( hero, 82, areaOf( "selected_portrait" ) );
+            drawScrollbar();
+            const uint8_t gender = state[selected].gender;
+            drawCheckbox( maleBox, gender == 1, !heroesOf( selected, 1 ).empty() );
+            drawCheckbox( femaleBox, gender == 0, !heroesOf( selected, 0 ).empty() );
+            // strings.text tavern_male.text / tavern_female.text.
+            const engine4heroes::Rect maleText = areaOf( "male_text" );
+            const engine4heroes::Rect femaleText = areaOf( "female_text" );
+            engine4heroes::Text{ "Male", { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY } }.draw( maleText.x, maleText.y, display );
+            engine4heroes::Text{ "Female", { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY } }.draw( femaleText.x, femaleText.y, display );
+            drawCentred( nameOf( hero ), areaOf( "hero_name" ), engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            drawCentred( classes[selected].classLine, areaOf( "hero_class" ), engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            drawCentred( title, areaOf( "title" ), engine4heroes::FontSize::LARGE, engine4heroes::FontColor::GRAY, display );
+            for ( size_t i = 0; i < 3 && i < classes[selected].skills.size(); ++i ) {
+                const engine4heroes::Sprite & icon = classes[selected].skills[i];
+                const engine4heroes::Rect slot = areaOf( "skill_" + std::to_string( i + 1 ) );
+                if ( !icon.empty() )
+                    engine4heroes::Blit( icon, display, slot.x + ( slot.width - icon.width() ) / 2, slot.y + ( slot.height - icon.height() ) / 2 );
+            }
+            const engine4heroes::Rect biography = areaOf( "biography" );
+            engine4heroes::Text{ biographyOf( hero ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } }.draw( biography.x, biography.y, biography.width,
+                                                                                                                           display );
+            drawPiece( "gold" );
+            drawCentred( std::to_string( classes[selected].price ), areaOf( "gold_number" ), engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            drawButton( buyArt, buyArea, canBuy() );
+            drawButton( closeArt, closeArea, true );
+            for ( size_t i = 0; i < classes.size(); ++i )
+                if ( classes[i].price != 0 )
+                    drawPortrait( currentHero( i ), 52, rings[i] );
+            drawPiece( "foreground" );
+            // The selected class's ring lit up: the highlight is a brighter copy of the wheel's ring there,
+            // which the wheel covers completely, so it goes over it (🟡 the original creates it before
+            // the wheel; how its window list stacks them is not traced).
+            if ( const Piece * glow = findPiece( pieces, classes[selected].magic ? "magic_highlight" : "might_highlight" ) )
+                engine4heroes::Blit( glow->sprite, display, rings[selected].x - highlightShift.x, rings[selected].y - highlightShift.y );
+            drawPiece( "selected_ring" );
+            drawPiece( "skill_frame" );
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return {};
+
+        HireHeroChoice choice;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() || clickSound( events, closeArea ) )
+                break;
+            if ( ( clickSound( events, buyArea ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) && canBuy() ) {
+                choice.heroClass = static_cast<int32_t>( selected );
+                choice.gender = state[selected].gender;
+                choice.keyword = currentHero( selected );
+                break;
+            }
+            bool changed = false;
+            // FUN_00746DD0: a click on an offered class's ring selects it.
+            for ( size_t i = 0; i < classes.size(); ++i )
+                if ( classes[i].price != 0 && i != selected && clickSound( events, rings[i] ) ) {
+                    selected = i;
+                    changed = true;
+                }
+            // FUN_00747750: the other sex (when it has heroes) rolls a new hero of it.
+            for ( const uint8_t gender : { uint8_t{ 1 }, uint8_t{ 0 } } ) {
+                const engine4heroes::Rect & box = gender == 1 ? maleBox : femaleBox;
+                const size_t count = heroesOf( selected, gender ).size();
+                if ( count > 0 && gender != state[selected].gender && clickSound( events, box ) ) {
+                    state[selected].gender = gender;
+                    state[selected].index = random() % count;
+                    changed = true;
+                }
+            }
+            // FUN_00747720: the scroll bar walks through the class's heroes of that sex.
+            const size_t count = heroesOf( selected, state[selected].gender ).size();
+            size_t & index = state[selected].index;
+            if ( ( clickSound( events, upArrow ) || events.isMouseWheelUpInArea( bar ) ) && index > 0 ) {
+                --index;
+                changed = true;
+            }
+            else if ( ( clickSound( events, downArrow ) || events.isMouseWheelDownInArea( bar ) ) && index + 1 < count ) {
+                ++index;
+                changed = true;
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const engine4heroes::Rect & area : { buyArea, closeArea, upArrow, downArrow, maleBox, femaleBox } )
+                if ( events.isMouseCursorPosInArea( area ) )
+                    hover = area;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return choice;
     }
 }

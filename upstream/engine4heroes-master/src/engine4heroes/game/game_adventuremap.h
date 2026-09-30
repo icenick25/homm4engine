@@ -100,6 +100,11 @@ namespace Game
     // Diagnostic: the decorative frame layout picked for a window size, and the map opening in it.
     void printFrameInfo( int32_t width, int32_t height );
 
+    // Diagnostic (--check-path): the land path between two TileGrid tiles of a level, as the
+    // adventure screen plans it (objects and armies block, bridges carry), printed a step per line
+    // with its plane (0 ground, 1 bridge deck) and terrain. False without a path.
+    bool checkPath( const H4Map::MapData & map, int32_t level, int32_t fromRow, int32_t fromCol, int32_t toRow, int32_t toCol );
+
     // Saves the portal destination picker and the skill teachers' dialogs with sample content as
     // <name>-dialog-preview.png (--preview-object-dialogs).
     void previewObjectDialogs();

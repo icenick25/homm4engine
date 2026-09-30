@@ -174,6 +174,11 @@ namespace AdvActor
     // the hero random, which is the usual case). ADVENTURE_MAP.md 43s.
     std::string heroResource( int32_t mainClass, int32_t gender, int32_t portrait );
 
+    // The adv_actor of a ship (ADVENTURE_MAP.md 58): "adv_actor.ships.<faction>.h4d" for the map's
+    // ship alignment byte (0 life, 1 order, 2 death, 3 chaos, 4 nature, 5 might); any other value
+    // gets the archive's "generic" ship.
+    std::string shipResource( int32_t alignment );
+
     // The portrait keyword for a map hero's portrait index ("mongo"), or "" when out of range.
     std::string portraitKeyword( int32_t portrait );
 

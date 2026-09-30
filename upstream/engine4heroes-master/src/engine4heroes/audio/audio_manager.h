@@ -134,6 +134,12 @@ namespace AudioManager
     // stops those no longer listed. An empty list stops them all.
     void setAmbientSounds( const std::vector<AmbientSound> & sounds );
 
+
+    // The sound of the played army moving (heroes4.exe FUN_00545AC0 picks it, "hero ship.walk" for a
+    // ship - ADVENTURE_MAP.md 58b): looped from the moment the army sets off until it stands.
+    // `resource` names the sound; an empty one, or stopMoveSound(), ends it.
+    void setMoveSound( const std::string & resource );
+    void stopMoveSound();
     void stopSounds();
     void ResetAudio();
 }
