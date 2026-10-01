@@ -3822,6 +3822,8 @@ namespace Game
         {
             std::optional<size_t> hero;
             std::optional<size_t> army;
+            // An empty ship met from a ship (neither of the two above): its tile.
+            std::optional<TileCoord> ship;
         };
         std::unordered_map<TileCoord, FriendArmy, TileCoordHash> friendAt;
         std::optional<FriendArmy> armyToMeet;
@@ -4001,7 +4003,37 @@ namespace Game
             // From a ship, a free land tile is reached by sailing to a water tile beside it (the cheapest
             // way there) and landing in one step from that tile; the diagonal may not cut the corner of a
             // blocked tile (ADVENTURE_MAP.md 58d). A path over land, or to water, is the plain search.
+            // The same holds the other way for meeting one of the player's armies on a ship from land
+            // (ADVENTURE_MAP.md 58f): walk to a land tile beside the ship, then the step onto it (not
+            // walked - the two armies meet across the shore).
             const auto routeTo = [&]( const TileCoord & goal ) -> std::vector<TileCoord> {
+                if ( !seaMode && toFriend && goal == target && seaWater( map, heroLevel, goal.row, goal.col ) ) {
+                    const int32_t size = map.levels[static_cast<size_t>( heroLevel )].size();
+                    std::vector<TileCoord> best;
+                    int64_t bestCost = std::numeric_limits<int64_t>::max();
+                    for ( int32_t dRow = -1; dRow <= 1; ++dRow )
+                        for ( int32_t dCol = -1; dCol <= 1; ++dCol ) {
+                            const TileCoord from{ goal.row + dRow, goal.col + dCol };
+                            if ( ( dRow == 0 && dCol == 0 ) || from.row < 0 || from.col < 0 || from.row >= size || from.col >= size
+                                 || seaWater( map, heroLevel, from.row, from.col ) || boardableShips.count( from ) != 0 )
+                                continue;
+                            if ( dRow != 0 && dCol != 0 && ( objectBlocked.count( TileCoord{ from.row, goal.col } ) != 0 || objectBlocked.count( TileCoord{ goal.row, from.col } ) != 0 ) )
+                                continue;
+                            std::vector<TileCoord> way;
+                            if ( !( from == TileCoord{ heroRow, heroCol } ) ) {
+                                way = findPath( map, heroLevel, heroTile, from, occupied, objectBlocked );
+                                if ( way.empty() )
+                                    continue;
+                            }
+                            way.push_back( goal );
+                            const int64_t cost = pathCost( map, heroLevel, TileCoord{ heroRow, heroCol }, way );
+                            if ( cost < bestCost ) {
+                                bestCost = cost;
+                                best = std::move( way );
+                            }
+                        }
+                    return best;
+                }
                 if ( !seaMode || seaWater( map, heroLevel, goal.row, goal.col ) )
                     return findPath( map, heroLevel, heroTile, goal, occupied, objectBlocked );
                 seaMode = false;
@@ -5679,15 +5711,46 @@ namespace Game
                 startedAboard = true;
             }
         }
+        // H4_TEST_FRIEND=<row>,<col>[,ship]: for tests only - another army of the player's (5 of
+        // creature 0, no hero) stands on that tile, aboard a generic ship with ",ship".
+        if ( const char * spec = std::getenv( "H4_TEST_FRIEND" ); spec != nullptr && !idle && heroPlayer < kingdom.heroes.size() && !kingdom.heroes[heroPlayer].started ) {
+            if ( const char * comma = std::strchr( spec, ',' ) ) {
+                const TileCoord tile{ std::atoi( spec ), std::atoi( comma + 1 ) };
+                Game::TownArmy troops{};
+                troops[0] = { false, 0, 5, -1 };
+                const size_t index = addHeroless( troops, tile.row, tile.col, heroLevel, dailyLandMovement );
+                if ( std::strstr( spec, "ship" ) != nullptr ) {
+                    map.ships.push_back( { tile.row, tile.col, heroLevel, heroPlayer, 6, true } );
+                    kingdom.parkedArmies[index].ship = 6;
+                    kingdom.parkedArmies[index].swapMovementPools( true );
+                }
+                friendAt[tile] = { std::nullopt, index };
+                occupied.insert( tile );
+                std::cout << "test army " << index << " at " << tile.row << "," << tile.col << ( seaWater( map, heroLevel, tile.row, tile.col ) ? " (water)" : " (land)" ) << std::endl;
+            }
+        }
         std::string heroActor = landActor;
         if ( !idle && heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].aboard() )
             heroActor = AdvActor::shipResource( kingdom.heroes[heroPlayer].ship );
-        // The path finder's sea rules follow the played army; the ships free to board are the level's.
+        // The path finder's sea rules follow the played army; the ships free to board are the level's
+        // empty ones. A ship with an army on board is that army (heroes4.exe has no ship object of its
+        // own): it blocks like any army, and the player's own is met, not boarded (ADVENTURE_MAP.md 58f).
         seaMode = !idle && heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].aboard();
         boardableShips.clear();
         for ( const H4Map::Ship & ship : map.ships )
-            if ( ship.level == heroLevel )
+            if ( ship.level == heroLevel && !ship.heroOnBoard )
                 boardableShips.insert( TileCoord{ ship.row, ship.col } );
+        // From a ship an empty one is met, not boarded (heroes4.exe FUN_00522560: an empty ship met
+        // by an army that is a ship too goes to the visitor's owner, FUN_00524610, and the meeting
+        // goes on as with any army of one's own - the army screen, the empty ship the lower row).
+        if ( seaMode && viewLevel == heroLevel )
+            for ( const TileCoord & tile : boardableShips )
+                friendAt[tile] = { std::nullopt, std::nullopt, tile };
+        // Every ship stands in the way of another at sea (a land army boards an empty one instead:
+        // isPassable lets it onto a boardable ship before it asks `occupied`).
+        for ( const H4Map::Ship & ship : map.ships )
+            if ( ship.level == viewLevel )
+                occupied.insert( TileCoord{ ship.row, ship.col } );
 
         // How the hero is animated (ADVENTURE_MAP.md 43f). A hero actor has six action groups -
         // wait, fidget, prewalk, walk, postwalk, attack - each with its own art per facing, all at
@@ -5740,6 +5803,12 @@ namespace Game
         TileCoord heroStepTo{ heroRow, heroCol };
         int32_t heroPixelX = 0, heroPixelY = 0;
         int32_t heroStepProgress = 0; // 0..1000 through the current step
+        // How far into the first step the prewalk carries the army, per mille of a tile (see
+        // preWalkShare); 0 plays it standing.
+        int32_t heroPreWalkShare = 0;
+        // The same for the postwalk at the end of the last step (postWalkShare): the part of that
+        // step it covers, per mille; 0 while none is playing or when it is played standing.
+        int32_t heroPostWalkShare = 0;
         // The follow camera (followHero): on while the hero walks and until the view has settled
         // on it, off again as soon as the player pans or drags. The time constant is in seconds.
         constexpr double heroFollowTime = 0.12;
@@ -5782,6 +5851,41 @@ namespace Game
             objectScene.entries.insert( objectScene.entries.end(), arrowScene.entries.begin(), arrowScene.entries.end() );
             ObjectRenderer::sortEntries( objectScene.entries );
         };
+        // Boarding or landing ends the day's movement (ADVENTURE_MAP.md 58h): heroes4.exe zeroes every
+        // stack's movement left (FUN_0063FD20, through the army's creature array, vtable +0x0C) when
+        // it boards (FUN_00522560) or lands (FUN_005214D0) - unless a hero in the army has an artifact
+        // with effect 40 (FUN_00641D00 / FUN_00726780), the Seaman's Hat ("no penalty for disembarking
+        // or boarding a ship"). 🟡 The engine does not equip artifacts yet: a carried hat counts.
+        const auto shipChangePenalty = [&]() {
+            if ( heroPlayer >= kingdom.heroes.size() )
+                return true;
+            const auto hasHat = []( const std::vector<std::string> & artifacts ) {
+                return std::any_of( artifacts.begin(), artifacts.end(), []( const std::string & name ) {
+                    std::string key;
+                    for ( const unsigned char c : name )
+                        if ( std::isalnum( c ) )
+                            key += static_cast<char>( std::tolower( c ) );
+                    return key.find( "seamanshat" ) != std::string::npos;
+                } );
+            };
+            const Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+            if ( !playingArmy && hasHat( state.artifacts ) )
+                return false;
+            for ( const ArmySlotInfo & slot : state.army )
+                if ( slot.hero && slot.heroIndex >= 0 && !( heroPlayed && static_cast<size_t>( slot.heroIndex ) == kingdom.activeHero )
+                     && static_cast<size_t>( slot.heroIndex ) < kingdom.parked.size() && hasHat( kingdom.parked[static_cast<size_t>( slot.heroIndex )].artifacts ) )
+                    return false;
+            return true;
+        };
+        // Whether the step from `from` to `to` boards a ship or lands from one (the played army's
+        // element changes): a land army stepping onto an empty ship, a ship stepping onto land that
+        // is not an object it visits from the water.
+        const auto changesElement = [&]( const TileCoord & from, const TileCoord & to ) {
+            if ( !seaMode )
+                return boardableShips.count( to ) != 0 && friendAt.count( to ) == 0;
+            return seaWater( map, heroLevel, from.row, from.col ) && !seaWater( map, heroLevel, to.row, to.col ) && visitableAt.count( to ) == 0
+                   && friendAt.count( to ) == 0;
+        };
         // Lays the arrows out for a path that starts next to (heroRow, heroCol). An empty path
         // clears them.
         const auto layOutArrows = [&]( const std::deque<TileCoord> & path ) {
@@ -5801,13 +5905,16 @@ namespace Game
             // ❓ Not yet: the yellow arrows (colour 1, a per-tile flag not traced).
             TileCoord previous{ heroRow, heroCol };
             int64_t spent = 0;
+            bool stopped = false; // boarded or landed on the way: the day's movement is gone (shipChangePenalty)
+            const bool penalty = shipChangePenalty();
             const int32_t available = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].movement : dailyLandMovement;
             for ( size_t i = 0; i < path.size(); ++i ) {
                 const int32_t arriving = facingOf( path[i].row - previous.row, path[i].col - previous.col );
                 spent += stepCost( map, heroLevel, previous, path[i] );
                 // Red exactly where the walk stops (outOfMovement): the first step past what is
                 // left, except a first step from a full day's movement, which is always taken.
-                const bool beyondToday = spent > available && !( i == 0 && available >= dailyLandMovement );
+                const bool beyondToday = stopped || ( spent > available && !( i == 0 && available >= dailyLandMovement ) );
+                stopped = beyondToday || ( penalty && changesElement( previous, path[i] ) );
                 const AdvObject::Model * model = nullptr;
                 if ( i + 1 == path.size() ) {
                     model = arrowModel( "dest", -1, beyondToday );
@@ -5844,6 +5951,27 @@ namespace Game
             return heroActor.empty() ? nullptr : AdvActor::objectModel( heroActor, action, facing );
         };
         const AdvObject::Model * heroModel = heroModelFor( "wait", heroFacing );
+        // The share of a step the prewalk covers, per mille (ADVENTURE_MAP.md 58e): the actor's
+        // prewalk distance (header1) over the distance the walk covers in a tile - its cycle
+        // distance (header2) spread over the cycle's frames, walkFramesPerTile of them a tile.
+        const auto preWalkShare = [&]() -> int32_t {
+            const AdvActor::Model * actor = heroActor.empty() ? nullptr : AdvActor::model( heroActor );
+            const AdvObject::Model * walk = heroModelFor( "walk", heroFacing );
+            if ( actor == nullptr || walk == nullptr || actor->header1 <= 0 || actor->header2 <= 0 || walk->frameCount() <= 0 )
+                return 0;
+            return std::clamp( actor->header1 * 1000 * walk->frameCount() / ( actor->header2 * walkFramesPerTile ), 0, 1000 );
+        };
+        // The postwalk's share of the last step, per mille: header3 (the postwalk distance) the same
+        // way. heroes4.exe's mover (FUN_00544720) plans the last step as walk cycles plus this
+        // distance, so the army is still moving while the postwalk plays and arrives - and the
+        // visit fires (FUN_00544CE0, "finish_path" / "Activate trigger") - as it ends.
+        const auto postWalkShare = [&]() -> int32_t {
+            const AdvActor::Model * actor = heroActor.empty() ? nullptr : AdvActor::model( heroActor );
+            const AdvObject::Model * walk = heroModelFor( "walk", heroFacing );
+            if ( actor == nullptr || walk == nullptr || actor->header3 <= 0 || actor->header2 <= 0 || walk->frameCount() <= 0 )
+                return 0;
+            return std::clamp( actor->header3 * 1000 * walk->frameCount() / ( actor->header2 * walkFramesPerTile ), 0, 1000 );
+        };
 
         ObjectRenderer::Scene heroScene;
         heroScene.mapSize = map.dimension;
@@ -8558,7 +8686,7 @@ namespace Game
             if ( idle || heroPlayer >= kingdom.heroes.size() || kingdom.heroes[heroPlayer].aboard() )
                 return;
             const auto boat = std::find_if( map.ships.begin(), map.ships.end(),
-                                            [&]( const H4Map::Ship & ship ) { return ship.level == heroLevel && ship.row == heroRow && ship.col == heroCol; } );
+                                            [&]( const H4Map::Ship & ship ) { return !ship.heroOnBoard && ship.level == heroLevel && ship.row == heroRow && ship.col == heroCol; } );
             if ( boat == map.ships.end() )
                 return;
             Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
@@ -8569,6 +8697,11 @@ namespace Game
                 return object.level >= 0 && object.majorType == "lighthouse" && object.owner == player;
             } );
             state.swapMovementPools( true );
+            // Boarding ends the day's movement unless the army has the Seaman's Hat (FUN_00522560, 58h).
+            if ( shipChangePenalty() ) {
+                state.movement = 0;
+                state.restMovement = 0;
+            }
             seaMode = true;
             heroActor = AdvActor::shipResource( state.ship );
             heroModel = heroModelFor( "wait", heroFacing );
@@ -8637,6 +8770,11 @@ namespace Game
                 if ( droppedShip ) { // the ship the hero stepped off stays where it was, blocking the tile
                     occupied.insert( *droppedShip );
                     droppedShip.reset();
+                    // Landing ends the day's movement unless the army has the Seaman's Hat (FUN_005214D0, 58h).
+                    if ( heroPlayer < kingdom.heroes.size() && shipChangePenalty() ) {
+                        kingdom.heroes[heroPlayer].movement = 0;
+                        kingdom.heroes[heroPlayer].restMovement = 0;
+                    }
                 }
                 // A new tile can mean new terrain music (heroes4.exe FUN_004D7800).
                 playTerrainMusic( heroTerrainType() );
@@ -8731,6 +8869,28 @@ namespace Game
                 buildArrowScene( shownPath );
             };
 
+            // Whether the army stops at the end of the step it is taking (heroStepTo): the path ends,
+            // a stop was asked for, the next tile is an object or army it meets (enterObjectIfNext),
+            // or this step leaves too little movement for the next (outOfMovement; landing leaves
+            // none without the Seaman's Hat).
+            const auto stepEndsWalk = [&]() {
+                if ( pendingPath.empty() || stopRequested )
+                    return true;
+                const TileCoord & next = pendingPath.front();
+                if ( friendAt.count( next ) != 0 || visitableAt.count( next ) != 0 )
+                    return true;
+                if ( heroPlayer >= kingdom.heroes.size() )
+                    return false;
+                int32_t left = kingdom.heroes[heroPlayer].movement;
+                const int32_t cost = stepCost( map, heroLevel, TileCoord{ heroRow, heroCol }, heroStepTo );
+                left = cost < left ? left - cost : 0;
+                if ( droppedShip && shipChangePenalty() )
+                    left = 0;
+                if ( left <= 0 )
+                    return true;
+                return left < dailyLandMovement && stepCost( map, heroLevel, heroStepTo, next ) > left;
+            };
+
             const auto beginStep = [&]() {
                 heroStepTo = pendingPath.front();
                 pendingPath.pop_front();
@@ -8770,17 +8930,83 @@ namespace Game
                 // standing pose, so it is played in the direction it is about to walk.
                 heroFacing = facingOf( pendingPath.front().row - heroRow, pendingPath.front().col - heroCol );
                 heroPhaseStart = nowMs;
+                // The army sets off at once: heroes4.exe's step timing (FUN_00544720) gives the
+                // prewalk a distance of its own - the actor's first header value, against the walk
+                // cycle's second (ADVENTURE_MAP.md 58e) - so the prewalk frames already carry it
+                // into the first step. A ship's is 16 of a 96-unit, 24-frame cycle: two thirds of a
+                // tile, which it used to spend standing still.
+                beginStep();
+                heroPreWalkShare = preWalkShare();
                 if ( useGroup( "prewalk" ) ) {
                     heroPhase = HeroPhase::PreWalk;
+                    heroPhaseStart = nowMs;
                     heroFrame = 0;
-                }
-                else {
-                    beginStep();
                 }
                 return true;
             }
-            case HeroPhase::PreWalk:
+            case HeroPhase::PreWalk: {
+                // The step already begun (beginStep): the prewalk's frames play while it covers its
+                // share of the step, at the option's travel speed; then the walk goes on from
+                // there. An actor whose prewalk covers nothing plays it standing, at the animation
+                // speed, as before.
+                const int32_t frameCount = std::max( 1, heroModel->frameCount() );
+                const int32_t duration = heroPreWalkShare > 0 ? std::max( 1, heroPreWalkShare * tileWalkMs / 1000 ) : frameCount * heroFrameMs;
+                const int32_t elapsed = static_cast<int32_t>( nowMs - heroPhaseStart );
+                if ( elapsed < duration ) {
+                    const int32_t frame = std::min( frameCount - 1, elapsed * frameCount / duration );
+                    const int32_t progress = heroPreWalkShare * elapsed / duration;
+                    const engine4heroes::Point from = tileTopPixel( heroRow, heroCol );
+                    const engine4heroes::Point to = tileTopPixel( heroStepTo.row, heroStepTo.col );
+                    const int32_t pixelX = ( to.x - from.x ) * progress / 1000;
+                    const int32_t pixelY = ( to.y - from.y ) * progress / 1000;
+                    const bool changed = pixelX != heroPixelX || pixelY != heroPixelY || frame != heroFrame;
+                    heroPixelX = pixelX;
+                    heroPixelY = pixelY;
+                    heroStepProgress = progress;
+                    heroFrame = frame;
+                    return changed;
+                }
+                useGroup( "walk" );
+                heroPhase = HeroPhase::Walk;
+                heroPhaseStart = nowMs - static_cast<uint32_t>( heroPreWalkShare * tileWalkMs / 1000 );
+                heroWalkCycleStart = nowMs;
+                return true;
+            }
             case HeroPhase::PostWalk: {
+                // The postwalk carrying the end of the last step (heroPostWalkShare, see
+                // postWalkShare): its frames spread over that share of the step at the option's
+                // travel speed, then the army has arrived and whatever it walked to happens.
+                if ( heroPostWalkShare > 0 ) {
+                    const int32_t frameCount = std::max( 1, heroModel->frameCount() );
+                    const int32_t duration = std::max( 1, heroPostWalkShare * tileWalkMs / 1000 );
+                    const int32_t elapsed = static_cast<int32_t>( nowMs - heroPhaseStart );
+                    if ( elapsed < duration ) {
+                        const int32_t frame = std::min( frameCount - 1, elapsed * frameCount / duration );
+                        const int32_t progress = 1000 - heroPostWalkShare + heroPostWalkShare * elapsed / duration;
+                        const engine4heroes::Point from = tileTopPixel( heroRow, heroCol );
+                        const engine4heroes::Point to = tileTopPixel( heroStepTo.row, heroStepTo.col );
+                        const int32_t pixelX = ( to.x - from.x ) * progress / 1000;
+                        const int32_t pixelY = ( to.y - from.y ) * progress / 1000;
+                        const bool changed = pixelX != heroPixelX || pixelY != heroPixelY || frame != heroFrame;
+                        heroPixelX = pixelX;
+                        heroPixelY = pixelY;
+                        heroStepProgress = progress;
+                        heroFrame = frame;
+                        return changed;
+                    }
+                    heroPostWalkShare = 0;
+                    finishStep();
+                    haltIfRequested();
+                    enterObjectIfNext();
+                    if ( !pendingPath.empty() ) { // the walk goes on after all
+                        beginStep();
+                        return true;
+                    }
+                    heroPhase = HeroPhase::Stand;
+                    heroFrame = -1;
+                    useGroup( "wait" );
+                    return true;
+                }
                 // A one-shot sequence: its frames are played once, driven off the phase's own start
                 // rather than the map clock, and then the next phase begins.
                 const int32_t frameCount = std::max( 1, heroModel->frameCount() );
@@ -8789,18 +9015,6 @@ namespace Game
                     if ( index == heroFrame )
                         return false;
                     heroFrame = index;
-                    return true;
-                }
-                if ( heroPhase == HeroPhase::PreWalk ) {
-                    haltIfRequested();
-                    enterObjectIfNext();
-                    if ( pendingPath.empty() ) { // the destination was cancelled mid-turn, or a click stopped it
-                        heroPhase = HeroPhase::Stand;
-                        heroFrame = -1;
-                        useGroup( "wait" );
-                        return true;
-                    }
-                    beginStep();
                     return true;
                 }
                 heroPhase = HeroPhase::Stand;
@@ -8819,6 +9033,21 @@ namespace Game
                 // The tile's top vertex moves by half a tile on each axis per step.
                 const engine4heroes::Point from = tileTopPixel( heroRow, heroCol );
                 const engine4heroes::Point to = tileTopPixel( heroStepTo.row, heroStepTo.col );
+                // The last step ends in the postwalk, which carries its last part (postWalkShare):
+                // the army arrives as the postwalk ends instead of playing it standing. It takes over
+                // where its share begins (or where the walk was, when a fast tick went past that
+                // point), never before the prewalk ended: a ship's two cover 4/3 of a tile.
+                if ( const int32_t share = postWalkShare(); share > 0 && progress >= 1000 - share && stepEndsWalk() && useGroup( "postwalk" ) ) {
+                    const int32_t begin = std::min( 999, std::max( 1000 - share, heroStepProgress ) );
+                    heroPixelX = ( to.x - from.x ) * begin / 1000;
+                    heroPixelY = ( to.y - from.y ) * begin / 1000;
+                    heroStepProgress = begin;
+                    heroPostWalkShare = 1000 - begin;
+                    heroPhase = HeroPhase::PostWalk;
+                    heroPhaseStart = nowMs;
+                    heroFrame = 0;
+                    return true;
+                }
                 const int32_t pixelX = ( to.x - from.x ) * progress / 1000;
                 const int32_t pixelY = ( to.y - from.y ) * progress / 1000;
                 const bool changed = pixelX != heroPixelX || pixelY != heroPixelY || frame != heroFrame;
@@ -9155,7 +9384,9 @@ namespace Game
             int32_t wanted = cursorPointer;
             if ( overBorder && scrollCursors.valid() && ( step.x != 0 || step.y != 0 ) )
                 wanted = ( step.y + 1 ) * 3 + ( step.x + 1 );
-            else if ( exchangeCursor.valid() && !hoverPath.empty() && friendAt.count( hoverTile ) != 0 )
+            // The exchange cursor also over an empty ship a land army boards: heroes4.exe boards by
+            // meeting the ship, an army of its own (FUN_00522560, ADVENTURE_MAP.md 58f/58h).
+            else if ( exchangeCursor.valid() && !hoverPath.empty() && ( friendAt.count( hoverTile ) != 0 || boardableShips.count( hoverTile ) != 0 ) )
                 wanted = cursorExchange;
             else if ( seaMode && boatActivateCursor.valid() && !hoverPath.empty() && visitableAt.count( hoverTile ) != 0 )
                 wanted = cursorBoatActivate;
@@ -9165,7 +9396,7 @@ namespace Game
                 wanted = cursorAnchor;
             else if ( seaMode && boatMoveCursor.valid() && !hoverPath.empty() )
                 wanted = cursorBoatMove;
-            else if ( activateCursor.valid() && !hoverPath.empty() && ( visitableAt.count( hoverTile ) != 0 || boardableShips.count( hoverTile ) != 0 ) )
+            else if ( activateCursor.valid() && !hoverPath.empty() && visitableAt.count( hoverTile ) != 0 )
                 wanted = cursorActivate;
             else if ( moveCursor.valid() && !hoverPath.empty() )
                 wanted = cursorMove;
@@ -9179,6 +9410,7 @@ namespace Game
                 // At sea a day brings the sea pool (ADVENTURE_MAP.md 58).
                 const int32_t daily = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].dailyMovement() : dailyLandMovement;
                 TileCoord previous{ heroRow, heroCol };
+                const bool penalty = shipChangePenalty();
                 for ( const TileCoord & tile : hoverPath ) {
                     const int32_t cost = stepCost( map, heroLevel, previous, tile );
                     // A step that costs more than is left waits for tomorrow (see outOfMovement).
@@ -9187,6 +9419,8 @@ namespace Game
                         left = daily;
                     }
                     left = cost < left ? left - cost : 0;
+                    if ( penalty && changesElement( previous, tile ) ) // boarding or landing ends the day
+                        left = 0;
                     previous = tile;
                 }
                 turns = std::min( turns, 4 );
@@ -10022,14 +10256,19 @@ namespace Game
                     const int32_t size = map.levels[static_cast<size_t>( heroLevel )].size();
                     constexpr std::array<std::pair<int32_t, int32_t>, 8> around{
                         { { 1, 0 }, { 0, 1 }, { 0, -1 }, { -1, 0 }, { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 } } };
+                    // The troops split off stand on land: from a ship they go ashore beside it (open
+                    // water has no ship for them), and never onto an empty ship (ADVENTURE_MAP.md 58f).
+                    const bool fromShip = seaMode;
+                    seaMode = false;
                     for ( const auto & [dRow, dCol] : around ) {
                         const TileCoord tile{ heroRow + dRow, heroCol + dCol };
                         if ( tile.row < 0 || tile.col < 0 || tile.row >= size || tile.col >= size || visitableAt.count( tile ) != 0
-                             || !isPassable( map, heroLevel, tile.row, tile.col, occupied ) )
+                             || boardableShips.count( tile ) != 0 || !isPassable( map, heroLevel, tile.row, tile.col, occupied ) )
                             continue;
                         place = tile;
                         break;
                     }
+                    seaMode = fromShip;
                 }
                 if ( !place ) {
                     Game::showAdventureMessage( "", "There is no room next to the army for the troops in the lower row.", {} );
@@ -10239,6 +10478,10 @@ namespace Game
             std::optional<size_t> army;
             int32_t movement{ 0 };
             std::array<ArmySlotInfo, 7> before{};
+            // The row's army is on a ship (its alignment, -1 ashore), and the movement it has left
+            // in its other pool (HeroState::restMovement, -1 a whole day's).
+            int32_t ship{ -1 };
+            int32_t restMovement{ -1 };
         };
         // Turns the two rows into armies on the map (a split, or two armies meeting). A row with
         // heroes is led by its old hero if that one is still in it, else by the played hero, else
@@ -10248,6 +10491,9 @@ namespace Game
         // far as the slower of the two armies still can (🟡 heroes4.exe gives each creature its
         // own movement). Then the played hero's army is played on - else the upper row's - and the
         // screen returns -6 (the map rebuilt) or -7 (another army played).
+        // A row on a ship keeps the ship (ADVENTURE_MAP.md 58f): whoever ends up in it is aboard, on
+        // the sea pool, and an emptied row leaves the ship empty on its tile, free to board. The
+        // slower army's movement is taken pool by pool (land with land, sea with sea).
         const auto settleArmies = [&]( std::array<SettledRow, 2> rows ) -> int32_t {
             if ( kingdom.parked.size() < map.heroes.size() )
                 kingdom.parked.resize( map.heroes.size() );
@@ -10262,7 +10508,31 @@ namespace Game
                 map.armies[*kingdom.activeArmy].col = heroCol;
                 kingdom.parkedArmies[*kingdom.activeArmy] = kingdom.heroes[heroPlayer];
             }
-            const int32_t slower = std::min( rows[0].movement, rows[1].movement );
+            // The slower of the two armies, in one pool: a row's `movement` is the pool of where it is,
+            // `restMovement` the other one (-1, untouched today, loses to any number).
+            const auto slowerPool = [&rows]( const bool sea ) {
+                int32_t slowest = -1;
+                for ( const SettledRow & row : rows ) {
+                    const int32_t pool = ( row.ship >= 0 ) == sea ? row.movement : row.restMovement;
+                    if ( pool >= 0 && ( slowest < 0 || pool < slowest ) )
+                        slowest = pool;
+                }
+                return slowest;
+            };
+            const bool ownsLighthouse = std::any_of( map.objects.begin(), map.objects.end(), [player = heroPlayer]( const H4Map::PlacedObject & object ) {
+                return object.level >= 0 && object.majorType == "lighthouse" && object.owner == player;
+            } );
+            // A ship a row stands on comes off the map while the rows settle; it goes back, with its
+            // new crew or empty, once they have.
+            for ( const SettledRow & row : rows )
+                if ( row.ship >= 0 )
+                    map.ships.erase( std::remove_if( map.ships.begin(), map.ships.end(),
+                                                     [&]( const H4Map::Ship & ship ) {
+                                                         // an empty ship's row (no army) stands on an empty one
+                                                         return ( ship.heroOnBoard || ( !row.hero && !row.army ) ) && ship.level == heroLevel && ship.row == row.tile.row
+                                                                && ship.col == row.tile.col;
+                                                     } ),
+                                     map.ships.end() );
             // Every hero in the rows goes off the map first (each to a place of its own), so no two
             // records share a tile while the leaders are put back.
             std::array<std::vector<size_t>, 2> heroes;
@@ -10281,7 +10551,16 @@ namespace Game
                     const ArmySlotInfo & was = row.before[i];
                     changed = changed || now.hero != was.hero || now.heroIndex != was.heroIndex || now.creature != was.creature || now.count != was.count;
                 }
-                const int32_t movement = changed ? slower : row.movement;
+                const bool sea = row.ship >= 0;
+                const int32_t movement = changed ? slowerPool( sea ) : row.movement;
+                const int32_t restMovement = changed ? slowerPool( !sea ) : row.restMovement;
+                // Who ends up in the row is where the row is: aboard its ship, or ashore.
+                const auto putAboard = [&]( Kingdom::HeroState & state ) {
+                    state.ship = row.ship;
+                    state.lighthouse = sea && ownsLighthouse;
+                    state.movement = movement;
+                    state.restMovement = restMovement;
+                };
                 const bool anyStack = std::any_of( row.slots.begin(), row.slots.end(), []( const ArmySlotInfo & slot ) { return !slot.empty(); } );
                 const auto has = [&]( const std::optional<size_t> which ) {
                     return which.has_value() && std::find( heroes[r].begin(), heroes[r].end(), *which ) != heroes[r].end();
@@ -10292,7 +10571,17 @@ namespace Game
                     Kingdom::HeroState & state = kingdom.parked[*leader[r]];
                     state.army = row.slots;
                     state.armyFilled = true;
-                    state.movement = movement;
+                    putAboard( state );
+                    // The heroes riding along change element with the row too (their pools trade
+                    // places), so whichever of them leads later is where the army is.
+                    for ( const size_t rider : heroes[r] ) {
+                        Kingdom::HeroState & other = kingdom.parked[rider];
+                        if ( rider == *leader[r] || other.aboard() == sea )
+                            continue;
+                        other.ship = row.ship;
+                        other.lighthouse = sea && ownsLighthouse;
+                        other.swapMovementPools( sea );
+                    }
                 }
                 else if ( anyStack ) {
                     if ( row.army ) {
@@ -10304,7 +10593,7 @@ namespace Game
                         Kingdom::HeroState & state = kingdom.parkedArmies[*row.army];
                         state.army = row.slots;
                         state.armyFilled = true;
-                        state.movement = movement;
+                        putAboard( state );
                         heroless[r] = *row.army;
                     }
                     else {
@@ -10312,6 +10601,7 @@ namespace Game
                         for ( size_t i = 0; i < troops.size(); ++i )
                             troops[i] = { false, row.slots[i].creature, row.slots[i].count, -1 };
                         heroless[r] = addHeroless( troops, row.tile.row, row.tile.col, heroLevel, movement );
+                        putAboard( kingdom.parkedArmies[*heroless[r]] );
                     }
                 }
                 // An army without a hero that no longer holds this row leaves the map.
@@ -10333,6 +10623,19 @@ namespace Game
                 nextHero = leader[r];
                 if ( !nextHero )
                     nextArmy = heroless[r];
+            }
+            // The ships go back: under the army now in the row, or empty. The army played on carries
+            // its own (it is drawn as the ship and is not in map.ships while played).
+            for ( size_t r = 0; r < 2; ++r ) {
+                if ( rows[r].ship < 0 )
+                    continue;
+                const bool playedOn = ( playedHero && nextHero == playedHero && leader[r] == playedHero )
+                                      || ( !playedHero && nextArmy == kingdom.activeArmy && heroless[r] == kingdom.activeArmy );
+                if ( playedOn )
+                    continue;
+                const bool crewed = leader[r].has_value() || heroless[r].has_value();
+                map.ships.push_back( { rows[r].tile.row, rows[r].tile.col, heroLevel, heroPlayer, static_cast<int8_t>( rows[r].ship ), crewed } );
+                std::cout << "Ship at " << rows[r].tile.row << "," << rows[r].tile.col << ( crewed ? " keeps an army on board" : " left empty" ) << std::endl;
             }
             if ( playedHero && nextHero == playedHero ) {
                 kingdom.heroes[heroPlayer] = kingdom.parked[*playedHero];
@@ -10375,16 +10678,21 @@ namespace Game
             else
                 row.hero = kingdom.activeHero;
             row.movement = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].movement : dailyLandMovement;
+            if ( heroPlayer < kingdom.heroes.size() ) {
+                row.ship = kingdom.heroes[heroPlayer].ship;
+                row.restMovement = kingdom.heroes[heroPlayer].restMovement;
+            }
             return row;
         };
         // The army screen left troops in its lower row (armySplit): they set off from their tile
-        // with the movement the army had left.
+        // with the movement the army had left - from a ship, what it had left on land.
         const auto splitArmy = [&]() -> int32_t {
             SettledRow upper = playedRow(), lower;
             upper.before = upper.slots; // what stayed up keeps its own movement
             lower.slots = armySplit->second;
             lower.tile = armySplit->first;
-            lower.movement = upper.movement;
+            lower.movement = upper.ship < 0 ? upper.movement : upper.restMovement >= 0 ? upper.restMovement : dailyLandMovement;
+            lower.restMovement = upper.ship < 0 ? upper.restMovement : upper.movement;
             lower.before = lower.slots;
             armySplit.reset();
             return settleArmies( { upper, lower } );
@@ -10422,19 +10730,67 @@ namespace Game
                     if ( slot.hero && slot.heroIndex < 0 )
                         slot.heroIndex = static_cast<int32_t>( *other.hero );
             }
-            else {
+            else if ( other.army ) {
                 tile = TileCoord{ map.armies[*other.army].row, map.armies[*other.army].col };
                 state = &kingdom.parkedArmies[*other.army];
                 fillArmy( *state, nullptr, &map.armies[*other.army] );
+            }
+            // An empty ship, met from a ship (ADVENTURE_MAP.md 58g): a row of no army aboard it, with
+            // no movement of its own to share (-1 loses to any pool in settleArmies). settleArmies
+            // puts it back as the player's, crewed by what moved down or empty.
+            Kingdom::HeroState emptyShip{};
+            if ( other.ship ) {
+                tile = *other.ship;
+                const auto boat = std::find_if( map.ships.begin(), map.ships.end(), [&]( const H4Map::Ship & ship ) {
+                    return !ship.heroOnBoard && ship.level == heroLevel && ship.row == tile.row && ship.col == tile.col;
+                } );
+                emptyShip.armyFilled = true;
+                emptyShip.ship = boat == map.ships.end() || boat->alignment < 0 ? 6 : boat->alignment;
+                emptyShip.movement = -1;
+                emptyShip.restMovement = -1;
+                state = &emptyShip;
+            }
+            // The other army on a ship (ADVENTURE_MAP.md 58f): one the map saves aboard and not played
+            // yet goes aboard now, with a whole day at sea.
+            if ( !state->aboard() ) {
+                const auto boat = std::find_if( map.ships.begin(), map.ships.end(), [&]( const H4Map::Ship & ship ) {
+                    return ship.heroOnBoard && ship.level == heroLevel && ship.row == tile.row && ship.col == tile.col;
+                } );
+                if ( boat != map.ships.end() ) {
+                    state->ship = boat->alignment < 0 ? 6 : boat->alignment;
+                    state->lighthouse = std::any_of( map.objects.begin(), map.objects.end(), [player = heroPlayer]( const H4Map::PlacedObject & object ) {
+                        return object.level >= 0 && object.majorType == "lighthouse" && object.owner == player;
+                    } );
+                    state->swapMovementPools( true );
+                }
             }
             SettledRow upper = playedRow(), lower;
             lower.hero = other.hero;
             lower.army = other.army;
             lower.tile = tile;
+            lower.ship = state->ship;
+            lower.restMovement = state->restMovement;
             lower.movement = state->movement;
             lower.before = state->army;
             ArmyMeeting meeting{ &state->army, otherHero, state };
-            showArmyScreen( {}, &meeting );
+            // H4_TEST_MEET=down|up: for tests only - instead of the army screen, everything in the
+            // upper row moves to the lower one's free slots (down) or the other way (up).
+            if ( const char * script = std::getenv( "H4_TEST_MEET" ) ) {
+                const bool down = std::strcmp( script, "down" ) == 0;
+                for ( ArmySlotInfo & slot : army )
+                    if ( slot.hero && slot.heroIndex < 0 && heroPlayed )
+                        slot.heroIndex = static_cast<int32_t>( kingdom.activeHero );
+                std::array<ArmySlotInfo, 7> & from = down ? army : state->army;
+                std::array<ArmySlotInfo, 7> & to = down ? state->army : army;
+                for ( ArmySlotInfo & slot : from )
+                    for ( ArmySlotInfo & free : to )
+                        if ( !slot.empty() && free.empty() ) {
+                            free = slot;
+                            slot = ArmySlotInfo{};
+                        }
+            }
+            else
+                showArmyScreen( {}, &meeting );
             upper.slots = army;
             lower.slots = state->army;
             return settleArmies( { upper, lower } );
@@ -10588,6 +10944,33 @@ namespace Game
                     }
                     std::cout << "trip leg to " << target.row << "," << target.col << ": standing on " << heroRow << "," << heroCol << " after " << days << " new days (day "
                               << kingdom.day + 1 << "), movement left " << ( heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].movement : -1 ) << std::endl;
+                }
+                // The trip ended by meeting another of the player's armies: the meeting (scripted with
+                // H4_TEST_MEET), then where everything ended up.
+                if ( armyToMeet && std::getenv( "H4_TEST_MEET" ) != nullptr ) {
+                    const FriendArmy other = *armyToMeet;
+                    armyToMeet.reset();
+                    const int32_t result = meetArmy( other );
+                    std::cout << "meeting -> " << result << ": played army at " << heroRow << "," << heroCol;
+                    if ( heroPlayer < kingdom.heroes.size() )
+                        std::cout << " ship " << kingdom.heroes[heroPlayer].ship << " movement " << kingdom.heroes[heroPlayer].movement << " rest "
+                                  << kingdom.heroes[heroPlayer].restMovement;
+                    if ( kingdom.requestedHero )
+                        std::cout << ", next hero " << *kingdom.requestedHero;
+                    if ( kingdom.requestedArmy )
+                        std::cout << ", next army " << *kingdom.requestedArmy;
+                    std::cout << std::endl;
+                    for ( const H4Map::Ship & ship : map.ships )
+                        if ( ship.level == heroLevel )
+                            std::cout << "  ship at " << ship.row << "," << ship.col << ( ship.heroOnBoard ? " crewed" : " empty" ) << std::endl;
+                    for ( const auto & [index, state] : kingdom.parkedArmies )
+                        if ( map.armies[index].level >= 0 && map.armies[index].player == heroPlayer )
+                            std::cout << "  army " << index << " at " << map.armies[index].row << "," << map.armies[index].col << " ship " << state.ship << " movement "
+                                      << state.movement << " rest " << state.restMovement << std::endl;
+                    for ( size_t i = 0; i < map.heroes.size(); ++i )
+                        if ( map.heroes[i].player == heroPlayer && i < kingdom.parked.size() && kingdom.parked[i].started )
+                            std::cout << "  hero " << i << " at " << map.heroes[i].row << "," << map.heroes[i].col << " level " << map.heroes[i].level << " ship "
+                                      << kingdom.parked[i].ship << " movement " << kingdom.parked[i].movement << " rest " << kingdom.parked[i].restMovement << std::endl;
                 }
                 viewCenter = tileTopPixel( heroRow, heroCol );
             }
@@ -12131,6 +12514,9 @@ namespace Game
                         player = stack.player;
                         if ( player < kingdom.heroes.size() )
                             kingdom.parkedArmies[*kingdom.activeArmy] = kingdom.heroes[player];
+                        // An army without a hero left aboard stays on the map as its ship, as a hero does.
+                        if ( player < kingdom.heroes.size() && kingdom.heroes[player].aboard() && stack.level >= 0 && !stack.creatures.empty() )
+                            map.ships.push_back( { heroRow, heroCol, stack.level, player, static_cast<int8_t>( kingdom.heroes[player].ship ), true } );
                     }
                     else {
                         H4Map::Hero & previous = map.heroes[kingdom.activeHero];
@@ -12162,6 +12548,13 @@ namespace Game
                         if ( stack.player < kingdom.heroes.size() ) {
                             const auto parked = kingdom.parkedArmies.find( *nextArmy );
                             kingdom.heroes[stack.player] = parked != kingdom.parkedArmies.end() ? parked->second : Kingdom::HeroState{};
+                            // Picked up aboard: its ship is its own again, off the map.
+                            if ( kingdom.heroes[stack.player].aboard() )
+                                map.ships.erase( std::remove_if( map.ships.begin(), map.ships.end(),
+                                                                 [&stack]( const H4Map::Ship & ship ) {
+                                                                     return ship.heroOnBoard && ship.level == stack.level && ship.row == stack.row && ship.col == stack.col;
+                                                                 } ),
+                                                 map.ships.end() );
                         }
                         kingdom.activeArmy = *nextArmy;
                         heroRow = stack.row;
