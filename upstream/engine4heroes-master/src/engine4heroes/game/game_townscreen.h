@@ -129,6 +129,15 @@ namespace Game
         // the stack at `row` (0 garrison, 1 visitors) and `slot` selected; both rows are edited in place.
         // Empty: the click does nothing (the main menu's sandbox town).
         std::function<void( TownArmy & garrison, TownArmy * visitors, int32_t row, int32_t slot )> openArmyScreen;
+        // The town list's scroll position, kept by the caller while the player goes from town to town
+        // through the list (null or -1: scroll so the shown town is in view). A click on a town keeps
+        // the list where it is; the screen writes the position back when it opens another town.
+        int32_t * townListOffset{ nullptr };
+        // Build Ship (FUN_008B8F10): whether the shipyard has free water to launch a ship on
+        // (FUN_0089D790), and launching one of the town's faction there (FUN_0089DD60). Empty: no water
+        // to be had (the sandbox town).
+        std::function<bool()> shipSpotFree;
+        std::function<void()> launchShip;
     };
 
     // Opens the town screen for that faction and returns when the player leaves it (the panel's

@@ -306,6 +306,57 @@ namespace
         return tile.exists && !H4Map::isStoneTile( tile ) && !isLandTerrain( tile );
     }
 
+    // Where a town's shipyard launches a new ship (heroes4.exe FUN_0089D790, TOWN_SCREEN.md 8): the
+    // first free sea tile of the 3-tile ring round the town's footprint, searched band by band - below
+    // (corners included), right, left, then above - each row by row (FUN_004DE5E0 tests a tile: open
+    // water with no army, ship or blocking object on it). 🟡 Which of the original's point fields is
+    // the row is inferred, so the bands may be mirrored.
+    std::optional<std::array<int32_t, 3>> townShipSpot( const H4Map::MapData & map, const H4Map::PlacedObject & town )
+    {
+        const int32_t level = town.level;
+        if ( level < 0 || static_cast<size_t>( level ) >= map.levels.size() )
+            return std::nullopt;
+        const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( town.name ) );
+        const int32_t h = model != nullptr ? model->footprintHeight : 1, w = model != nullptr ? model->footprintWidth : 1;
+        const int32_t r0 = town.row + 1, c0 = town.col + 1;
+        const auto taken = [&]( const int32_t r, const int32_t c ) {
+            for ( const H4Map::Ship & ship : map.ships )
+                if ( ship.level == level && ship.row == r && ship.col == c )
+                    return true;
+            for ( const H4Map::Hero & hero : map.heroes )
+                if ( hero.level == level && hero.row == r && hero.col == c )
+                    return true;
+            for ( const H4Map::ArmyStack & army : map.armies )
+                if ( army.level == level && army.row == r && army.col == c )
+                    return true;
+            for ( const H4Map::PlacedObject & object : map.objects ) {
+                if ( object.level != level || object.majorType == "bridge" )
+                    continue;
+                const AdvObject::Model * other = AdvObject::model( AdvObject::resourceName( object.name ) );
+                if ( other == nullptr )
+                    continue;
+                const int32_t dx = r - ( object.row + 1 ), dy = c - ( object.col + 1 );
+                if ( dx >= 0 && dy >= 0 && dx < other->footprintHeight && dy < other->footprintWidth && other->blocksCell( dx, dy ) )
+                    return true;
+            }
+            return false;
+        };
+        const auto free = [&]( const int32_t r, const int32_t c ) {
+            return r >= 0 && c >= 0 && r < map.dimension && c < map.dimension && seaWater( map, level, r, c ) && !taken( r, c );
+        };
+        // { first row, end row, first column, end column } of each band.
+        const std::array<std::array<int32_t, 4>, 4> bands{ { { r0 + h, r0 + h + 3, c0 - 3, c0 + w + 3 },
+                                                              { r0 - 3, r0 + h, c0 + w, c0 + w + 3 },
+                                                              { r0, r0 + h, c0 - 3, c0 },
+                                                              { r0 - 3, r0, c0 - 3, c0 + w } } };
+        for ( const auto & band : bands )
+            for ( int32_t r = band[0]; r < band[1]; ++r )
+                for ( int32_t c = band[2]; c < band[3]; ++c )
+                    if ( free( r, c ) )
+                        return std::array<int32_t, 3>{ r, c, level };
+        return std::nullopt;
+    }
+
     // Sea travel (ADVENTURE_MAP.md 58): set by the screen while the played army is on a ship. Its
     // path finder then walks water only (FUN_004FEA80's ship rule: a tile FUN_00405350 calls land is
     // shut, and a diagonal step needs both tiles beside it to be water) at 100 a step.
@@ -794,7 +845,8 @@ namespace
     //     picks one of block, cast_spell, fidget, flinch, melee, ranged, wait, or a walk (7-9 of
     //     10), and after anything else wait again. A missing action is wait. Frames last 1000/fps ms
     //     of the action picked.
-    // 🟡 Where a figure's origin sits in its rect is not traced: its bounds are centred.
+    // Placement: each figure at its slot's centre, lowered by half its walk height (FUN_006058F0; UI.md
+    // "The creature preview", Placement).
     class CreaturePreview
     {
     public:
@@ -834,10 +886,10 @@ namespace
                 if ( i < measured->names.size() && measured->names[i].rfind( "shadow", 0 ) == 0 )
                     continue;
                 const engine4heroes::Sprite & image = measured->frames[i];
-                left = std::min( left, image.x() - measured->offsetX );
-                top = std::min( top, image.y() - measured->offsetY );
-                right = std::max( right, image.x() - measured->offsetX + image.width() );
-                bottom = std::max( bottom, image.y() - measured->offsetY + image.height() );
+                left = std::min( left, image.x() + measured->offsetX );
+                top = std::min( top, image.y() + measured->offsetY );
+                right = std::max( right, image.x() + measured->offsetX + image.width() );
+                bottom = std::max( bottom, image.y() + measured->offsetY + image.height() );
             }
             if ( left > right )
                 return;
@@ -847,14 +899,22 @@ namespace
                 if ( slot != nullptr && right - left <= slot->width() && bottom - top <= slot->height() )
                     break;
             }
+            // FUN_006058F0 places each figure at its slot's centre, lowered by half the measured
+            // sequence's height and raised by size x 16 (scaled), and the sequence images hang from
+            // that point by the file's offset (as adventure actors use it: image + offset; every
+            // combat sequence has -361,-347). FUN_005D7870 also loads the sequences shifted by
+            // size x 8; the two together are fitted as 48 px (size 2 for every creature) - matched to
+            // heroes4.exe screenshots of bone dragons (1 figure) and sprites (3), 2026-10-01.
+            // 🟡 `size` (model definition +0x18) is not read from the files yet; UI.md "Placement".
+            constexpr double sizeLift = 48.0;
             const auto now = std::chrono::steady_clock::now();
             for ( int32_t i = 1; i <= count; ++i ) {
                 const engine4heroes::Sprite * slot = layoutRect( std::to_string( i ) + "_of_" + std::to_string( count ) );
                 if ( slot == nullptr )
                     continue;
                 Figure figure;
-                figure.origin = { box.x + static_cast<int32_t>( std::lround( ( slot->x() + slot->width() / 2.0 - ( left + right ) / 2.0 ) * _scale ) ),
-                                  box.y + static_cast<int32_t>( std::lround( ( slot->y() + slot->height() / 2.0 - ( top + bottom ) / 2.0 ) * _scale ) ) };
+                figure.origin = { box.x + static_cast<int32_t>( std::lround( ( slot->x() + slot->width() / 2.0 ) * _scale ) ),
+                                  box.y + static_cast<int32_t>( std::lround( ( slot->y() + slot->height() / 2.0 + ( bottom - top ) / 2.0 - sizeLift ) * _scale ) ) };
                 _figures.push_back( figure );
             }
             std::sort( _figures.begin(), _figures.end(), []( const Figure & a, const Figure & b ) { return a.origin.y < b.origin.y; } );
@@ -990,8 +1050,8 @@ namespace
             std::vector<std::pair<engine4heroes::Sprite, engine4heroes::Point>> scaled;
             for ( const engine4heroes::Sprite & image : sequence->frames ) {
                 engine4heroes::Sprite small = scaledSprite( image, _scale );
-                const engine4heroes::Point at{ small.x() - static_cast<int32_t>( std::lround( sequence->offsetX * _scale ) ),
-                                               small.y() - static_cast<int32_t>( std::lround( sequence->offsetY * _scale ) ) };
+                const engine4heroes::Point at{ small.x() + static_cast<int32_t>( std::lround( sequence->offsetX * _scale ) ),
+                                               small.y() + static_cast<int32_t>( std::lround( sequence->offsetY * _scale ) ) };
                 scaled.push_back( { std::move( small ), at } );
             }
             std::vector<int32_t> frameImage, shadowImage;
@@ -3111,7 +3171,7 @@ namespace Game
                 continue;
             }
             if ( object.townReady ) {
-                Game::Town::newDay( object, owned ? &kingdom.materials[object.owner] : nullptr );
+                Game::Town::newDay( object, owned ? &kingdom.materials[object.owner] : nullptr, kingdom.day % 7 == 0 );
                 continue;
             }
             if ( object.majorType == "creature_dwelling" ) {
@@ -11156,6 +11216,8 @@ namespace Game
         // is played) or the map must be rebuilt (-6), else nothing. `townSwitch` is set to the
         // `towns` index of another town picked in the screen's town list, to be opened next.
         std::optional<size_t> townSwitch;
+        // The town list's scroll position while going from town to town through it (TownContext).
+        int32_t townScreenListOffset = -1;
         const auto openTown = [&]( const Town & town, bool playedAtGate ) -> std::optional<int32_t> {
             const H4Map::PlacedObject & object = map.objects[town.object];
             std::optional<TileCoord> gate;
@@ -11181,6 +11243,25 @@ namespace Game
             context.visitorsOwned = true;
             // Every army may go in, the last one too (the screen then runs without one: goIdle).
             context.visitorsMustRemain = false;
+            context.townListOffset = &townScreenListOffset;
+            // Build Ship (TOWN_SCREEN.md 8): a ship of the town's faction for its owner on the first free
+            // water round it (townShipSpot); the map is refreshed when the screen closes.
+            bool shipLaunched = false;
+            context.shipSpotFree = [&map, &town]() { return townShipSpot( map, map.objects[town.object] ).has_value(); };
+            context.launchShip = [&]() {
+                const H4Map::PlacedObject & yard = map.objects[town.object];
+                const std::optional<std::array<int32_t, 3>> spot = townShipSpot( map, yard );
+                if ( !spot )
+                    return;
+                const int32_t alignment = Game::Town::factionIndex( town.faction );
+                map.ships.push_back( { ( *spot )[0], ( *spot )[1], ( *spot )[2], static_cast<uint8_t>( yard.owner ), static_cast<int8_t>( alignment >= 0 ? alignment : 6 ), false } );
+                if ( ( *spot )[2] == viewLevel ) {
+                    boardableShips.insert( TileCoord{ ( *spot )[0], ( *spot )[1] } );
+                    occupied.insert( TileCoord{ ( *spot )[0], ( *spot )[1] } );
+                }
+                std::cout << "A ship is launched at " << ( *spot )[0] << "," << ( *spot )[1] << " by " << town.name << std::endl;
+                shipLaunched = true;
+            };
             std::map<int32_t, engine4heroes::Sprite> portraits;
             context.heroPortrait = [&]( const int32_t index ) -> const engine4heroes::Sprite * {
                 if ( index == playedHero )
@@ -11256,6 +11337,8 @@ namespace Game
             }
             const std::string modelBefore = map.objects[town.object].name;
             const int32_t picked = Game::showTownScreen( town.faction, town.terrain, town.name, context );
+            if ( shipLaunched )
+                refreshAfterVisit();
             townSwitch.reset();
             if ( picked >= 0 && static_cast<size_t>( picked ) < townSelectionChoices.size() )
                 townSwitch = townSelectionChoices[static_cast<size_t>( picked )];
@@ -11339,6 +11422,7 @@ namespace Game
             const AudioManager::MusicRestorer restoreMusic( 0, Game::townMusicCrossfadeMs );
             const Town * current = &first;
             bool atGate = playedAtGate;
+            townScreenListOffset = -1;
             while ( true ) {
                 const std::optional<int32_t> code = openTown( *current, atGate );
                 if ( !townSwitch )
@@ -12868,9 +12952,36 @@ namespace Game
 
 namespace Game
 {
+    bool shotCreaturePreview( const std::string & keyword, const std::string & path )
+    {
+        int32_t creature = -1;
+        for ( int32_t id = 0; id <= 83; ++id )
+            if ( AdvActor::creatureKeyword( id ) == keyword )
+                creature = id;
+        if ( creature < 0 )
+            return false;
+        CreaturePreview preview;
+        preview.build( creature, { 0, 0, 171, 171 } );
+        engine4heroes::Image canvas( 171, 171 );
+        canvas.fill( 0xFF000000u );
+        preview.draw( canvas, true );
+        engine4heroes::save( canvas, path );
+        return true;
+    }
+
     CreatureBoxPainter creaturePreviewPainter( const int32_t creature )
     {
         return creatureBoxPainter( creature );
+    }
+
+    CreatureBoxPainter creaturePreviewPainterOn( const int32_t creature, engine4heroes::Image & target )
+    {
+        auto preview = std::make_shared<CreaturePreview>();
+        return [preview, creature, &target]( const int32_t, const engine4heroes::Rect & area, const bool force ) {
+            if ( preview->creature() != creature || preview->box().x != area.x || preview->box().y != area.y )
+                preview->build( creature, area );
+            return preview->draw( target, force );
+        };
     }
 
     const std::vector<const char *> & creatureAbilityKeywords( const int32_t creature )

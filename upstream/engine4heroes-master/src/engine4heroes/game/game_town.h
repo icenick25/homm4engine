@@ -188,9 +188,10 @@ namespace Game::Town
     void initializeTown( H4Map::PlacedObject & town, uint32_t & lcg );
 
     // One day for a town's owner (the start-of-turn and daily ticks, FUN_00899D50 / FUN_00899960):
-    // the built-today flag clears, dwellings grow by a seventh of their weekly growth, and the gold
-    // income (500 / 750 / 1000, +3000 with the grail) is paid into `owned`.
-    void newDay( H4Map::PlacedObject & town, Materials * owned );
+    // the built-today flag clears, and the gold income (500 / 750 / 1000, +3000 with the grail) is
+    // paid into `owned`. On `newWeek` (day 1 of a week) the dwellings grow by their whole weekly growth
+    // - a deliberate improvement: heroes4.exe adds a seventh of it every day.
+    void newDay( H4Map::PlacedObject & town, Materials * owned, bool newWeek );
 
     // Creatures a dwelling has ready (population / 700; FUN_008943A0).
     int32_t available( const H4Map::PlacedObject & town, int32_t building );

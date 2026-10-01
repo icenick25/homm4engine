@@ -35,6 +35,7 @@ namespace GameSave
 
 namespace engine4heroes
 {
+    class Image;
     class Sprite;
 }
 
@@ -48,6 +49,10 @@ namespace Game
     // A Sanctuary's "exit" question ("Do you wish to leave this holy place?", heroes4.exe FUN_0080B890:
     // FUN_00844F60(text, 0, 0)) - true to leave.
     bool confirmLeaveSanctuary( const std::string & text );
+    // heroes4.exe's plain message box (FUN_00844CE0 -> FUN_00844B80: a t_basic_dialog with the text
+    // and the check mark, no title) - e.g. "The prison cells are empty.". `preview` saves the screen to
+    // materials-dialog-preview.png and returns (--preview-info-dialog).
+    void showInformationMessage( const std::string & text, bool preview = false );
     bool confirmRestartGame( const std::function<void()> & updateBackground = {} );
     // An adventure-map message (heroes4.exe's t_basic_dialog) under a title, with what it gave:
     // materials as (material, amount) pairs in H4Map::Material order ids, then artifacts by their
@@ -101,6 +106,10 @@ namespace Game
     // The animated creature preview the army screen and the split dialog show (heroes4.exe's creature
     // model window, game_adventuremap): a painter for boxes 0 and 1 of that creature (engine id).
     CreatureBoxPainter creaturePreviewPainter( int32_t creature );
+    // The same figures drawn onto `target` instead of the screen (the --shot-town-dialog diagnostic).
+    CreatureBoxPainter creaturePreviewPainterOn( int32_t creature, engine4heroes::Image & target );
+    // Saves the 171x171 recruit box with that creature's figures (--shot-creature-preview).
+    bool shotCreaturePreview( const std::string & keyword, const std::string & path );
     // A creature's ability keywords in the original's order (the icon names of
     // layers.icons.skills.creature.*), as the army screen lists them; empty for none.
     const std::vector<const char *> & creatureAbilityKeywords( int32_t creature );
@@ -150,6 +159,7 @@ namespace Game
     void previewScenarioSetupDialog( const std::string & h4cPath );
     void openMainMenu();
     void previewQuitDialog();
+    void previewInformationMessage( const std::string & text );
     void previewLoadGameDialog();
     void previewSaveGameDialog();
     void previewOptionsDialog();

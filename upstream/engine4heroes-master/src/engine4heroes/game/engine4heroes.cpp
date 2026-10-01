@@ -1208,6 +1208,12 @@ int main( int argc, char ** argv )
                       << " artifacts without a table name or icon." << std::endl;
             return missing == 0 && placeholder == 0 && unpresentable == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
         }
+        if ( argc == 4 && std::string( argv[1] ) == "--shot-creature-preview" ) {
+            // <creature keyword> <out.bmp>: the 171x171 recruit box with the animated figures as built.
+            if ( !Assets::initializeResources() )
+                return EXIT_FAILURE;
+            return Game::shotCreaturePreview( argv[2], argv[3] ) ? EXIT_SUCCESS : EXIT_FAILURE;
+        }
         if ( argc == 2 && std::string( argv[1] ) == "--check-creature-previews" ) {
             // Every creature id: does the animated preview (the army screen, the recruit and castle
             // windows, the split dialog - CreaturePreview) find its combat figure, and does that have
@@ -2738,6 +2744,11 @@ int main( int argc, char ** argv )
         }
         if ( argc == 2 && std::string( argv[1] ) == "--preview-save-dialog" ) {
             Game::previewSaveGameDialog();
+            return EXIT_SUCCESS;
+        }
+        if ( argc == 3 && std::string( argv[1] ) == "--preview-info-dialog" ) {
+            // <text>: the plain message box over the main menu, saved as quit-popup-preview.png.
+            Game::previewInformationMessage( argv[2] );
             return EXIT_SUCCESS;
         }
         if ( argc == 2 && std::string( argv[1] ) == "--preview-quit-dialog" ) {

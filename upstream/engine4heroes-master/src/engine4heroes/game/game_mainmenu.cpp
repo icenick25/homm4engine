@@ -719,15 +719,19 @@ namespace
         const LayerFrame frame = getLayerFrame( ImageId::LAYERS_DIALOG_GENERIC );
         const auto & banner = Assets::getImage( ImageId::LAYERS_DIALOG_TITLE_SCROLL, 0 );
         const auto & titleArea = Assets::getImage( ImageId::LAYERS_DIALOG_TITLE_SCROLL, 1 );
+        // No title, no banner: FUN_00558B20 adds the title banner only for a title (the plain message
+        // box FUN_00844CE0 has none - "The prison cells are empty." is the text scroll and Okay alone,
+        // matched to a heroes4.exe screenshot, 2026-10-01).
+        const bool hasBanner = !titleText.empty();
         constexpr int32_t buttonWidth = 76;
         constexpr int32_t buttonHeight = 44;
 
-        const int32_t scrollY = std::max( frame.padTop, banner.y() + banner.height() );
+        const int32_t scrollY = hasBanner ? std::max( frame.padTop, banner.y() + banner.height() ) : frame.padTop;
         const int32_t iconsY = scrollY + scrollHeight + gap;
         const int32_t captionsY = count > 0 ? iconsY + iconRowHeight + gap : iconsY;
         const int32_t buttonY = count > 0 ? captionsY + captionRowHeight + gap : iconsY;
         const int32_t buttonsWidth = question ? 2 * buttonWidth + gap : buttonWidth;
-        const int32_t contentWidth = std::max( { banner.width(), scrollWidth, frame.padLeft + rowWidth, frame.padLeft + buttonsWidth } );
+        const int32_t contentWidth = std::max( { hasBanner ? banner.width() : 0, scrollWidth, frame.padLeft + rowWidth, frame.padLeft + buttonsWidth } );
         const int32_t dialogWidth = frame.padLeft + contentWidth + frame.padRight;
         const int32_t dialogHeight = frame.padTop + buttonY + buttonHeight + frame.padBottom;
         const int32_t dialogX = ( display.width() - dialogWidth ) / 2;
@@ -750,12 +754,14 @@ namespace
         const auto redraw = [&]() {
             engine4heroes::Copy( menuSnapshot, display );
             drawLayerFrame( frame, { dialogX, dialogY, dialogWidth, dialogHeight }, display );
+            if ( hasBanner ) {
             const int32_t bannerX = dialogX + ( dialogWidth - banner.width() ) / 2;
             engine4heroes::Blit( banner, display, bannerX, dialogY + banner.y() );
             // The title: 20 pt (half the banner's text area) in that area.
             const engine4heroes::Text title{ titleText,
                                              { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY } };
             title.draw( bannerX + titleArea.x(), dialogY + titleArea.y() + ( titleArea.height() - title.height() ) / 2, titleArea.width(), display );
+            }
 
             const int32_t scrollX = centred( scrollWidth );
             drawLayerFrame( scroll, { scrollX, dialogY + scrollY, scrollWidth, scrollHeight }, display );
@@ -2989,6 +2995,11 @@ namespace Game
         return showMessageDialog( text, true, false, true );
     }
 
+    void showInformationMessage( const std::string & text, const bool preview )
+    {
+        showMaterialsDialog( {}, text, {}, {}, preview, {} );
+    }
+
     bool confirmReturnToMainMenu( const std::function<void()> & updateBackground )
     {
         return showMessageDialog( "Are you sure you want to return to the Main Menu? Your current game will be lost.", true, false, true, updateBackground );
@@ -3538,6 +3549,11 @@ namespace Game
     {
         engine4heroes::drawMainMenuScreen();
         showMessageDialog( "Do you really want to quit?", true, true );
+    }
+    void previewInformationMessage( const std::string & text )
+    {
+        engine4heroes::drawMainMenuScreen();
+        showMaterialsDialog( {}, text, {}, {}, true, {} );
     }
     void openMainMenu()
     {

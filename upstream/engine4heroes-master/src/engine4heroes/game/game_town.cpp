@@ -706,16 +706,18 @@ namespace Game::Town
         }
     }
 
-    void newDay( H4Map::PlacedObject & town, Materials * owned )
+    void newDay( H4Map::PlacedObject & town, Materials * owned, const bool newWeek )
     {
         const int32_t faction = factionIndex( Game::townFaction( town.name ) );
         if ( !validFaction( faction ) || !town.townReady )
             return;
         town.townBuiltToday = false;
-        // FUN_00899960: every day a seventh of the weekly growth, so creatures accrue daily.
-        for ( int32_t b = DWELLING_FIRST; b <= DWELLING_LAST; ++b )
-            if ( ( town.townBuilt & bit( b ) ) != 0 )
-                town.townPopulation[static_cast<size_t>( b - DWELLING_FIRST )] += weeklyGrowthUnits( town, faction, b ) / 7;
+        // Deliberate improvement (user decision, 2026-10-01): the whole week's growth on day 1 of each
+        // week. FUN_00899960 adds weekly / 7 every day, so creatures trickle in daily in the original.
+        if ( newWeek )
+            for ( int32_t b = DWELLING_FIRST; b <= DWELLING_LAST; ++b )
+                if ( ( town.townBuilt & bit( b ) ) != 0 )
+                    town.townPopulation[static_cast<size_t>( b - DWELLING_FIRST )] += weeklyGrowthUnits( town, faction, b );
         // FUN_00899D50: 1000 with the city hall, 750 with the town hall, 500 otherwise; the grail
         // 3000 more. ❓ Not yet: the treasury's interest (its constant is not decoded) and a
         // neutral town filling its garrison from its dwellings.

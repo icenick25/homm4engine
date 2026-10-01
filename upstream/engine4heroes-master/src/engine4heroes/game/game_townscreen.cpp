@@ -2503,7 +2503,7 @@ namespace Game
             renderBuyBuildingDialog( output, faction, sampleTownBuildings( faction, "start" ), { 20000, 30, 30, 10, 10, 10, 10 } );
             return true;
         }
-        if ( action == "recruit_dialog" || action == "castle_window" || action == "castle_window_one" ) {
+        if ( action.rfind( "recruit_dialog", 0 ) == 0 || action == "castle_window" || action == "castle_window_one" ) {
             // The starting town of that faction with every building, its first week ready.
             H4Map::PlacedObject town;
             town.name = std::string( "castle." ) + townName( faction );
@@ -2524,7 +2524,8 @@ namespace Game
             }
             if ( !prepareDialog( view, faction, "recruit", output.width(), output.height() ) )
                 return false;
-            const int32_t building = Town::DWELLING_FIRST + 2;
+            // "recruit_dialog<n>": dwelling n (0..7, two a level); plain "recruit_dialog" is 2.
+            const int32_t building = Town::DWELLING_FIRST + ( action.size() > 14 ? std::atoi( action.c_str() + 14 ) : 2 );
             const Town::CreatureInfo * creature = Town::dwellingCreatureInfo( Town::factionIndex( faction ), building );
             if ( creature == nullptr )
                 return false;
@@ -2533,7 +2534,8 @@ namespace Game
                 slider.bar = { bar->sprite.x() + view.offsetX, bar->sprite.y() + view.offsetY, bar->sprite.width(), bar->sprite.height() };
             slider.maximum = Town::maxRecruit( town, building, owned );
             slider.value = slider.maximum;
-            drawRecruitDialog( output, view, *creature, Town::available( town, building ), slider.value, Town::unitCost( *creature ), owned, slider, nullptr );
+            const Game::CreatureBoxPainter figures = Game::creaturePreviewPainterOn( creature->id, output );
+            drawRecruitDialog( output, view, *creature, Town::available( town, building ), slider.value, Town::unitCost( *creature ), owned, slider, nullptr, &figures );
             return true;
         }
         if ( action == "building_detail" ) {
@@ -2678,6 +2680,13 @@ namespace Game
         bool listThumbDragged = false; // the town list scroll bar's thumb is held
         if ( context.townListCurrent >= 0 && !listRows.empty() && static_cast<size_t>( context.townListCurrent ) >= listRows.size() )
             townListOffset = std::min( listMaximum, static_cast<size_t>( context.townListCurrent ) + 1 - listRows.size() );
+        // Opened from the list: it stays where it was while the shown town is in view (user request,
+        // 2026-10-01: the list must not jump when a town in it is clicked).
+        if ( context.townListOffset != nullptr && *context.townListOffset >= 0 ) {
+            const size_t kept = std::min( listMaximum, static_cast<size_t>( *context.townListOffset ) );
+            if ( context.townListCurrent < 0 || ( static_cast<size_t>( context.townListCurrent ) >= kept && static_cast<size_t>( context.townListCurrent ) < kept + listRows.size() ) )
+                townListOffset = kept;
+        }
 
         // The buildings' animations run from when the screen opened, one step per frame time (100 ms
         // in every town animation); the building under the pointer is drawn lit up (drawBuildings).
@@ -2831,6 +2840,38 @@ namespace Game
                 redraw();
                 return;
             }
+            if ( std::string( actionId ) == "build_ship" ) {
+                // FUN_008B8F10: not the viewer's town - town_cannot_build_boat_in_enemy; no free water
+                // (FUN_0089D790) - town_no_place_for_boat; 1000 gold and 10 wood not affordable -
+                // town_no_money_for_boat with the price; else town_buy_boat asked with the price, and
+                // on Okay the ship is paid for and launched (FUN_0089DD60), then town_ship_built.
+                // 🟡 Not here: the message a town's +0x188 object gives instead (FUN_004BBB20).
+                const std::vector<std::pair<int32_t, int32_t>> price{ { H4Map::MATERIAL_GOLD, 1000 }, { H4Map::MATERIAL_WOOD, 10 } };
+                if ( !purchase.viewerOwns )
+                    Game::showInformationMessage( "You cannot build boats in enemy towns." );
+                else if ( !context.shipSpotFree || !context.shipSpotFree() || !context.launchShip )
+                    Game::showInformationMessage( "There is no place to anchor a new ship." );
+                else if ( purchase.materials == nullptr || ( *purchase.materials )[H4Map::MATERIAL_GOLD] < 1000 || ( *purchase.materials )[H4Map::MATERIAL_WOOD] < 10 )
+                    Game::showAdventureMessage( "", "You cannot afford a new ship.", price );
+                else if ( Game::askAdventureQuestion( "", "Do you wish to purchase a ship?", price ) ) {
+                    ( *purchase.materials )[H4Map::MATERIAL_GOLD] -= 1000;
+                    ( *purchase.materials )[H4Map::MATERIAL_WOOD] -= 10;
+                    context.launchShip();
+                    redraw();
+                    Game::showInformationMessage( "You have built a new ship." );
+                }
+                redraw();
+                return;
+            }
+            if ( std::string( actionId ) == "visit_prisoners" ) {
+                // FUN_008A68C0 (t_town_prison_window): with nobody held it shows
+                // town_prison_no_prisoners.misc in the message box (FUN_00844CE0) and closes. The
+                // engine has no town prisoners yet (heroes are only taken in combat), so the cells are
+                // always empty.
+                Game::showInformationMessage( "The prison cells are empty." );
+                redraw();
+                return;
+            }
             if ( const TownAction * action = findAction( actionId ) )
                 runDialog( faction, action->dialog );
             redraw();
@@ -2857,6 +2898,8 @@ namespace Game
                 open( "caravans" );
             else if ( building == Town::PRISON )
                 open( "visit_prisoners" );
+            else if ( building == Town::SHIPYARD ) // FUN_008AED50 binds FUN_008B8F10 to it
+                open( "build_ship" );
             else if ( building == Town::SKELETON_TRANSFORMER )
                 open( "undead_transformer" );
             else if ( building == Town::UNIVERSITY )
@@ -2870,6 +2913,9 @@ namespace Game
             std::vector<ScrollMenuEntry> entries;
             for ( const TownAction & action : townActions ) {
                 if ( action.label == nullptr || ( action.faction != nullptr && faction != action.faction ) )
+                    continue;
+                // Build Ship only with the shipyard built (town +0xA4 bit 6, 0x008B3435).
+                if ( std::string( action.id ) == "build_ship" && ( purchase.town == nullptr || ( purchase.town->townBuilt & Town::bit( Town::SHIPYARD ) ) == 0 ) )
                     continue;
                 offered.push_back( &action );
                 entries.push_back( { action.label, {} } );
@@ -3048,8 +3094,11 @@ namespace Game
                     const size_t index = townListOffset + slot;
                     if ( index >= context.townList.size() || !clickSound( events, listRows[slot] ) )
                         continue;
-                    if ( static_cast<int32_t>( index ) != context.townListCurrent )
+                    if ( static_cast<int32_t>( index ) != context.townListCurrent ) {
+                        if ( context.townListOffset != nullptr )
+                            *context.townListOffset = static_cast<int32_t>( townListOffset );
                         return static_cast<int32_t>( index );
+                    }
                     handled = true;
                 }
                 if ( listMaximum > 0 && !listRows.empty() ) {
@@ -3743,6 +3792,12 @@ namespace Game
             for ( const Button & b : view.layout.buttons )
                 if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
                     hover = buttonArea( b );
+            // The slider's arrows press like buttons (Slider::draw): pressing one only changes the
+            // value on release, so its Pressed look needs a redraw of its own.
+            if ( slider.maximum > 0 )
+                for ( const engine4heroes::Rect & arrow : { slider.leftArrow(), slider.rightArrow() } )
+                    if ( events.isMouseCursorPosInArea( arrow ) )
+                        hover = arrow;
             const bool held = events.isMouseLeftButtonPressedInArea( hover ) || slider.dragging;
             if ( changed || !( hover == lastHover ) || held != lastHeld ) {
                 lastHover = hover;
