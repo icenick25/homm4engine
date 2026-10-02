@@ -3159,6 +3159,8 @@ namespace Game
         for ( auto & [index, army] : kingdom.parkedArmies )
             newDay( army, index < map.armies.size() ? map.armies[index].player : 6 );
         static constexpr std::array<int32_t, H4Map::MATERIAL_COUNT> perDay{ 1000, 2, 2, 1, 1, 1, 1 };
+        // Owned map dwellings add to their creature's weekly growth in the owner's towns (engine addition).
+        Game::Town::refreshExternalDwellingGrowth( map );
         for ( H4Map::PlacedObject & object : map.objects ) {
             if ( object.level < 0 )
                 continue;
@@ -3187,7 +3189,8 @@ namespace Game
                 continue;
             }
             if ( object.majorType == "creature_dwelling" ) {
-                if ( owned )
+                // Weekly, on day 1 (user decision, 2026-10-02: all creature generation is weekly).
+                if ( owned && kingdom.day % 7 == 0 )
                     Game::Town::dwellingNewDay( object );
                 continue;
             }
@@ -6010,8 +6013,14 @@ namespace Game
                 }
                 // ObjectRenderer entries are zero-based game coordinates; paths are TileGrid (+1).
                 const int32_t x = path[i].row - 1, y = path[i].col - 1;
-                if ( model != nullptr )
-                    arrowScene.entries.push_back( { model, x, y, vertices != nullptr ? vertices->height( x, y ) : 0, 0 } );
+                // A step on a bridge's deck (plane 1) is a point on the deck: FUN_004D8250 places its
+                // arrow at the path point, plane included (FUN_004F9590 -> FUN_004CE8C0), so it stands
+                // on the planks at the deck's height, as the hero does - not on the water under them.
+                const int32_t deck = bridgeDeckHeight( heroLevel, path[i] );
+                if ( model != nullptr ) {
+                    arrowScene.entries.push_back( { model, x, y, deck >= 0 ? deck : vertices != nullptr ? vertices->height( x, y ) : 0, 0 } );
+                    arrowScene.entries.back().onDeck = deck >= 0;
+                }
                 previous = path[i];
             }
         };
@@ -6094,6 +6103,9 @@ namespace Game
             entry.pixelY = heroPixelY;
             entry.frame = heroFrame;
             entry.height = heroHeight();
+            // On a deck its shadow falls on the planks, drawn with it (ObjectRenderer::Entry::onDeck).
+            entry.onDeck = bridgeDeckHeight( heroLevel, TileCoord{ heroRow, heroCol, standingPlane( map, heroLevel, heroRow, heroCol ) } ) >= 0
+                           || ( !( heroStepTo == TileCoord{ heroRow, heroCol } ) && bridgeDeckHeight( heroLevel, heroStepTo ) >= 0 );
             // While it steps onto a tile further forward it already sorts with that tile, so what
             // stands between the two does not cut through it.
             entry.depthBoost = std::max( 0, ( heroStepTo.row + heroStepTo.col ) - ( heroRow + heroCol ) );
@@ -10908,6 +10920,12 @@ namespace Game
                     std::cout << " " << step.row << "," << step.col;
                 std::cout << std::endl;
                 viewCenter = tileTopPixel( heroRow, heroCol );
+                // "path:<row>,<col>@<row>,<col>" centres on that tile instead (a stretch of the path
+                // far from the hero, such as a bridge).
+                if ( const char * at = std::strchr( spec, '@' ) ) {
+                    const char * atComma = std::strchr( at, ',' );
+                    viewCenter = tileTopPixel( std::atoi( at + 1 ), atComma != nullptr ? std::atoi( atComma + 1 ) : 1 );
+                }
             }
             else if ( name == "walk" && colon != std::string::npos ) {
                 // "walk:<row>,<col>:<ms>": sends the hero towards that tile, clicks after <ms> of
@@ -11438,6 +11456,146 @@ namespace Game
                                                 {} );
                 }
             };
+            // The Mana Vortex (FUN_008B9F40) past the town screen's checks: every hero of the garrison and
+            // of the army at the gate below twice its maximum spell points (current < 2 x maximum, the
+            // hero's vtable +0x60 / +0x3C) can take the charge. No hero: mana_vortex.no_heroes.town; none
+            // that can: already_full_singular (one hero, %Hero_name, %he) or _plural (%Hero_names, the
+            // list as FUN_0073AD10 joins it). Otherwise the choice dialog (FUN_006C1D90) over only the
+            // heroes who can, titled with the building, mana_vortex.initial.town; on OK (FUN_006C31B0) the
+            // hero's points become twice its maximum (+0x798) and the message box shows
+            // mana_vortex.accepted.town with the spell points gained (FUN_00558050).
+            context.manaVortex = [&]( const std::string & title, const Game::TownArmy & garrison, const Game::TownArmy * gate ) -> bool {
+                const auto stateOf = [&]( const Game::TownArmySlot & slot ) -> Kingdom::HeroState * {
+                    Kingdom::HeroState * state = slot.hero ? heroStateOf( slot.heroIndex ) : nullptr;
+                    if ( state != nullptr && !state->skillsSet ) {
+                        state->skills = startingSkills( map.heroes[static_cast<size_t>( slot.heroIndex )] );
+                        state->skillsSet = true;
+                    }
+                    return state;
+                };
+                const auto gainOf = [&]( const Game::TownArmySlot & slot ) {
+                    const Kingdom::HeroState * state = stateOf( slot );
+                    return state != nullptr ? 2 * state->maxSpellPoints() - state->currentSpellPoints() : 0;
+                };
+                Game::TownArmy upper{};
+                Game::TownArmy lower{};
+                std::vector<int32_t> full;
+                bool anyHero = false;
+                for ( int32_t r = 0; r < 2; ++r ) {
+                    const Game::TownArmy * army = r == 0 ? &garrison : gate;
+                    for ( size_t i = 0; army != nullptr && i < army->size(); ++i ) {
+                        const Game::TownArmySlot & slot = ( *army )[i];
+                        if ( stateOf( slot ) == nullptr )
+                            continue;
+                        anyHero = true;
+                        if ( gainOf( slot ) > 0 )
+                            ( r == 0 ? upper : lower )[i] = slot;
+                        else
+                            full.push_back( slot.heroIndex );
+                    }
+                }
+                const auto heroName = [&]( const int32_t index ) { return heroDisplayName( map.heroes[static_cast<size_t>( index )], map.gameSeed ); };
+                const auto anyIn = []( const Game::TownArmy & army ) {
+                    return std::any_of( army.begin(), army.end(), []( const Game::TownArmySlot & slot ) { return slot.hero; } );
+                };
+                if ( !anyHero ) {
+                    Game::showInformationMessage( Game::Town::stringsText( "mana_vortex.no_heroes.town" ) );
+                    return false;
+                }
+                if ( !anyIn( upper ) && !anyIn( lower ) ) {
+                    std::string text;
+                    if ( full.size() == 1 ) {
+                        const bool female = map.heroes[static_cast<size_t>( full[0] )].gender == 0; // H4HeroGender: 0 female
+                        text = replaceToken( replaceToken( Game::Town::stringsText( "mana_vortex.already_full_singular.town" ), "%Hero_name", heroName( full[0] ) ), "%he",
+                                             female ? "she" : "he" );
+                    }
+                    else {
+                        std::vector<std::string> names;
+                        for ( const int32_t index : full )
+                            names.push_back( heroName( index ) );
+                        text = replaceToken( Game::Town::stringsText( "mana_vortex.already_full_plural.town" ), "%Hero_names", joinList( names ) );
+                    }
+                    Game::showInformationMessage( text );
+                    return false;
+                }
+                int32_t row = -1;
+                int32_t slot = -1;
+                if ( !Game::showManaVortexDialog( title, Game::Town::stringsText( "mana_vortex.initial.town" ), upper, gate != nullptr ? &lower : nullptr,
+                                                  context.heroPortrait, gainOf, row, slot ) )
+                    return false;
+                const Game::TownArmySlot & picked = ( row == 0 ? upper : lower )[static_cast<size_t>( slot )];
+                Kingdom::HeroState * hero = stateOf( picked );
+                if ( hero == nullptr )
+                    return false;
+                const int32_t gain = gainOf( picked );
+                hero->spellPointsLeft = 2 * hero->maxSpellPoints();
+                std::cout << title << ": " << heroName( picked.heroIndex ) << " charged to " << hero->spellPointsLeft << " spell points" << std::endl;
+                Game::showAdventureStatMessage( title, Game::Town::stringsText( "mana_vortex.accepted.town" ), { { "spell_points", gain, "spell points" } } );
+                return true;
+            };
+            // The town panel's creature scroll (FUN_0064CC00, TOWN_SCREEN.md 5f): what drawArmyInfo shows for a
+            // slot, for a garrison or visitor stack. A hero: its name, "Level <L> <class>", hit points,
+            // damage, spell points current / maximum and its skills in panel order; a creature: "<count>
+            // <name>", its table row and its abilities. Morale and luck: the 0 icons (🟡 nothing sets a
+            // town stack's yet). Move "left / day's" in hundreds: a hero's own movement, a creature's the
+            // day's land movement (🟡 the original showed 29 / 29 for a garrison - an army's movement from
+            // its creatures is not traced).
+            context.armyInfo = [&]( const Game::TownArmySlot & slot ) {
+                Game::ArmyInfoView view;
+                const auto moraleIcon = [&]( const char * kind ) -> const engine4heroes::Sprite * {
+                    const auto found = moraleIcons.find( std::string( "0 " ) + kind );
+                    return found != moraleIcons.end() ? &found->second : nullptr;
+                };
+                view.morale = moraleIcon( "morale" );
+                view.luck = moraleIcon( "luck" );
+                const auto holdersOf = [&]( const std::vector<std::pair<int32_t, std::string>> & icons ) {
+                    for ( const auto & [id, keyword] : icons ) {
+                        const std::map<std::string, engine4heroes::Sprite> & set = id < 0 ? abilityIcons : skillIcons[static_cast<size_t>( primarySkillOf( id / 5 ) )];
+                        std::vector<const engine4heroes::Sprite *> images;
+                        if ( const auto icon = set.find( keyword ); icon != set.end() )
+                            images.push_back( &icon->second );
+                        if ( id >= 0 && id % 5 > 0 )
+                            if ( const auto mark = set.find( masteryKeywords[static_cast<size_t>( id % 5 )] ); mark != set.end() )
+                                images.push_back( &mark->second );
+                        view.holders.push_back( images );
+                    }
+                };
+                if ( slot.hero && slot.heroIndex >= 0 && static_cast<size_t>( slot.heroIndex ) < map.heroes.size() ) {
+                    const H4Map::Hero & shownHero = map.heroes[static_cast<size_t>( slot.heroIndex )];
+                    const Kingdom::HeroState * state = heroStateOf( slot.heroIndex );
+                    Kingdom::HeroState shownState = state != nullptr ? *state : Kingdom::HeroState{};
+                    if ( !shownState.skillsSet )
+                        shownState.skills = startingSkills( shownHero );
+                    const int32_t level = state != nullptr ? levelOfExperience( state->experience ) : 1;
+                    view.name = heroDisplayName( shownHero, map.gameSeed );
+                    view.classLine = "Level " + std::to_string( level )
+                                     + ( shownHero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[shownHero.mainClass] : std::string() );
+                    view.health = std::to_string( ( 100 * ( ( 100 * level - 100 ) / 10 + 100 ) ) / 100 );
+                    view.damage = std::to_string( 16 + ( 16 * level - 16 ) / 10 ) + "-" + std::to_string( 24 + ( 24 * level - 24 ) / 10 );
+                    view.mana = std::to_string( shownState.currentSpellPoints() ) + " / " + std::to_string( shownState.maxSpellPoints() );
+                    const int32_t left = state != nullptr ? state->movement : dailyLandMovement;
+                    view.move = std::to_string( left / 100 ) + " / " + std::to_string( shownState.dailyMovement() / 100 );
+                    std::vector<std::pair<int32_t, std::string>> icons;
+                    for ( const auto & [skill, mastery] : panelSkillOrder( shownState.skills ) )
+                        icons.emplace_back( skill * 5 + mastery, skillKeywords[static_cast<size_t>( skill )] );
+                    holdersOf( icons );
+                }
+                else if ( !slot.empty() ) {
+                    view.name = std::to_string( slot.count ) + " " + creatureName( slot.creature, slot.count != 1 );
+                    if ( const std::vector<std::string> * row = creatureRow( slot.creature ) ) {
+                        view.health = ( *row )[7];
+                        view.damage = ( *row )[8] + "-" + ( *row )[9];
+                        view.mana = ( *row )[15] + " / " + ( *row )[15];
+                    }
+                    view.move = std::to_string( dailyLandMovement / 100 ) + " / " + std::to_string( dailyLandMovement / 100 );
+                    std::vector<std::pair<int32_t, std::string>> icons;
+                    for ( const char * ability : creatureAbilities( slot.creature ) )
+                        if ( icons.size() < 8 )
+                            icons.emplace_back( -1, ability );
+                    holdersOf( icons );
+                }
+                return view;
+            };
             // Hire Heroes (FUN_008B57A0, TOWN_SCREEN.md 5c): the hire-hero dialog at the prices of the
             // town's alignment (FUN_007373E0), with the owner's gold (0 without room in the garrison,
             // FUN_0063FC80), then the hero made at level 1 (FUN_004DA3C0) and paid for (FUN_007E3D80).
@@ -11578,6 +11736,7 @@ namespace Game
                 context.townListMap = std::move( smallMap );
             }
             const std::string modelBefore = map.objects[town.object].name;
+            Game::Town::refreshExternalDwellingGrowth( map ); // the growth popup and castle window show the bonus
             const int32_t picked = Game::showTownScreen( town.faction, town.terrain, town.name, context );
             if ( shipLaunched )
                 refreshAfterVisit();
@@ -12730,6 +12889,7 @@ namespace Game
             Game::Town::initializeTowns( map );
             // The creature dwellings' first week, and guards on the unowned ones (6 players: owners 0-5).
             Game::Town::initializeDwellings( map, 6 );
+            Game::Town::refreshExternalDwellingGrowth( map );
             // Logged so a game (and a bug in it) can be replayed with --play-map <map> <seed>.
             std::cout << "Starting " << h4cPath.filename().string() << " with game seed " << map.gameSeed << std::endl;
             initializePatches( map );
@@ -13326,6 +13486,32 @@ namespace Game
             TownArmy below = army;
             setObjectDialogPreview( "undead-transformer-dialog-preview.png" );
             showUndeadTransformer( army, true, &below, true, [&]( int32_t ) { return &face52; } );
+        }
+        // The creature portal's recruit dialog: a Preserve with the portal built and 1000 points.
+        {
+            H4Map::PlacedObject preserve;
+            preserve.name = "castle.preserve";
+            preserve.owner = 0;
+            preserve.townCustomBuildings = true;
+            preserve.townBuilt = Town::bit( Town::FORT ) | Town::bit( Town::CREATURE_PORTAL );
+            uint32_t seed = 1;
+            Town::initializeTown( preserve, seed );
+            preserve.townPortalPoints = 1000;
+            Materials plenty{ 50000, 50, 50, 50, 50, 50, 50 };
+            setObjectDialogPreview( "creature-portal-dialog-preview.png" );
+            recruitFromCreaturePortal( preserve, plenty );
+        }
+        // The town's Mana Vortex: one row, then with an army at the gate.
+        {
+            TownArmy heroes{};
+            heroes[0] = army[0];
+            heroes[3] = army[0];
+            int32_t row = -1, slot = -1;
+            const auto gain = []( const TownArmySlot & ) { return 15; };
+            setObjectDialogPreview( "mana-vortex-dialog-preview.png" );
+            showManaVortexDialog( "Mana Vortex", Town::stringsText( "mana_vortex.initial.town" ), heroes, nullptr, [&]( int32_t ) { return &face52; }, gain, row, slot );
+            setObjectDialogPreview( "mana-vortex-two-rows-dialog-preview.png" );
+            showManaVortexDialog( "Mana Vortex", Town::stringsText( "mana_vortex.initial.town" ), heroes, &heroes, [&]( int32_t ) { return &face52; }, gain, row, slot );
         }
         // The town's University over two army rows.
         TeacherHeroes rows{ &army, &army, [&]( int32_t ) { return &face52; }, 0, 0 };

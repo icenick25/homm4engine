@@ -268,6 +268,18 @@ namespace H4Map
         // The days until its tavern sells another hero (t_town +0x18C): 7 after a hire, one less
         // each day (FUN_00899D50); a hero can be bought at 0.
         int32_t townTavernDays{ 0 };
+        // The days until its Mana Vortex works again (t_town +0x12C, a byte): 7 after a hero used it
+        // (FUN_0089E1A0), one less each day (FUN_00899D50).
+        int32_t townVortexDays{ 0 };
+        // The creature portal (t_town +0x150 / +0x154): its points - 350 when built, 100 more a day,
+        // one creature costing its experience value - and the creature it summons (66 waspwort when
+        // built; the player picks another in its dialog).
+        // Engine addition (user decision, 2026-10-02): per town dwelling (index building - 0x0C), how many
+        // adventure-map dwellings of that creature the town's owner holds - +1 weekly growth each
+        // (Game::Town::refreshExternalDwellingGrowth).
+        std::array<int32_t, 8> townExternalDwellings{};
+        int32_t townPortalPoints{ 0 };
+        int32_t townPortalCreature{ 66 };
         // The treasury's last payout in 1/256ths of a gold (t_town +0x128): its click shows >> 8.
         int32_t townTreasuryPayout{ 0 };
         // The four courses of its Seminary / University (t_town +0x17C, FUN_0089B8F0), skill ids; empty

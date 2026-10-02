@@ -88,6 +88,23 @@ namespace Game
     };
     using TownArmy = std::array<TownArmySlot, 7>;
 
+    // What the creature info window shows for one stack (heroes4.exe FUN_0064CC00; the adventure panel's
+    // army info and the 1280 town panel's right-hand scroll): the name, a hero's class line, the four
+    // statistics' texts, the morale and luck icons, and per skill holder the images drawn into it (a
+    // skill and its mastery mark, or a creature ability), each at its own offset in the holder.
+    struct ArmyInfoView
+    {
+        std::string name;
+        std::string classLine;
+        std::string health;
+        std::string damage;
+        std::string move;
+        std::string mana;
+        const engine4heroes::Sprite * morale{ nullptr };
+        const engine4heroes::Sprite * luck{ nullptr };
+        std::vector<std::vector<const engine4heroes::Sprite *>> holders;
+    };
+
     // One row of the town screen's town list (the player's towns, as the adventure screen's list
     // shows them): the town's map object, its faction and backdrop terrain, and where it lies on
     // TownContext::townListMap (pixels of that picture; x < 0 when not known).
@@ -157,6 +174,13 @@ namespace Game
         // The Seminary / University (FUN_008B87A0 / FUN_008B88B0 -> FUN_0083D7F0): the course dialog over
         // the garrison and the army at the gate (null: none), titled `title`. Empty: none.
         std::function<void( const std::string & title, bool seminary, TownArmy & garrison, TownArmy * visitors )> learnSkills;
+        // The Mana Vortex once the town screen has checked the recharge, the owner and that there are
+        // stacks (FUN_008B9F40): the heroes' checks, the choice dialog and the doubling. True when a
+        // hero was charged (the vortex then waits 7 days).
+        std::function<bool( const std::string & title, const TownArmy & garrison, const TownArmy * visitors )> manaVortex;
+        // The right-hand creature panel's contents for a stack (FUN_0064CC00, bound by FUN_008B0210 to the
+        // garrison and visitor rows). Empty: the panel stays blank.
+        std::function<ArmyInfoView( const TownArmySlot & slot )> armyInfo;
     };
 
     // Opens the town screen for that faction and returns when the player leaves it (the panel's
@@ -213,6 +237,15 @@ namespace Game
                                const std::string & gold, const std::function<std::string( int32_t )> & statusOf = {},
                                TeacherHeroes * heroes = nullptr );
 
+    // The Mana Vortex's choice (heroes4.exe t_dialog_mana_vortex, FUN_006C1BA0 / FUN_006C1D90;
+    // layers.dialog.mana_vortex): `title`, `text`, the heroes who can take the charge in the garrison
+    // (`upper`) and, with an army at the gate, its row (`lower`; null: one row), the spell points icon
+    // and " +%gain spell points" for the hero picked (`gainOf`), Cancel and OK. True on OK with a
+    // hero picked (`row` 0 upper / 1 lower, `slot`).
+    bool showManaVortexDialog( const std::string & title, const std::string & text, const TownArmy & upper, const TownArmy * lower,
+                               const std::function<const engine4heroes::Sprite *( int32_t heroIndex )> & portrait,
+                               const std::function<int32_t( const TownArmySlot & )> & gainOf, int32_t & row, int32_t & slot );
+
     // The Sanctuary's and Sea Sanctuary's dialog (heroes4.exe FUN_0080C0D0, layers.dialog.sanctuary;
     // ADVENTURE_MAP.md 56d): the object's name and text, the Enter button with "Enter Sanctuary"
     // under it (strings.text sanctuary_entry.misc) - drawn disabled when `canEnter` is false - and
@@ -249,6 +282,10 @@ namespace Game
     // place (heroes4.exe FUN_0084BAB0; TOWN_SCREEN.md). The `*Owned` flags: whose stacks may change.
     void showUndeadTransformer( TownArmy & garrison, bool garrisonOwned, TownArmy * visitors, bool visitorsOwned,
                                 const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52 );
+
+    // The creature portal's recruit dialog for a town the viewer owns (FUN_008B13B0): returns how many
+    // were hired into its garrison, paid from `owned`.
+    int32_t recruitFromCreaturePortal( H4Map::PlacedObject & town, std::array<int32_t, H4Map::MATERIAL_COUNT> & owned );
 
     // One of the eleven base hero classes (0 Knight .. 10 Barbarian) as the hire-hero dialog offers it
     // (heroes4.exe FUN_00743F40; ADVENTURE_MAP.md 56c).

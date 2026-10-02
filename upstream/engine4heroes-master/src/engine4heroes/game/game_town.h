@@ -180,9 +180,14 @@ namespace Game::Town
     // (value + exp / 2) / exp of them for a value of 166 / 750 / 2000 (table 0x00A4CC24 by level; level 1:
     // none) and exp the creature's experience value. Once per game, after initializeTowns.
     void initializeDwellings( H4Map::MapData & map, size_t players );
+    // Engine addition (user decision, 2026-10-02): for every town, how many adventure-map dwellings of each
+    // of its dwelling creatures its owner holds (PlacedObject::townExternalDwellings) - +1 weekly growth
+    // apiece. Run before the week's growth and whenever a town's growth is shown.
+    void refreshExternalDwellingGrowth( H4Map::MapData & map );
 
-    // A day for an owned dwelling (FUN_0043CDB0): its creature's weekly growth more, in 1/14ths - half
-    // a week's growth a week. 🟡 An unowned one grows its guards instead (FUN_00640220), not done yet.
+    // Day 1 of a week for an owned dwelling: half its creature's weekly growth more, all at once (a
+    // deliberate difference: heroes4.exe's FUN_0043CDB0 adds a fourteenth of the growth every day).
+    // 🟡 An unowned one grows its guards instead (FUN_00640220), not done yet.
     void dwellingNewDay( H4Map::PlacedObject & dwelling );
     // The same for one town object; `lcg` is the random sequence the one-dwelling pick draws from.
     void initializeTown( H4Map::PlacedObject & town, uint32_t & lcg );
@@ -190,10 +195,12 @@ namespace Game::Town
     // One day for a town's owner (the start-of-turn and daily ticks, FUN_00899D50 / FUN_00899960):
     // the built-today flag clears, and the gold income (500 / 750 / 1000, +3000 with the grail) is
     // paid into `owned`. On `newWeek` (day 1 of a week) the dwellings grow by their whole weekly growth
-    // - a deliberate improvement: heroes4.exe adds a seventh of it every day.
+    // and the creature portal by 700 points - a deliberate improvement: heroes4.exe adds a seventh of
+    // the growth and 100 portal points every day.
     void newDay( H4Map::PlacedObject & town, Materials * owned, bool newWeek, int32_t * goldFraction = nullptr );
 
-    // Creatures a dwelling has ready (population / 700; FUN_008943A0).
+    // Creatures a dwelling has ready (population / 700; FUN_008943A0) - or the creature portal (its
+    // points / the creature's experience value, FUN_00899930).
     int32_t available( const H4Map::PlacedObject & town, int32_t building );
 
     // A dwelling's weekly growth in whole creatures, as the castle window shows it (FUN_00898310 / 700,
@@ -231,6 +238,14 @@ namespace Game::Town
 
     // The creature a dwelling generates, as its table row; null for anything else.
     const CreatureInfo * dwellingCreatureInfo( int32_t faction, int32_t building );
+    // The same for a town's building: a dwelling's creature, or the creature portal's current one.
+    const CreatureInfo * buildingCreatureInfo( const H4Map::PlacedObject & town, int32_t building );
+    // The creatures the creature portal can summon (heroes4.exe's table at 0x0097E078), in its
+    // dialog's ring order.
+    const std::array<int32_t, 8> & portalCreatures();
+    // The creature portal's weekly growth in 1/700ths of a creature (FUN_00898310: 490000 / the
+    // creature's experience value).
+    int32_t portalWeeklyGrowthUnits( const H4Map::PlacedObject & town );
 
     // The dwellings built, in building order (level 1 pair, then levels 2-4) - what the town panel's
     // six dwelling rings show.

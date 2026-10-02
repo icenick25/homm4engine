@@ -355,6 +355,7 @@ namespace ObjectRenderer
             bool seeThrough;
             const AdvObject::Model * flag;
             int32_t flagFrame;
+            bool onDeck;
         };
         std::vector<Visible> visible;
         visible.reserve( 512 );
@@ -375,7 +376,7 @@ namespace ObjectRenderer
             if ( m.frameCount() > 1 )
                 ++stats.animated;
             visible.push_back( { e.model, originX, originY, e.frame >= 0 ? e.frame : m.frameAt( timeMs, e.phase ), e.x + e.y + e.depthBoost, e.seeThrough, e.flag,
-                                 e.flag != nullptr ? e.flag->frameAt( timeMs, e.flagPhase ) : -1 } );
+                                 e.flag != nullptr ? e.flag->frameAt( timeMs, e.flagPhase ) : -1, e.onDeck } );
         };
         for ( const Entry & e : scene.entries )
             consider( e );
@@ -409,7 +410,7 @@ namespace ObjectRenderer
             if ( v.model->isBackground && drawObject( v, clip ) )
                 ++stats.objectsDrawn;
         for ( const Visible & v : visible ) {
-            if ( v.model->isBackground )
+            if ( v.model->isBackground || v.onDeck )
                 continue;
             draw( v, v.model->baseShadow, clip );
             draw( v, slot( v.model->shadowImages, v.frame ), clip );
@@ -442,10 +443,42 @@ namespace ObjectRenderer
                     slices.push_back( { v.diagonal + v.model->columnDepth[k], static_cast<uint32_t>( i ), left, right } );
             }
         }
-        std::sort( slices.begin(), slices.end(), []( const Slice & a, const Slice & b ) { return a.key != b.key ? a.key < b.key : a.rank < b.rank; } );
+        // Something standing on a bridge's deck is on top of the bridge: each of its slices sorts no
+        // earlier than any bridge slice it overlaps (same column, overlapping height), and after it
+        // on a tie. The bridge's slices keep their own depths, so their front edge - several
+        // diagonals forward - cut the tips off the path arrows on the deck.
+        const auto isBridge = []( const AdvObject::Model & m ) {
+            return m.majorType.size() == 6 && std::equal( m.majorType.begin(), m.majorType.end(), "bridge", []( const char a, const char b ) {
+                       return std::tolower( static_cast<unsigned char>( a ) ) == b;
+                   } );
+        };
+        for ( Slice & s : slices ) {
+            const Visible & v = visible[s.rank];
+            if ( !v.onDeck )
+                continue;
+            for ( const Slice & other : slices ) {
+                const Visible & o = visible[other.rank];
+                if ( !isBridge( *o.model ) || other.right <= s.left || other.left >= s.right )
+                    continue;
+                if ( o.originY + o.model->boundsBottom <= v.originY + v.model->boundsTop || o.originY + o.model->boundsTop >= v.originY + v.model->boundsBottom )
+                    continue;
+                s.key = std::max( s.key, other.key );
+            }
+        }
+        std::sort( slices.begin(), slices.end(), [&visible]( const Slice & a, const Slice & b ) {
+            if ( a.key != b.key )
+                return a.key < b.key;
+            const bool deckA = visible[a.rank].onDeck, deckB = visible[b.rank].onDeck;
+            return deckA != deckB ? deckB : a.rank < b.rank;
+        } );
         std::vector<uint8_t> counted( visible.size(), 0 );
         for ( const Slice & s : slices ) {
-            if ( drawObject( visible[s.rank], { s.left, clip.top, s.right, clip.bottom } ) && counted[s.rank] == 0 ) {
+            const Visible & v = visible[s.rank];
+            if ( v.onDeck ) {
+                draw( v, v.model->baseShadow, { s.left, clip.top, s.right, clip.bottom } );
+                draw( v, slot( v.model->shadowImages, v.frame ), { s.left, clip.top, s.right, clip.bottom } );
+            }
+            if ( drawObject( v, { s.left, clip.top, s.right, clip.bottom } ) && counted[s.rank] == 0 ) {
                 counted[s.rank] = 1;
                 ++stats.objectsDrawn;
             }

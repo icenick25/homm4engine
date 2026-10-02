@@ -78,6 +78,10 @@ namespace ObjectRenderer
         // it shows through at 8/15 opacity, as heroes4.exe's see-through pass draws it
         // (FUN_0077FD10, ADVENTURE_MAP.md 43u).
         bool seeThrough{ false };
+        // Standing on a bridge's deck: the shadow is drawn with the object's own slices, on the
+        // planks, instead of in the shadow pass under every standing object - there the bridge
+        // covered it except between its piers, where it showed on the water below.
+        bool onDeck{ false };
         // The owner's flag (adv_actor_model.h flagModel), drawn with the object at the model's
         // (flagX, flagY) - ADVENTURE_MAP.md 44. Null for an unowned or flagless object.
         const AdvObject::Model * flag{ nullptr };
