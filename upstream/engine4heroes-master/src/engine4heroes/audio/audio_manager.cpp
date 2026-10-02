@@ -807,6 +807,21 @@ namespace AudioManager
         }
     }
 
+    int playSoundResource( const std::string & resource )
+    {
+        if ( !Audio::isValid() || resource.empty() ) {
+            return -1;
+        }
+
+        const std::scoped_lock<std::recursive_mutex> lock( g_asyncSoundManager.resourceMutex() );
+
+        std::vector<uint8_t> & data = ambientSoundData[resource];
+        if ( data.empty() ) {
+            data = File::getAudioStream( resource, Assets::getRawResource( resource ) );
+        }
+        return data.empty() ? -1 : Mixer::Play( data.data(), static_cast<uint32_t>( data.size() ), false );
+    }
+
     void stopMoveSound()
     {
         setMoveSound( std::string() );

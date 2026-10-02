@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <optional>
 #include <map>
@@ -706,12 +707,14 @@ namespace Game::Town
         }
     }
 
-    void newDay( H4Map::PlacedObject & town, Materials * owned, const bool newWeek )
+    void newDay( H4Map::PlacedObject & town, Materials * owned, const bool newWeek, int32_t * goldFraction )
     {
         const int32_t faction = factionIndex( Game::townFaction( town.name ) );
         if ( !validFaction( faction ) || !town.townReady )
             return;
         town.townBuiltToday = false;
+        if ( town.townTavernDays > 0 )
+            --town.townTavernDays;
         // Deliberate improvement (user decision, 2026-10-01): the whole week's growth on day 1 of each
         // week. FUN_00899960 adds weekly / 7 every day, so creatures trickle in daily in the original.
         if ( newWeek )
@@ -719,14 +722,29 @@ namespace Game::Town
                 if ( ( town.townBuilt & bit( b ) ) != 0 )
                     town.townPopulation[static_cast<size_t>( b - DWELLING_FIRST )] += weeklyGrowthUnits( town, faction, b );
         // FUN_00899D50: 1000 with the city hall, 750 with the town hall, 500 otherwise; the grail
-        // 3000 more. ❓ Not yet: the treasury's interest (its constant is not decoded) and a
-        // neutral town filling its garrison from its dwellings.
+        // 3000 more. ❓ Not yet: a neutral town filling its garrison from its dwellings.
         if ( owned == nullptr )
             return;
+        // The treasury (FUN_00899960, then FUN_00899D50 -> FUN_007E3E70): each day the town works out
+        // its payout in 1/256ths of a gold, (gold x 256 + the owner's fraction) x (1.1^(1/7) - 1) -
+        // 10% a week, compounded daily (0x0088D410: pow(0.1 + 1, 1/7) - 1) - rounded; the owner gets
+        // it after the day's income, its fraction collecting in the owner's 1/256ths.
+        if ( ( town.townBuilt & bit( TREASURY ) ) != 0 ) {
+            static const double rate = std::pow( 1.1, 1.0 / 7.0 ) - 1.0;
+            const double base = static_cast<double>( ( *owned )[H4Map::MATERIAL_GOLD] ) * 256.0 + ( goldFraction != nullptr ? *goldFraction : 0 );
+            town.townTreasuryPayout = static_cast<int32_t>( std::floor( base * rate + 0.5 ) );
+        }
         int32_t gold = ( town.townBuilt & bit( CITY_HALL ) ) != 0 ? 1000 : ( town.townBuilt & bit( TOWN_HALL ) ) != 0 ? 750 : 500;
         if ( ( town.townBuilt & bit( GRAIL ) ) != 0 )
             gold += 3000;
         ( *owned )[H4Map::MATERIAL_GOLD] += gold;
+        if ( ( town.townBuilt & bit( TREASURY ) ) != 0 ) {
+            int32_t fraction = ( goldFraction != nullptr ? *goldFraction : 0 ) + town.townTreasuryPayout;
+            ( *owned )[H4Map::MATERIAL_GOLD] += fraction >> 8;
+            fraction &= 0xFF;
+            if ( goldFraction != nullptr )
+                *goldFraction = fraction;
+        }
     }
 
     int32_t available( const H4Map::PlacedObject & town, const int32_t building )
@@ -739,6 +757,41 @@ namespace Game::Town
 
 namespace Game::Town
 {
+    const std::string & stringsText( const std::string & key )
+    {
+        // Rows of (key, text, ...) after the u32 row count, each a u16 cell count and u16-length cells.
+        static const std::map<std::string, std::string> rows = []() {
+            std::map<std::string, std::string> result;
+            const std::vector<uint8_t> data = Assets::getRawResource( "strings.text.h4d" );
+            size_t at = 4;
+            const auto u16 = [&data, &at]() {
+                if ( at + 2 > data.size() )
+                    return 0;
+                const int value = data[at] | ( data[at + 1] << 8 );
+                at += 2;
+                return value;
+            };
+            const uint32_t count = data.size() >= 4 ? ( data[0] | ( data[1] << 8 ) | ( data[2] << 16 ) | ( static_cast<uint32_t>( data[3] ) << 24 ) ) : 0;
+            for ( uint32_t row = 0; row < count && at < data.size(); ++row ) {
+                const int columns = u16();
+                std::vector<std::string> cells;
+                for ( int column = 0; column < columns; ++column ) {
+                    const int length = u16();
+                    if ( at + static_cast<size_t>( length ) > data.size() )
+                        break;
+                    cells.emplace_back( reinterpret_cast<const char *>( data.data() + at ), static_cast<size_t>( length ) );
+                    at += static_cast<size_t>( length );
+                }
+                if ( cells.size() >= 2 && !cells[0].empty() && result.count( cells[0] ) == 0 )
+                    result[cells[0]] = cells[1];
+            }
+            return result;
+        }();
+        static const std::string none;
+        const auto found = rows.find( key );
+        return found != rows.end() ? found->second : none;
+    }
+
     const CreatureInfo * creatureInfo( const std::string & keyword )
     {
         // table.creatures.h4d: [keyword, name, name with article, plural, plural with article, level,
@@ -793,6 +846,9 @@ namespace Game::Town
                 info.growth = number( 17 );
                 for ( size_t m = 0; m < info.cost.size(); ++m )
                     info.cost[m] = number( 18 + m );
+                if ( cells.size() > 27 )
+                    info.longHelp = cells[27];
+                info.experience = number( 25 );
                 result[info.keyword] = std::move( info );
             }
             return result;

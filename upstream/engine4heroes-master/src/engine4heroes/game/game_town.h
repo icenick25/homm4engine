@@ -191,7 +191,7 @@ namespace Game::Town
     // the built-today flag clears, and the gold income (500 / 750 / 1000, +3000 with the grail) is
     // paid into `owned`. On `newWeek` (day 1 of a week) the dwellings grow by their whole weekly growth
     // - a deliberate improvement: heroes4.exe adds a seventh of it every day.
-    void newDay( H4Map::PlacedObject & town, Materials * owned, bool newWeek );
+    void newDay( H4Map::PlacedObject & town, Materials * owned, bool newWeek, int32_t * goldFraction = nullptr );
 
     // Creatures a dwelling has ready (population / 700; FUN_008943A0).
     int32_t available( const H4Map::PlacedObject & town, int32_t building );
@@ -218,8 +218,15 @@ namespace Game::Town
         int32_t shots{ 0 };
         int32_t growth{ 0 }; // Weekly Growth
         Materials cost{};
+        // Long Help Text (column 27, heroes4.exe's creature record +0xA4): a stack's right-click help.
+        std::string longHelp;
+        // Experience (column 25, record +0x74): the creature's experience value.
+        int32_t experience{ 0 };
     };
     const CreatureInfo * creatureInfo( const std::string & keyword );
+
+    // A row of strings.text.h4d by its key ("description_knight"); empty when there is none.
+    const std::string & stringsText( const std::string & key );
     const CreatureInfo * creatureInfoById( int32_t id );
 
     // The creature a dwelling generates, as its table row; null for anything else.

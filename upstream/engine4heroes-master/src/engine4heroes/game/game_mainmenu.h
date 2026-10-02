@@ -81,6 +81,19 @@ namespace Game
     // experience, an Arena's +3 Melee Defense).
     void showAdventureStatMessage( const std::string & title, const std::string & message, const std::vector<AdventureStat> & stats,
                                    const std::function<void()> & updateBackground = {} );
+    // A picture an adventure message shows over its caption, built of images drawn in order at their
+    // offsets in a width x height cell (a creature: its portrait inside the ring, FUN_0055CB80). The
+    // images must outlive the dialog.
+    struct MessagePicture
+    {
+        std::vector<std::pair<const engine4heroes::Sprite *, engine4heroes::Point>> layers;
+        int32_t width{};
+        int32_t height{};
+        std::string caption;
+    };
+    // The adventure message with those pictures under the text (a dwelling's weekly growth).
+    void showAdventurePictureMessage( const std::string & title, const std::string & message, const std::vector<MessagePicture> & pictures,
+                                      const std::function<void()> & updateBackground = {} );
     // The same dialog asking a question (a vein's "build a mine here?"): Okay and Cancel, true for Okay.
     bool askAdventureQuestion( const std::string & title, const std::string & message, const std::vector<std::pair<int32_t, int32_t>> & materials = {},
                                const std::function<void()> & updateBackground = {} );
@@ -92,6 +105,9 @@ namespace Game
     // at the anchor (the clicked element's bottom centre), kept on the screen. It stays while the
     // right button is held. A `previewPath` saves the screen with it instead and returns.
     void showRightClickHelp( const std::string & text, int32_t anchorX, int32_t anchorY, const std::string & previewPath = {} );
+    // An interface element's right-click text from table.interface.h4d (window, item; e.g.
+    // "material_display", "gold"); empty when the table has no such row.
+    std::string interfaceRightClickText( const std::string & window, const std::string & item );
     // The split dialog (heroes4.exe FUN_00872EF0, layers.dialog.split_creatures): a slider shares
     // sourceCount + destCount creatures between the two stacks, each keeping at least one. Its
     // bottom centre goes at the anchor (the cursor). Returns the right (destination) stack's count,

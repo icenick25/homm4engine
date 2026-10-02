@@ -105,6 +105,8 @@ namespace AudioManager
     // Returns the ID of the channel occupied by the sound being played, or a negative value (-1) in case of failure.
     int PlaySound( const int soundType );
     void PlaySoundAsync( const int soundType );
+    // Plays a sound once by its resource name ("sound.skeleton.die.h4d"): the channel, or -1.
+    int playSoundResource( const std::string & resource );
 
     void PlayMusic( const int trackId, const Music::PlaybackMode playbackMode );
     // fadeInMs: how long this track fades in from silence, crossfadeMs: how long it crossfades with

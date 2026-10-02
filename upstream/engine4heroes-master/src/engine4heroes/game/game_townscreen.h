@@ -80,6 +80,7 @@ namespace Game
         int32_t creature{ -1 };
         int32_t count{ 0 };
         int32_t heroIndex{ -1 }; // the hero's MapData::heroes index
+        std::vector<std::string> artifacts; // a creature stack's pack (bought in a town's shop)
         bool empty() const
         {
             return !hero && ( creature < 0 || count <= 0 );
@@ -138,6 +139,24 @@ namespace Game
         // to be had (the sandbox town).
         std::function<bool()> shipSpotFree;
         std::function<void()> launchShip;
+        // A hero's mastery of a skill (by MapData::heroes index and skill id; -1: does not have it).
+        // Choose Governor looks for Nobility with it. Empty: no hero has any skill.
+        std::function<int32_t( int32_t heroIndex, int32_t skill )> heroSkillMastery;
+        // A hero ring's right-click help (FUN_0072B5D0): its class description with its name and
+        // pronouns filled in. Empty: heroes have none.
+        std::function<std::string( int32_t heroIndex )> heroHelp;
+        // Hire Heroes in the town's tavern (FUN_008B57A0): the hire-hero dialog with the town's
+        // alignment's prices (FUN_007373E0) and the owner's gold - none when `room` is false, so
+        // nothing can be bought - and, for a hero bought, the hero made and paid for. Returns its
+        // MapData::heroes index (the screen puts it in the garrison), or -1. Empty: no tavern.
+        std::function<int32_t( bool room )> hireHero;
+        // A hero's 82 px portrait (the shops' large portrait), and handing a hero artifacts it bought
+        // (by MapData::heroes index). Empty: the town's equipment shop sells nothing.
+        std::function<const engine4heroes::Sprite *( int32_t heroIndex )> heroPortraitLarge;
+        std::function<void( int32_t heroIndex, const std::vector<std::string> & artifacts )> giveArtifacts;
+        // The Seminary / University (FUN_008B87A0 / FUN_008B88B0 -> FUN_0083D7F0): the course dialog over
+        // the garrison and the army at the gate (null: none), titled `title`. Empty: none.
+        std::function<void( const std::string & title, bool seminary, TownArmy & garrison, TownArmy * visitors )> learnSkills;
     };
 
     // Opens the town screen for that faction and returns when the player leaves it (the panel's
@@ -179,8 +198,20 @@ namespace Game
     // selects it and shows `statusOf(index)` in the text box; the buy/learn/OK button returns the
     // selected offer's index (the only one when there is one), Close/Cancel/Escape -1.
     // `gold`: the fee shown by the gold icon (empty: none).
+    // `heroes` (the town's Seminary / University, FUN_0083E9F0): the army rows under the offers - the
+    // garrison (`upper`) and the army at the gate (`lower`, null: one row) - where a click on a hero
+    // makes it the student (`row`, `slot`, kept up to date for `statusOf`).
+    struct TeacherHeroes
+    {
+        const TownArmy * upper{ nullptr };
+        const TownArmy * lower{ nullptr };
+        std::function<const engine4heroes::Sprite *( int32_t heroIndex )> portrait;
+        int32_t row{ -1 };
+        int32_t slot{ -1 };
+    };
     int32_t showTeacherDialog( const std::string & dialog, const std::string & title, const std::string & text, const std::vector<TeacherOffer> & offers,
-                               const std::string & gold, const std::function<std::string( int32_t )> & statusOf = {} );
+                               const std::string & gold, const std::function<std::string( int32_t )> & statusOf = {},
+                               TeacherHeroes * heroes = nullptr );
 
     // The Sanctuary's and Sea Sanctuary's dialog (heroes4.exe FUN_0080C0D0, layers.dialog.sanctuary;
     // ADVENTURE_MAP.md 56d): the object's name and text, the Enter button with "Enter Sanctuary"
@@ -201,13 +232,23 @@ namespace Game
     // The adventure map's Blacksmith (heroes4.exe FUN_00435A50 -> FUN_00670D90; ADVENTURE_MAP.md 56a):
     // layers.dialog.blacksmith.layout around the blacksmith.generic shelves, `gear` on the top row
     // (4) and `potions` on the bottom (5), each with a price and a count set by clicking it or its
-    // arrows. Purchase takes the total out of `gold` and calls `buy(slot, artifacts)` for the army
-    // member picked in the ring row below; the dialog stays open until Close / Escape. `army`: the
-    // visiting army, `portrait52` / `portrait82` a hero's portraits by MapData::heroes index.
+    // arrows. Purchase takes the total out of `gold` and calls `buy(row, slot, artifacts)` for the army
+    // member picked in the ring rows below; the dialog stays open until Close / Escape. `army`: the
+    // visiting army (row 0), `portrait52` / `portrait82` a hero's portraits by MapData::heroes index.
+    // The town's shop (heroes4.exe t_blacksmith_window, FUN_0059ACC0; TOWN_SCREEN.md): `shelves` the
+    // faction's set (layers.dialog.blacksmith.<faction>, its pieces named after the wares' keywords
+    // instead of item_N / potion_N), `army` the garrison and `visitors` the army at the gate (row 1;
+    // null: none, the garrison alone in one row).
     void showBlacksmithDialog( const std::string & title, const std::vector<std::string> & gear, const std::vector<std::string> & potions, int32_t & gold,
                                const TownArmy & army, const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52,
                                const std::function<const engine4heroes::Sprite *( int32_t )> & portrait82,
-                               const std::function<void( int32_t slot, const std::vector<std::string> & artifacts )> & buy );
+                               const std::function<void( int32_t row, int32_t slot, const std::vector<std::string> & artifacts )> & buy,
+                               const TownArmy * visitors = nullptr, const std::string & shelves = "generic" );
+
+    // The town's Undead Transformer over the garrison (and the army at the gate, null: none), edited in
+    // place (heroes4.exe FUN_0084BAB0; TOWN_SCREEN.md). The `*Owned` flags: whose stacks may change.
+    void showUndeadTransformer( TownArmy & garrison, bool garrisonOwned, TownArmy * visitors, bool visitorsOwned,
+                                const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52 );
 
     // One of the eleven base hero classes (0 Knight .. 10 Barbarian) as the hire-hero dialog offers it
     // (heroes4.exe FUN_00743F40; ADVENTURE_MAP.md 56c).

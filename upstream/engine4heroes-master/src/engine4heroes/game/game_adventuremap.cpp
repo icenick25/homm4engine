@@ -1851,6 +1851,9 @@ namespace
     struct Kingdom
     {
         std::array<Materials, 6> materials{};
+        // Each player's gold below one piece, in 1/256ths (player +0xAC): the treasuries' interest
+        // collects here until it makes whole gold (FUN_007E3E70).
+        std::array<int32_t, 6> goldFraction{};
         // The keymaster tents' command words each player has (heroes4.exe FUN_007E10C0 / FUN_007E10A0
         // on the player): one bit per colour, keyColour order (ADVENTURE_MAP.md 53).
         std::array<uint8_t, 6> keys{};
@@ -1894,6 +1897,9 @@ namespace
                     std::string source; // the object's type: "faerie_ring", "fountain.fountain_of_youth", "temple.life"
                 };
                 std::vector<BattleBonus> bonuses;
+                // A creature stack's pack (t_creature_stack's backpack): artifacts it bought in a
+                // town's equipment shop. It carries them but cannot use them.
+                std::vector<std::string> artifacts;
                 bool empty() const
                 {
                     return !hero && count <= 0;
@@ -3042,6 +3048,11 @@ namespace
 
 namespace Game
 {
+    std::string interfaceRightClickText( const std::string & window, const std::string & item )
+    {
+        return interfaceHelp( window, item ).second;
+    }
+
     void dumpTerrainPatchesForTesting( const std::filesystem::path & h4cPath, std::ostream & out )
     {
         const auto map = H4Map::parseFullMap( h4cPath );
@@ -3171,7 +3182,8 @@ namespace Game
                 continue;
             }
             if ( object.townReady ) {
-                Game::Town::newDay( object, owned ? &kingdom.materials[object.owner] : nullptr, kingdom.day % 7 == 0 );
+                Game::Town::newDay( object, owned ? &kingdom.materials[object.owner] : nullptr, kingdom.day % 7 == 0,
+                                    owned ? &kingdom.goldFraction[object.owner] : nullptr );
                 continue;
             }
             if ( object.majorType == "creature_dwelling" ) {
@@ -3939,7 +3951,8 @@ namespace Game
             Game::TownArmy army{};
             for ( size_t i = 0; i < army.size(); ++i )
                 army[i] = { state.army[i].hero, state.army[i].creature, state.army[i].count,
-                            state.army[i].hero ? ( state.army[i].heroIndex >= 0 ? state.army[i].heroIndex : heroIndex ) : -1 };
+                            state.army[i].hero ? ( state.army[i].heroIndex >= 0 ? state.army[i].heroIndex : heroIndex ) : -1,
+                            state.army[i].hero ? std::vector<std::string>{} : state.army[i].artifacts };
             return army;
         };
         const auto fromTownArmy = []( const Game::TownArmy & army, Kingdom::HeroState & state ) {
@@ -3952,6 +3965,7 @@ namespace Game
                 state.army[i].creature = army[i].empty() || army[i].hero ? -1 : army[i].creature;
                 state.army[i].count = army[i].empty() || army[i].hero ? 0 : army[i].count;
                 state.army[i].heroIndex = army[i].hero ? army[i].heroIndex : -1;
+                state.army[i].artifacts = army[i].empty() || army[i].hero ? std::vector<std::string>{} : army[i].artifacts;
             }
             state.armyFilled = true;
         };
@@ -8109,8 +8123,15 @@ namespace Game
                     };
                     int32_t gold = kingdom.materials[player][H4Map::MATERIAL_GOLD];
                     Game::showBlacksmithDialog( title, gear, potions, gold, visitors, portrait52, portrait82,
-                                                [&]( const int32_t slot, const std::vector<std::string> & artifacts ) {
+                                                [&]( const int32_t, const int32_t slot, const std::vector<std::string> & artifacts ) {
                                                     kingdom.materials[player][H4Map::MATERIAL_GOLD] = gold;
+                                                    // A creature stack keeps what it buys in its own pack.
+                                                    if ( !visitors[static_cast<size_t>( slot )].hero ) {
+                                                        ArmySlotInfo & stack = kingdom.heroes[player].army[static_cast<size_t>( slot )];
+                                                        stack.artifacts.insert( stack.artifacts.end(), artifacts.begin(), artifacts.end() );
+                                                        std::cout << "Bought " << artifacts.size() << " artifacts for a creature stack" << std::endl;
+                                                        return;
+                                                    }
                                                     Kingdom::HeroState * buyer = heroStateOf( visitors[static_cast<size_t>( slot )].heroIndex );
                                                     if ( buyer == nullptr )
                                                         return;
@@ -9656,7 +9677,9 @@ namespace Game
                 if ( dest <= 0 )
                     return false;
                 const int32_t total = source.count + ( target.empty() ? 0 : target.count );
-                target = { false, source.creature, dest };
+                // The target keeps its pack; a new stack starts without one (🟡 the original's split
+                // of a stack's pack is not traced).
+                target = { false, source.creature, dest, -1, {}, target.empty() ? std::vector<std::string>{} : target.artifacts };
                 source.count = total - dest;
                 if ( source.count <= 0 )
                     source = {};
@@ -9664,6 +9687,7 @@ namespace Game
             }
             if ( sameCreature ) {
                 target.count += source.count;
+                target.artifacts.insert( target.artifacts.end(), source.artifacts.begin(), source.artifacts.end() );
                 source = {};
             }
             else
@@ -11262,6 +11286,220 @@ namespace Game
                 std::cout << "A ship is launched at " << ( *spot )[0] << "," << ( *spot )[1] << " by " << town.name << std::endl;
                 shipLaunched = true;
             };
+            // A hero's skills as the army screen reads them: what it has learned, else what it starts with.
+            context.heroSkillMastery = [&]( const int32_t index, const int32_t skill ) {
+                const Kingdom::HeroState * state = heroStateOf( index );
+                if ( state == nullptr )
+                    return -1;
+                if ( state->skillsSet )
+                    return state->skillMastery( skill );
+                for ( const auto & [id, mastery] : startingSkills( map.heroes[static_cast<size_t>( index )] ) )
+                    if ( id == skill )
+                        return mastery;
+                return -1;
+            };
+            // The equipment shop's large portrait and its purchases (into the hero's pack, as the map's).
+            std::map<int32_t, engine4heroes::Sprite> largePortraits;
+            context.heroPortraitLarge = [&]( const int32_t index ) -> const engine4heroes::Sprite * {
+                if ( index < 0 || static_cast<size_t>( index ) >= map.heroes.size() )
+                    return nullptr;
+                auto found = largePortraits.find( index );
+                if ( found == largePortraits.end() )
+                    found = largePortraits.emplace( index, heroPortrait52( heroKeyword( map.heroes[static_cast<size_t>( index )], map.gameSeed ), 82 ) ).first;
+                return &found->second;
+            };
+            context.giveArtifacts = [&]( const int32_t index, const std::vector<std::string> & artifacts ) {
+                Kingdom::HeroState * buyer = heroStateOf( index );
+                if ( buyer == nullptr )
+                    return;
+                buyer->artifacts.insert( buyer->artifacts.end(), artifacts.begin(), artifacts.end() );
+                std::cout << "Bought " << artifacts.size() << " artifacts in " << town.name << "; " << buyer->artifacts.size() << " carried" << std::endl;
+            };
+            // The Seminary (Life) and University (Order): FUN_0083D7F0 over the town's rows.
+            context.learnSkills = [&]( const std::string & title, const bool seminary, Game::TownArmy & garrison, Game::TownArmy * gate ) {
+                H4Map::PlacedObject & place = map.objects[town.object];
+                // FUN_0089B8F0 (when the town is made): four different secondary skills (a primary is
+                // its own primary, FUN_00856130) of the alignment's trees (FUN_008A99D0) - Life:
+                // Tactics, Combat, Nature, Life, Order; Order: Scouting, Nobility, Death, Life, Order;
+                // other alignments none - each a random one of what is left (the game LCG % count).
+                // 🟡 Not here: the map's own course masks (the town's "custom skills", skipped by the
+                // parser) and the scenario's allowed skills, which come first in the original.
+                if ( place.townCourses.empty() ) {
+                    const int32_t alignment = Game::Town::factionIndex( town.faction );
+                    static const std::array<std::array<int32_t, 5>, 2> trees{ { { 0, 1, 8, 4, 5 }, { 2, 3, 6, 4, 5 } } };
+                    std::vector<int32_t> pool;
+                    if ( alignment == 0 || alignment == 1 )
+                        for ( int32_t skill = 9; skill < 36; ++skill )
+                            for ( const int32_t tree : trees[static_cast<size_t>( alignment )] )
+                                if ( primarySkillOf( skill ) == tree )
+                                    pool.push_back( skill );
+                    uint32_t lcg = map.gameSeed ^ ( static_cast<uint32_t>( town.object ) * 2654435761u );
+                    while ( place.townCourses.size() < 4 && !pool.empty() ) {
+                        lcg = lcg * 0x343FDu + 0x269EC3u;
+                        const size_t pick = ( ( lcg >> 16 ) & 0x7FFFu ) % pool.size();
+                        place.townCourses.push_back( pool[pick] );
+                        pool.erase( pool.begin() + static_cast<std::ptrdiff_t>( pick ) );
+                    }
+                }
+                const std::vector<int32_t> courses = place.townCourses;
+                if ( courses.empty() || heroPlayer >= kingdom.materials.size() )
+                    return;
+                const int32_t fee = 2000; // 0x0083FD92
+                int32_t & gold = kingdom.materials[heroPlayer][H4Map::MATERIAL_GOLD];
+                Game::TeacherHeroes rows;
+                rows.upper = &garrison;
+                rows.lower = gate;
+                rows.portrait = context.heroPortrait;
+                // The student starts as the first hero of the garrison, else of the army at the gate.
+                for ( int32_t r = 0; r < 2 && rows.slot < 0; ++r ) {
+                    const Game::TownArmy * army = r == 0 ? &garrison : gate;
+                    for ( size_t i = 0; army != nullptr && i < army->size() && rows.slot < 0; ++i )
+                        if ( ( *army )[i].hero ) {
+                            rows.row = r;
+                            rows.slot = static_cast<int32_t>( i );
+                        }
+                }
+                const auto studentIndex = [&]() -> int32_t {
+                    const Game::TownArmy * army = rows.row == 0 ? &garrison : rows.row == 1 ? gate : nullptr;
+                    if ( army == nullptr || rows.slot < 0 || !( *army )[static_cast<size_t>( rows.slot )].hero )
+                        return -1;
+                    return ( *army )[static_cast<size_t>( rows.slot )].heroIndex;
+                };
+                const auto heroText = [&]( std::string text, const std::vector<std::pair<std::string, std::string>> & tokens ) {
+                    for ( const auto & [token, value] : tokens )
+                        for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
+                            text.replace( at, token.size(), value );
+                    return text;
+                };
+                // The university_* texts (FUN_0083FA40), as the map's Magic University.
+                const auto status = [&]( const int32_t course, int32_t & teaches ) -> std::string {
+                    teaches = -1;
+                    const std::vector<std::pair<std::string, std::string>> names{ { "%skill_name", skillDisplayName( course, 0 ) } };
+                    Kingdom::HeroState * student = heroStateOf( studentIndex() );
+                    if ( student == nullptr )
+                        return heroText( objectTextFor( "school", "", "university_no_heroes" ), names );
+                    if ( !student->skillsSet ) {
+                        student->skills = startingSkills( map.heroes[static_cast<size_t>( studentIndex() )] );
+                        student->skillsSet = true;
+                    }
+                    if ( masteryOf( student->skills, course ) >= 0 )
+                        return heroText( objectTextFor( "school", "", "university_skill_known" ), names );
+                    if ( student->studied.count( { town.object, course } ) != 0 )
+                        return heroText( objectTextFor( "school", "", "university_learned_here" ), names );
+                    if ( masteryOf( student->skills, primarySkillOf( course ) ) < 0 && primaryCount( student->skills ) >= 5 )
+                        return heroText( objectTextFor( "school", "", "university_brain_full" ), names );
+                    int32_t candidate = course;
+                    if ( !canLearnSkill( student->skills, course, 0 ) ) {
+                        for ( const auto & [needed, level] : skillRequirements( course, 0 ) )
+                            if ( masteryOf( student->skills, needed ) < level ) {
+                                if ( !canLearnSkill( student->skills, needed, level ) )
+                                    return heroText( objectTextFor( "school", "", "university_not_qualified" ),
+                                                     { { "%skill_name", skillDisplayName( course, 0 ) }, { "%required_skill_name", skillDisplayName( needed, level ) } } );
+                                candidate = needed;
+                                break;
+                            }
+                    }
+                    const std::string candidateName = skillDisplayName( candidate, masteryOf( student->skills, candidate ) + 1 );
+                    if ( gold < fee )
+                        return heroText( objectTextFor( "school", "", "university_no_money" ), { { "%skill_name", candidateName } } );
+                    teaches = candidate;
+                    if ( candidate != course )
+                        return heroText( objectTextFor( "school", "", "university_alternate_skill" ),
+                                         { { "%advanced_skill_name", skillDisplayName( course, 0 ) }, { "%skill_name", candidateName } } );
+                    return heroText( objectTextFor( "school", "", "university_legal_skill" ), names );
+                };
+                const std::string intro = Game::Town::stringsText( seminary ? "intro_seminary.dialog" : "intro_university.dialog" );
+                while ( true ) {
+                    std::vector<Game::TeacherOffer> offers;
+                    for ( const int32_t course : courses )
+                        offers.push_back( { skillIconSprite( course, 0, 82 ), skillDisplayName( course, 0 ) } );
+                    const int32_t picked = Game::showTeacherDialog( "magic_university", title, intro, offers, std::to_string( fee ),
+                                                                    [&]( const int32_t index ) {
+                                                                        int32_t teaches = -1;
+                                                                        return status( courses[static_cast<size_t>( index )], teaches );
+                                                                    },
+                                                                    &rows );
+                    if ( picked < 0 )
+                        return;
+                    int32_t teaches = -1;
+                    const std::string message = status( courses[static_cast<size_t>( picked )], teaches );
+                    if ( teaches < 0 ) {
+                        Game::showAdventureMessage( title, message, {} );
+                        continue;
+                    }
+                    Kingdom::HeroState * student = heroStateOf( studentIndex() );
+                    const int32_t mastery = masteryOf( student->skills, teaches ) + 1;
+                    setSkillMastery( student->skills, teaches, mastery );
+                    student->studied.insert( { town.object, courses[static_cast<size_t>( picked )] } );
+                    gold -= fee;
+                    std::cout << title << ": learned " << skillDisplayName( teaches, mastery ) << std::endl;
+                    Game::showAdventureMessage( title, heroText( Game::Town::stringsText( "learned_skill_university.dialog" ),
+                                                                 { { "%skill_name", skillDisplayName( teaches, mastery ) } } ),
+                                                {} );
+                }
+            };
+            // Hire Heroes (FUN_008B57A0, TOWN_SCREEN.md 5c): the hire-hero dialog at the prices of the
+            // town's alignment (FUN_007373E0), with the owner's gold (0 without room in the garrison,
+            // FUN_0063FC80), then the hero made at level 1 (FUN_004DA3C0) and paid for (FUN_007E3D80).
+            // The screen puts it in the garrison (FUN_0063FAA0).
+            context.hireHero = [&]( const bool room ) -> int32_t {
+                if ( heroPlayer >= kingdom.materials.size() )
+                    return -1;
+                const std::array<Game::HireHeroClass, 11> classes = hireHeroClasses( Game::Town::factionIndex( town.faction ), map.heroes, map.gameSeed );
+                // 🟡 The original draws from the game's global LCG; the engine seeds one per visit.
+                uint32_t lcg = map.gameSeed ^ ( static_cast<uint32_t>( kingdom.day ) * 0x9E3779B9u ) ^ ( static_cast<uint32_t>( town.object ) * 104729u );
+                int32_t & gold = kingdom.materials[heroPlayer][H4Map::MATERIAL_GOLD];
+                const Game::HireHeroChoice choice = runHireHeroDialog( adventureObjectText( "tavern", "", "name" ), classes, room ? gold : 0, lcg );
+                if ( choice.heroClass < 0 )
+                    return -1;
+                H4Map::Hero hired;
+                hired.mainClass = static_cast<uint8_t>( choice.heroClass );
+                hired.gender = choice.gender;
+                hired.player = heroPlayer;
+                hired.keyword = choice.keyword;
+                for ( int32_t portraitIndex = 0; !AdvActor::portraitKeyword( portraitIndex ).empty(); ++portraitIndex ) {
+                    std::string key = AdvActor::portraitKeyword( portraitIndex );
+                    std::transform( key.begin(), key.end(), key.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    if ( key == choice.keyword ) {
+                        hired.portrait = static_cast<uint16_t>( portraitIndex );
+                        break;
+                    }
+                }
+                // In the garrison, off the map (level -1).
+                hired.level = -1;
+                map.heroes.push_back( hired );
+                const size_t index = map.heroes.size() - 1;
+                if ( kingdom.parked.size() < map.heroes.size() )
+                    kingdom.parked.resize( map.heroes.size() );
+                Kingdom::HeroState & state = kingdom.parked[index];
+                state.started = true;
+                state.experience = experienceForLevel( 1 );
+                state.skills = startingSkills( hired );
+                state.skillsSet = true;
+                state.armyFilled = true;
+                gold -= classes[static_cast<size_t>( choice.heroClass )].price;
+                std::cout << "Hired " << heroDisplayName( hired, map.gameSeed ) << " (" << baseClassNames[static_cast<size_t>( choice.heroClass )] << ") in "
+                          << town.name << ", map hero " << index << "; " << gold << " gold left" << std::endl;
+                return static_cast<int32_t>( index );
+            };
+            // A hero ring's right-click help: strings.text "description_<class>" (FUN_0072B5D0 ->
+            // FUN_00737AF0) with the hero's name and pronouns (FUN_0073ABE0).
+            context.heroHelp = [&]( const int32_t index ) {
+                if ( index < 0 || static_cast<size_t>( index ) >= map.heroes.size() )
+                    return std::string();
+                const H4Map::Hero & hero = map.heroes[static_cast<size_t>( index )];
+                if ( hero.mainClass >= baseClassKeys.size() )
+                    return std::string();
+                std::string text = Game::Town::stringsText( std::string( "description_" ) + baseClassKeys[hero.mainClass] );
+                const bool female = hero.gender == 0; // H4HeroGender: 0 female, 1 male
+                const std::string name = heroDisplayName( hero, map.gameSeed );
+                for ( const auto & [token, value] : std::vector<std::pair<std::string, std::string>>{
+                          { "%hero_name", name }, { "%Hero_name", name }, { "%himself", female ? "herself" : "himself" }, { "%him", female ? "her" : "him" },
+                          { "%His", female ? "Her" : "His" }, { "%his", female ? "her" : "his" }, { "%He", female ? "She" : "He" }, { "%he", female ? "she" : "he" } } )
+                    for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
+                        text.replace( at, token.size(), value );
+                return text;
+            };
             std::map<int32_t, engine4heroes::Sprite> portraits;
             context.heroPortrait = [&]( const int32_t index ) -> const engine4heroes::Sprite * {
                 if ( index == playedHero )
@@ -11281,14 +11519,16 @@ namespace Game
                     std::array<ArmySlotInfo, 7> slots{};
                     for ( size_t i = 0; i < from.size(); ++i )
                         if ( !from[i].empty() )
-                            slots[i] = { from[i].hero, from[i].hero ? -1 : from[i].creature, from[i].hero ? 0 : from[i].count, from[i].hero ? from[i].heroIndex : -1 };
+                            slots[i] = { from[i].hero, from[i].hero ? -1 : from[i].creature, from[i].hero ? 0 : from[i].count, from[i].hero ? from[i].heroIndex : -1, {},
+                                         from[i].hero ? std::vector<std::string>{} : from[i].artifacts };
                     return slots;
                 };
                 const auto fromSlots = []( const std::array<ArmySlotInfo, 7> & from ) {
                     Game::TownArmy army{};
                     for ( size_t i = 0; i < from.size(); ++i )
                         if ( !from[i].empty() )
-                            army[i] = { from[i].hero, from[i].hero ? -1 : from[i].creature, from[i].hero ? 0 : from[i].count, from[i].hero ? from[i].heroIndex : -1 };
+                            army[i] = { from[i].hero, from[i].hero ? -1 : from[i].creature, from[i].hero ? 0 : from[i].count, from[i].hero ? from[i].heroIndex : -1,
+                                        from[i].hero ? std::vector<std::string>{} : from[i].artifacts };
                     return army;
                 };
                 std::array<ArmySlotInfo, 7> upper = toSlots( garrison );
@@ -11304,8 +11544,10 @@ namespace Game
                                 if ( !stack.empty() && ( sameOnly ? !stack.hero && !place.hero && place.creature == stack.creature && !place.empty() : place.empty() ) ) {
                                     if ( place.empty() )
                                         place = stack;
-                                    else
+                                    else {
                                         place.count += stack.count;
+                                        place.artifacts.insert( place.artifacts.end(), stack.artifacts.begin(), stack.artifacts.end() );
+                                    }
                                     stack = {};
                                 }
                     }
@@ -13073,6 +13315,23 @@ namespace Game
                               { "artifacts.potions.Potion of Luck", "artifacts.potions.Potion of Healing", "artifacts.potions.Holy Water", "artifacts.potions.Vial of Acid",
                                 "artifacts.potions.Potion of Mana" },
                               gold, army, [&]( int32_t ) { return &face52; }, [&]( int32_t ) { return &face82; }, {} );
+        // The town's shop (Haven's stock, the army at the gate in the second row).
+        setObjectDialogPreview( "town-blacksmith-dialog-preview.png" );
+        showBlacksmithDialog( "Blacksmith", { "artifacts.armor.Plate Mail", "artifacts.weapons.LongSword" },
+                              { "artifacts.potions.Potion of Restoration", "artifacts.potions.Holy Water", "artifacts.potions.Potion of Healing",
+                                "artifacts.potions.Potion of Mirth", "artifacts.potions.Potion of Precognition" },
+                              gold, army, [&]( int32_t ) { return &face52; }, [&]( int32_t ) { return &face82; }, {}, &army, "life" );
+        // The Undead Transformer over two rows.
+        {
+            TownArmy below = army;
+            setObjectDialogPreview( "undead-transformer-dialog-preview.png" );
+            showUndeadTransformer( army, true, &below, true, [&]( int32_t ) { return &face52; } );
+        }
+        // The town's University over two army rows.
+        TeacherHeroes rows{ &army, &army, [&]( int32_t ) { return &face52; }, 0, 0 };
+        setObjectDialogPreview( "town-university-dialog-preview.png" );
+        showTeacherDialog( "magic_university", "University", "Welcome to the University.  You can learn skills here.", offersOf( { 15, 18, 20, 27 }, 82 ), "2000", {},
+                           &rows );
         uint32_t lcg = 12345;
         setObjectDialogPreview( "tavern-dialog-preview.png" );
         runHireHeroDialog( adventureObjectText( "tavern", "", "name" ), hireHeroClasses( -1, {}, 0 ), 2500, lcg );

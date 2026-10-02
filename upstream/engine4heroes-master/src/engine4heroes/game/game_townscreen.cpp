@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "adv_actor_model.h"
 #include "audio.h"
 #include "audio_manager.h"
 #include "cursor.h"
@@ -339,7 +340,7 @@ namespace
     // Menu order as the original's town menu (an Asylum with every building, 2026-09-24): the
     // "town_*.misc" order, the three caravan entries apart, Choose Governor after them and
     // Marketplace last. Build Ship has no dialog art of its own (❓); it opens nothing yet.
-    constexpr std::array<TownAction, 18> townActions{ {
+    constexpr std::array<TownAction, 19> townActions{ {
         { "purchase_building", "Purchase Building", "buy_building", nullptr },
         { "recruit_creatures", "Recruit Creatures", "castle_screen", nullptr },
         { "hire_heroes", "Hire Heroes", "hire_hero", nullptr },
@@ -348,6 +349,7 @@ namespace
         { "visit_prisoners", "Visit Prisoners", "prison", nullptr },
         { "undead_transformer", "View Undead Transformer", "skeleton_transformer", "death" },
         { "learn_skills", "Learn Skills", "magic_university", "order" },
+        { "seminary", "Learn Skills", "magic_university", "life" },
         { "build_ship", "Build Ship", "", nullptr },
         { "create_caravans", "Create Caravans", "caravan_create", nullptr },
         { "view_caravans", "View Caravans", "caravan_view", nullptr },
@@ -1066,6 +1068,54 @@ namespace
         return text;
     }
 
+    // A dwelling ring's right click (FUN_008B7620 binds 0x008B8540 -> FUN_00898930): the
+    // t_basic_dialog centred, titled "Weekly %Creature Growth" (town_weekly_growth_title.misc), one
+    // line per source of growth - "+%growth Base Growth" (town_base_growth.misc), then "+%growth
+    // %capitalize_Building" (town_building_growth.misc) for the breeding pens' +50% of the base - and
+    // the creature's 52 px portrait in the creature_rings "drag_border" ring (FUN_0055CA90 ->
+    // FUN_0055CB80) captioned "+%growth %capitalize_Creatures Per Week" (town_icon_label.misc, the
+    // singular name up to 1). Growth is counted in 1/700ths of a creature: every amount is shown
+    // "%.1lf" when a bonus under 5 creatures has a fraction (35..665 / 700), else "%.0lf".
+    // ❓ Not yet: the governor's line (town_nobility_growth.misc, +Nobility %) and the Might grail's
+    // (+100% in its town, +25% in its owner's other Strongholds) - no governors or grails in play.
+    void showGrowthPopup( const int32_t factionIndex, const H4Map::PlacedObject & town, const int32_t building )
+    {
+        const Game::Town::CreatureInfo * creature = Game::Town::dwellingCreatureInfo( factionIndex, building );
+        if ( creature == nullptr )
+            return;
+        const int32_t base = creature->growth * 700;
+        const int32_t breeding = ( town.townBuilt & Game::Town::bit( Game::Town::BREEDING_PIT ) ) != 0 ? base / 2 : 0;
+        const int32_t total = base + breeding;
+        const auto fractional = []( const int32_t units ) { return units != 0 && units < 3501 && units % 700 > 34 && units % 700 < 666; };
+        const bool decimals = fractional( breeding );
+        const auto amount = [decimals]( const int32_t units ) {
+            char text[32];
+            std::snprintf( text, sizeof( text ), decimals ? "%.1f" : "%.0f", units / 700.0 );
+            return std::string( text );
+        };
+        std::string text = "+" + amount( base ) + " Base Growth";
+        if ( breeding != 0 )
+            if ( const Game::Town::BuildingInfo * pens = Game::Town::buildingInfo( factionIndex, Game::Town::BREEDING_PIT ) )
+                text += "\n+" + amount( breeding ) + " " + pens->name;
+
+        // The portrait at the "portrait" marker, the ring over it at its own offset (52x52 at 15,15
+        // and 62x62 at 10,10 in layers.creature_rings): a 62 px cell with the portrait 5 px in.
+        static const std::vector<Piece> rings = loadPieces( "layers.creature_rings.h4d" );
+        Game::MessagePicture picture;
+        const Piece * marker = findPiece( rings, "portrait" );
+        const Piece * border = findPiece( rings, "drag_border" );
+        const engine4heroes::Rect cell = border != nullptr ? border->rect() : engine4heroes::Rect{ 10, 10, 62, 62 };
+        const engine4heroes::Point portraitAt = marker != nullptr ? engine4heroes::Point{ marker->sprite.x() - cell.x, marker->sprite.y() - cell.y } : engine4heroes::Point{ 5, 5 };
+        if ( const engine4heroes::Sprite * face = creaturePicture( creature, false ) )
+            picture.layers.emplace_back( face, portraitAt );
+        if ( border != nullptr )
+            picture.layers.emplace_back( &border->sprite, engine4heroes::Point{ 0, 0 } );
+        picture.width = cell.width;
+        picture.height = cell.height;
+        picture.caption = "+" + amount( total ) + " " + ( total <= 700 ? creature->name : creature->plural ) + " Per Week";
+        Game::showAdventurePictureMessage( "Weekly " + creature->name + " Growth", text, { picture } );
+    }
+
     // A horizontal slider on a layout's "scrollbar" rectangle, as the split dialog draws it:
     // layers.control.horizontal_scroll's left button (52 px), the 95 px track repeated, the right
     // button (56 px) and the 28 px thumb (Game::showSplitDialog).
@@ -1627,8 +1677,9 @@ namespace
 
     // Where each of a row's seven portraits goes, and the row's ring art drawn.
     std::array<engine4heroes::Rect, 7> drawRingRow( engine4heroes::Image & output, const int32_t style, const engine4heroes::Point & origin, const bool drawArt,
-                                                    const int32_t highlighted = -1 )
+                                                    const int32_t highlighted = -1, const std::array<uint8_t, 7> * looks = nullptr )
     {
+        // `looks`: per slot 0 plain, 1 "_highlight", 2 "_disabled" (the Undead Transformer's rows).
         // Style 0 one row (left, middle x5, right), 1 the top row, 2 the bottom row (FUN_006439C0's
         // table at 0x00984B50). The selected slot shows its piece's "_highlight" look (FUN_00645960).
         static constexpr std::array<std::array<const char *, 3>, 3> names{
@@ -1643,7 +1694,8 @@ namespace
             if ( piece == nullptr || marker == nullptr )
                 return portraits;
             if ( drawArt ) {
-                const Piece * lit = static_cast<int32_t>( i ) == highlighted ? art.find( name + "_highlight" ) : nullptr;
+                const uint8_t look = looks != nullptr ? ( *looks )[i] : static_cast<int32_t>( i ) == highlighted ? 1 : 0;
+                const Piece * lit = look == 1 ? art.find( name + "_highlight" ) : look == 2 ? art.find( name + "_disabled" ) : nullptr;
                 engine4heroes::Blit( ( lit != nullptr ? lit : piece )->sprite, output, x, origin.y );
             }
             portraits[i] = { x + marker->sprite.x() - piece->sprite.x(), origin.y + marker->sprite.y() - piece->sprite.y(), marker->sprite.width(),
@@ -1691,7 +1743,7 @@ namespace
             if ( creature == H4Map::PlacedObject::TOWN_GARRISON_HERO && count >= 0 )
                 army[i] = { true, -1, 0, count };
             else if ( creature >= 0 && count > 0 )
-                army[i] = { false, creature, count, -1 };
+                army[i] = { false, creature, count, -1, town.townGarrisonArtifacts[i] };
         }
         return army;
     }
@@ -1703,6 +1755,7 @@ namespace
                 town.townGarrison[i] = { H4Map::PlacedObject::TOWN_GARRISON_HERO, army[i].heroIndex };
             else
                 town.townGarrison[i] = army[i].empty() ? std::pair<int32_t, int32_t>{ -1, 0 } : std::pair<int32_t, int32_t>{ army[i].creature, army[i].count };
+            town.townGarrisonArtifacts[i] = army[i].empty() || army[i].hero ? std::vector<std::string>{} : army[i].artifacts;
         }
     }
 
@@ -1731,8 +1784,10 @@ namespace
     {
         if ( slot.empty() )
             slot = stack;
-        else
+        else {
             slot.count += stack.count;
+            slot.artifacts.insert( slot.artifacts.end(), stack.artifacts.begin(), stack.artifacts.end() );
+        }
         stack = {};
     }
 
@@ -2580,6 +2635,190 @@ namespace Game
         return count;
     }
 
+    // The Undead Transformer (heroes4.exe t_skeleton_transformer_window, FUN_008B8560 -> FUN_0084BAB0;
+    // layers.dialog.skeleton_transformer; TOWN_SCREEN.md): the garrison's rings at Garrison_Rings
+    // (style 0 alone, 1 over the army at the gate in style 2 one top piece lower; Background.Killer over
+    // the second row's place without one). A stack can be picked (lit) unless it is a hero, undead,
+    // mechanical or elemental, or not the viewer's (FUN_0084AC40: grey). Select All picks every one that
+    // can be (FUN_0084CF30); Transform to Undead (FUN_0084CE80 -> FUN_0084CA70) turns each picked stack
+    // into skeletons (level 1-2), ghosts (3) or vampires (4) - black and faerie dragons into bone
+    // dragons - as many as its experience value buys (count x experience / the new creature's, at most
+    // the count), keeping its pack, and greys it, with the old creature's death sound; when that is
+    // none the text reads skeleton_transformer_transform_denied.misc. 🟡 The stack's experience total
+    // (its vtable +0x2C) is read as count x the creature's experience value.
+    bool savedObjectDialogPreview( engine4heroes::Image & display, const engine4heroes::Image & under );
+
+    void showUndeadTransformer( TownArmy & garrison, const bool garrisonOwned, TownArmy * visitors, const bool visitorsOwned,
+                                const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52 )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        const std::vector<Piece> pieces = loadPieces( "layers.dialog.skeleton_transformer.h4d" );
+        const Piece * background = findPiece( pieces, "background" );
+        if ( background == nullptr )
+            return;
+        const int32_t offsetX = ( display.width() - background->sprite.width() ) / 2 - background->sprite.x();
+        const int32_t offsetY = ( display.height() - background->sprite.height() ) / 2 - background->sprite.y();
+        const auto areaOf = [&]( const std::string & name ) -> engine4heroes::Rect {
+            const Piece * piece = findPiece( pieces, name );
+            if ( piece == nullptr )
+                return { -1000, -1000, 0, 0 };
+            const engine4heroes::Rect r = piece->rect();
+            return { r.x + offsetX, r.y + offsetY, r.width, r.height };
+        };
+        const auto drawPiece = [&]( const std::string & name ) {
+            if ( const Piece * piece = findPiece( pieces, name ) )
+                engine4heroes::Blit( piece->sprite, display, piece->sprite.x() + offsetX, piece->sprite.y() + offsetY );
+        };
+        const bool twoRows = visitors != nullptr && stackCount( *visitors ) > 0;
+        const RingArt & rings = townRingArt();
+        const Piece * topRing = rings.find( "top" );
+        const engine4heroes::Rect anchor = areaOf( "garrison_rings" );
+        const std::array<TownArmy *, 2> armies{ &garrison, twoRows ? visitors : nullptr };
+        const std::array<bool, 2> owned{ garrisonOwned, visitorsOwned };
+        const std::array<int32_t, 2> styles{ twoRows ? 1 : 0, 2 };
+        const std::array<engine4heroes::Point, 2> origins{ engine4heroes::Point{ anchor.x, anchor.y },
+                                                           engine4heroes::Point{ anchor.x, anchor.y + ( topRing != nullptr ? topRing->sprite.height() : 72 ) } };
+        std::array<std::array<engine4heroes::Rect, 7>, 2> ringAreas{};
+        {
+            engine4heroes::Image scratch( 1, 1 );
+            for ( size_t r = 0; r < ( twoRows ? 2u : 1u ); ++r )
+                ringAreas[r] = drawRingRow( scratch, styles[r], origins[r], false );
+        }
+        // 0 can be picked, 1 picked, 2 grey.
+        std::array<std::array<uint8_t, 7>, 2> looks{};
+        for ( size_t r = 0; r < 2; ++r )
+            for ( size_t i = 0; i < 7; ++i ) {
+                const TownArmy * army = armies[r];
+                bool grey = army == nullptr || ( *army )[i].empty() || ( *army )[i].hero || !owned[r];
+                if ( !grey )
+                    for ( const char * ability : Game::creatureAbilityKeywords( ( *army )[i].creature ) )
+                        grey = grey || std::string( ability ) == "undead" || std::string( ability ) == "mechanical" || std::string( ability ) == "elemental";
+                looks[r][i] = grey ? 2 : 0;
+            }
+        const std::string title = Town::stringsText( "skeleton_transformer_title.misc" );
+        std::string text = Town::stringsText( "skeleton_transformer_text.misc" );
+        static const std::vector<Piece> closeArt = loadPieces( "layers.button.close.h4d" );
+        static const std::vector<Piece> maxArt = loadPieces( "layers.button.max.h4d" );
+        const engine4heroes::Rect closeMarker = areaOf( "close_button" );
+        const engine4heroes::Rect maxMarker = areaOf( "max_button" );
+        const engine4heroes::Rect transformArea = areaOf( "transform_button_released" );
+        const auto buttonArea = [&]( const std::vector<Piece> & art, const engine4heroes::Rect & marker ) -> engine4heroes::Rect {
+            const Piece * released = findPiece( art, "released" );
+            return { marker.x, marker.y, released != nullptr ? released->sprite.width() : marker.width, released != nullptr ? released->sprite.height() : marker.height };
+        };
+        const engine4heroes::Rect closeArea = buttonArea( closeArt, closeMarker );
+        const engine4heroes::Rect maxArea = buttonArea( maxArt, maxMarker );
+        const auto anyPicked = [&]() {
+            for ( const auto & row : looks )
+                for ( const uint8_t look : row )
+                    if ( look == 1 )
+                        return true;
+            return false;
+        };
+        const auto drawButton = [&]( const std::vector<Piece> & art, const engine4heroes::Rect & area, const bool enabled ) {
+            const bool hovered = enabled && events.isMouseCursorPosInArea( area );
+            const bool pressed = enabled && events.isMouseLeftButtonPressedAndHeldInArea( area );
+            const Piece * look = findPiece( art, !enabled ? "disabled" : pressed ? "pressed" : hovered ? "highlighted" : "released" );
+            if ( look == nullptr )
+                look = findPiece( art, "released" );
+            if ( look != nullptr )
+                engine4heroes::Blit( look->sprite, display, area.x + look->sprite.x(), area.y + look->sprite.y() );
+        };
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawPiece( "background" );
+            if ( !twoRows )
+                drawPiece( "background.killer" );
+            drawCentred( title, areaOf( "title" ), engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            const engine4heroes::Rect textArea = areaOf( "text" );
+            engine4heroes::Text{ text, { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } }.draw( textArea.x, textArea.y, textArea.width, display );
+            for ( size_t r = twoRows ? 2u : 1u; r-- > 0; ) {
+                drawRingRow( display, styles[r], origins[r], true, -1, &looks[r] );
+                for ( size_t i = 0; i < 7; ++i )
+                    if ( !( *armies[r] )[i].empty() )
+                        drawStack( display, ( *armies[r] )[i], ringAreas[r][i], &portrait52 );
+            }
+            const bool picked = anyPicked();
+            const std::string transformLook = !picked ? "transform_button_disabled"
+                                              : events.isMouseLeftButtonPressedAndHeldInArea( transformArea ) ? "transform_button_pressed"
+                                              : events.isMouseCursorPosInArea( transformArea )                ? "transform_button_highlighted"
+                                                                                                              : "transform_button_released";
+            drawPiece( transformLook );
+            drawButton( maxArt, maxArea, true );
+            drawButton( closeArt, closeArea, true );
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || clickSound( events, closeArea ) )
+                break;
+            bool changed = false;
+            for ( size_t r = 0; r < ( twoRows ? 2u : 1u ); ++r )
+                for ( size_t i = 0; i < 7; ++i )
+                    if ( looks[r][i] != 2 && events.MouseClickLeft( ringAreas[r][i] ) ) {
+                        looks[r][i] = looks[r][i] == 1 ? 0 : 1;
+                        changed = true;
+                    }
+            if ( clickSound( events, maxArea ) ) {
+                for ( auto & row : looks )
+                    for ( uint8_t & look : row )
+                        if ( look == 0 )
+                            look = 1;
+                changed = true;
+            }
+            if ( anyPicked() && clickSound( events, transformArea ) ) {
+                for ( size_t r = 0; r < ( twoRows ? 2u : 1u ); ++r )
+                    for ( size_t i = 0; i < 7; ++i ) {
+                        if ( looks[r][i] != 1 )
+                            continue;
+                        TownArmySlot & stack = ( *armies[r] )[i];
+                        const Town::CreatureInfo * from = Town::creatureInfoById( stack.creature );
+                        if ( from == nullptr )
+                            continue;
+                        // 53 skeleton, 25 ghost, 61 vampire; 6 black dragon / 21 faerie dragon -> 7 bone dragon.
+                        int32_t into = from->level <= 2 ? 53 : from->level == 3 ? 25 : 61;
+                        if ( stack.creature == 21 || stack.creature == 6 )
+                            into = 7;
+                        const Town::CreatureInfo * to = Town::creatureInfoById( into );
+                        const int32_t made = to != nullptr && to->experience > 0
+                                                 ? std::min( stack.count, static_cast<int32_t>( static_cast<int64_t>( stack.count ) * from->experience / to->experience ) )
+                                                 : 0;
+                        if ( made < 1 ) {
+                            text = Town::stringsText( "skeleton_transformer_transform_denied.misc" );
+                            continue;
+                        }
+                        std::cout << "Undead Transformer: " << stack.count << " " << from->plural << " -> " << made << " " << to->plural << std::endl;
+                        // The old creature's death sound (FUN_00610C00(stack, 2): "<creature>.die", sound.<Creature>.Die).
+                        AudioManager::playSoundResource( "sound." + AdvActor::creatureKeyword( stack.creature ) + ".die.h4d" );
+                        stack.creature = into;
+                        stack.count = made;
+                        looks[r][i] = 2;
+                    }
+                changed = true;
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const engine4heroes::Rect & area : { closeArea, maxArea, transformArea } )
+                if ( events.isMouseCursorPosInArea( area ) )
+                    hover = area;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+    }
+
     int32_t showTownScreen( const std::string & faction, const std::string & terrain, const std::string & name, const TownContext & context )
     {
         auto & display = engine4heroes::Display::instance();
@@ -2793,7 +3032,8 @@ namespace Game
             if ( dest <= 0 || ( keepLast && dest >= total && stackCount( from ) <= 1 ) )
                 return false;
             const int32_t creatureId = source.creature;
-            target = { false, creatureId, dest, -1 };
+            // The target keeps its pack; a new stack starts without one (🟡 not traced).
+            target = { false, creatureId, dest, -1, target.empty() ? std::vector<std::string>{} : target.artifacts };
             source.count = total - dest;
             if ( source.count <= 0 )
                 source = {};
@@ -2863,6 +3103,154 @@ namespace Game
                 redraw();
                 return;
             }
+            if ( std::string( actionId ) == "choose_governor" ) {
+                // FUN_008BBC60: only the owner picks a governor (town.choose_lord_not_owner); the
+                // candidates are the heroes in the garrison and in the army at the gate (when it is the
+                // owner's) with Nobility (skill 3) who are alive. None: town.no_lords; else the
+                // choose_lord dialog (FUN_0069BE40), still a shell. ❓ Not here: dead heroes (the engine
+                // keeps none in an army).
+                const auto hasNobility = [&]( const TownArmySlot & slot ) {
+                    return slot.hero && context.heroSkillMastery && context.heroSkillMastery( slot.heroIndex, 3 ) >= 0;
+                };
+                bool candidate = false;
+                if ( purchase.town != nullptr )
+                    for ( const TownArmySlot & slot : garrisonArmy( *purchase.town ) )
+                        candidate = candidate || hasNobility( slot );
+                if ( visitors != nullptr && context.visitorsOwned )
+                    for ( const TownArmySlot & slot : *visitors )
+                        candidate = candidate || hasNobility( slot );
+                if ( !purchase.viewerOwns )
+                    Game::showInformationMessage( "Only the owner of a town can select its governor." );
+                else if ( !candidate )
+                    Game::showInformationMessage( "There are no candidates for governor in town right now." );
+                else
+                    runDialog( faction, "choose_lord" );
+                redraw();
+                return;
+            }
+            if ( std::string( actionId ) == "hire_heroes" && purchase.town != nullptr && context.hireHero ) {
+                // FUN_008B57A0: only the owner hires (town.buy_heroes_not_owner); the tavern sells one
+                // hero a week - town +0x18C days left: 1 town_tavern_tomorrow.misc, more
+                // town_tavern_empty.misc with %days - all in the plain message box (FUN_00844CE0).
+                // Otherwise the hire-hero dialog (FUN_00743F40) with the owner's gold, or none when
+                // the garrison has no free slot (FUN_0063FC80); the hero bought joins the garrison
+                // (FUN_0063FAA0) and the tavern waits 7 days. 🟡 Not here: the message a town's +0x188
+                // object gives instead (FUN_004BBB20), as for Build Ship.
+                H4Map::PlacedObject & town = *purchase.town;
+                if ( !purchase.viewerOwns )
+                    Game::showInformationMessage( "You can only recruit heroes in your own towns." );
+                else if ( town.townTavernDays == 1 )
+                    Game::showInformationMessage( "You can hire another hero from this tavern tomorrow." );
+                else if ( town.townTavernDays > 1 )
+                    Game::showInformationMessage( "You can hire another hero from this tavern in " + std::to_string( town.townTavernDays ) + " days." );
+                else {
+                    TownArmy garrison = garrisonArmy( town );
+                    TownArmySlot * free = nullptr;
+                    for ( TownArmySlot & slot : garrison )
+                        if ( free == nullptr && slot.empty() )
+                            free = &slot;
+                    const int32_t hero = context.hireHero( free != nullptr );
+                    if ( hero >= 0 && free != nullptr ) {
+                        *free = { true, -1, 0, hero };
+                        storeGarrison( town, garrison );
+                        town.townTavernDays = 7;
+                        keepSelection();
+                    }
+                }
+                redraw();
+                return;
+            }
+            if ( ( std::string( actionId ) == "learn_skills" || std::string( actionId ) == "seminary" ) && purchase.town != nullptr && context.learnSkills ) {
+                // FUN_008B87A0 (seminary, 0x1B) / FUN_008B88B0 (university, 0x1E): the course dialog
+                // FUN_0083D7F0, titled with the building's name, over the garrison and the gate.
+                const bool seminary = std::string( actionId ) == "seminary";
+                const Town::BuildingInfo * info = Town::buildingInfo( factionIndex, seminary ? Town::SEMINARY : Town::UNIVERSITY );
+                TownArmy garrison = garrisonArmy( *purchase.town );
+                context.learnSkills( info != nullptr ? info->name : std::string( seminary ? "Seminary" : "University" ), seminary, garrison, visitors );
+                redraw();
+                return;
+            }
+            if ( std::string( actionId ) == "undead_transformer" && purchase.town != nullptr ) {
+                // FUN_008B8560: the transformer over the garrison and the army at the gate; the rows
+                // refresh after it (FUN_00644CD0).
+                TownArmy garrison = garrisonArmy( *purchase.town );
+                showUndeadTransformer( garrison, purchase.viewerOwns, visitors, context.visitorsOwned, context.heroPortrait );
+                storeGarrison( *purchase.town, garrison );
+                keepSelection();
+                redraw();
+                return;
+            }
+            if ( std::string( actionId ) == "purchase_equipment" && purchase.town != nullptr && purchase.materials != nullptr && context.giveArtifacts ) {
+                // 0x008B8060: with no stack in the garrison nor at the gate (FUN_0063FCB0 on both) the
+                // plain message no_armies_for_blacksmith.text; else the town's shop t_blacksmith_window
+                // (FUN_0059ACC0), titled with the faction's blacksmith (traits 0x0A +4), its shelves
+                // layers.dialog.blacksmith.<faction> and its fixed stock - the -1 ended artifact id
+                // lists at 0x00A5B078 (potions) / 0x00A5B07C (gear), two per faction, by town +0x118.
+                // The rows refresh after it (FUN_00644CD0).
+                struct Stock
+                {
+                    const char * shelves;
+                    std::vector<std::string> gear;
+                    std::vector<std::string> potions;
+                };
+                static const std::array<Stock, 6> stock{ {
+                    { "life", { "artifacts.weapons.LongSword", "artifacts.armor.Plate Mail" },
+                      { "artifacts.potions.Potion of Restoration", "artifacts.potions.Holy Water", "artifacts.potions.Potion of Healing", "artifacts.potions.Potion of Mirth",
+                        "artifacts.potions.Potion of Precognition" } },
+                    { "order", { "artifacts.armor.Chain Mail", "artifacts.staves.Mage Staff", "artifacts.item.Telescope" },
+                      { "artifacts.potions.Potion of Restoration", "artifacts.potions.Potion of Precognition", "artifacts.potions.Potion of Cold",
+                        "artifacts.potions.Vial of Binding Liquid", "artifacts.potions.Potion of Fire Resistance" } },
+                    { "death", { "artifacts.armor.Chain Mail", "artifacts.weapons.LongSword", "artifacts.shields.Shield" },
+                      { "artifacts.potions.Potion of Restoration", "artifacts.potions.Vial of Poison", "artifacts.potions.Vial of Cloud of Despair",
+                        "artifacts.potions.Vial of Choking Gas", "artifacts.potions.Potion of Precognition" } },
+                    { "chaos", { "artifacts.bows.Crossbow", "artifacts.weapons.GreatSword" },
+                      { "artifacts.potions.Potion of Restoration", "artifacts.potions.Vial of Kreegan Fire", "artifacts.potions.Vial of Acid",
+                        "artifacts.potions.Potion of Precognition", "artifacts.potions.Potion of Mana" } },
+                    { "nature", { "artifacts.armor.Leather", "artifacts.bows.Longbow", "artifacts.shields.Shield" },
+                      { "artifacts.potions.Potion of Restoration", "artifacts.potions.Potion of Precognition", "artifacts.potions.Potion of Strength",
+                        "artifacts.potions.Potion of Health", "artifacts.potions.Potion of Mana" } },
+                    { "might", { "artifacts.weapons.Axe", "artifacts.weapons.GreatSword", "artifacts.armor.Leather", "artifacts.shields.Shield" },
+                      { "artifacts.potions.Potion of Restoration", "artifacts.miscellaneous.potions.Potion of Resistance", "artifacts.potions.Potion of Endurance",
+                        "artifacts.potions.Potion of Quickness", "artifacts.potions.Potion of Precognition" } },
+                } };
+                TownArmy garrison = garrisonArmy( *purchase.town );
+                const auto empty = []( const TownArmy & army ) {
+                    for ( const TownArmySlot & slot : army )
+                        if ( !slot.empty() )
+                            return false;
+                    return true;
+                };
+                const bool gate = visitors != nullptr && !empty( *visitors );
+                if ( empty( garrison ) && !gate )
+                    Game::showInformationMessage( "There are no armies in town to make a purchase." );
+                else if ( factionIndex >= 0 && factionIndex < static_cast<int32_t>( stock.size() ) ) {
+                    const Stock & shop = stock[static_cast<size_t>( factionIndex )];
+                    const Town::BuildingInfo * info = Town::buildingInfo( factionIndex, Town::BLACKSMITH );
+                    int32_t & gold = ( *purchase.materials )[H4Map::MATERIAL_GOLD];
+                    const std::function<const engine4heroes::Sprite *( int32_t )> large
+                        = context.heroPortraitLarge ? context.heroPortraitLarge : std::function<const engine4heroes::Sprite *( int32_t )>{};
+                    Game::showBlacksmithDialog(
+                        info != nullptr ? info->name : std::string( "Blacksmith" ), shop.gear, shop.potions, gold, garrison, context.heroPortrait, large,
+                        [&]( const int32_t row, const int32_t slot, const std::vector<std::string> & artifacts ) {
+                            // A hero: into its pack; a creature stack: into the stack's own.
+                            TownArmy & buyers = row == 1 && gate ? *visitors : garrison;
+                            if ( slot < 0 || slot >= 7 || buyers[static_cast<size_t>( slot )].empty() )
+                                return;
+                            TownArmySlot & buyer = buyers[static_cast<size_t>( slot )];
+                            if ( buyer.hero )
+                                context.giveArtifacts( buyer.heroIndex, artifacts );
+                            else {
+                                buyer.artifacts.insert( buyer.artifacts.end(), artifacts.begin(), artifacts.end() );
+                                if ( &buyers == &garrison )
+                                    storeGarrison( *purchase.town, garrison );
+                                std::cout << "Bought " << artifacts.size() << " artifacts for a creature stack; " << buyer.artifacts.size() << " in its pack" << std::endl;
+                            }
+                        },
+                        gate ? visitors : nullptr, shop.shelves );
+                }
+                redraw();
+                return;
+            }
             if ( std::string( actionId ) == "visit_prisoners" ) {
                 // FUN_008A68C0 (t_town_prison_window): with nobody held it shows
                 // town_prison_no_prisoners.misc in the message box (FUN_00844CE0) and closes. The
@@ -2874,6 +3262,14 @@ namespace Game
             }
             if ( const TownAction * action = findAction( actionId ) )
                 runDialog( faction, action->dialog );
+            redraw();
+        };
+        // A building's description (FUN_008B9360): the t_basic_dialog centred on the screen, the
+        // building's name as its title, its help text and Okay. Every building's right click, and the
+        // left click of a building with nothing else to do.
+        const auto buildingHelp = [&]( const int32_t building ) {
+            if ( const Town::BuildingInfo * info = Town::buildingInfo( factionIndex, building ) )
+                Game::showAdventureMessage( info->name, info->help, {} );
             redraw();
         };
         // What clicking a building does (FUN_008AED50's handlers, TOWN_SCREEN.md 5c). The dialogs
@@ -2888,8 +3284,8 @@ namespace Game
                 runRecruitDialog( faction, purchase, building );
                 redraw();
             }
-            else if ( building >= Town::MAGE_GUILD_1 && building <= Town::MAGE_GUILD_5 )
-                open( "learn_spells" );
+            else if ( ( building >= Town::MAGE_GUILD_1 && building <= Town::MAGE_GUILD_5 ) || building == Town::LIBRARY_1 || building == Town::LIBRARY_2 )
+                open( "learn_spells" ); // the libraries share the guild's handler (0x008B7DD0)
             else if ( building == Town::TAVERN )
                 open( "hire_heroes" );
             else if ( building == Town::BLACKSMITH )
@@ -2904,6 +3300,25 @@ namespace Game
                 open( "undead_transformer" );
             else if ( building == Town::UNIVERSITY )
                 open( "learn_skills" );
+            else if ( building == Town::SEMINARY )
+                open( "seminary" );
+            else if ( building == Town::TREASURY && purchase.town != nullptr ) {
+                // FUN_008B9550: the t_basic_dialog centred, titled with the treasury's name, the text
+                // treasury_left_click.town with %material_list = the last payout (town +0x128 >> 8, in
+                // gold; 🟡 the list's wording, FUN_007503E0, not traced: "<n> gold" here), Okay, and
+                // the gold icon with that amount (FUN_0055A040).
+                const int32_t earned = purchase.town->townTreasuryPayout >> 8;
+                std::string text = Town::stringsText( "treasury_left_click.town" );
+                if ( const size_t at = text.find( "%material_list" ); at != std::string::npos )
+                    text.replace( at, 14, std::to_string( earned ) + " gold" );
+                const Town::BuildingInfo * info = Town::buildingInfo( factionIndex, building );
+                Game::showAdventureMessage( info != nullptr ? info->name : std::string( "Treasury" ), text, { { H4Map::MATERIAL_GOLD, earned } } );
+                redraw();
+            }
+            // The rest keep FUN_008B9360 on the left click too. ❓ Not yet: the mana vortex and creature
+            // portal, which have handlers of their own (B4).
+            else if ( building != Town::MANA_VORTEX && building != Town::CREATURE_PORTAL )
+                buildingHelp( building );
         };
 
         // The town menu: the panel's menu button unrolls the scroll with every action this town
@@ -2914,8 +3329,28 @@ namespace Game
             for ( const TownAction & action : townActions ) {
                 if ( action.label == nullptr || ( action.faction != nullptr && faction != action.faction ) )
                     continue;
-                // Build Ship only with the shipyard built (town +0xA4 bit 6, 0x008B3435).
-                if ( std::string( action.id ) == "build_ship" && ( purchase.town == nullptr || ( purchase.town->townBuilt & Town::bit( Town::SHIPYARD ) ) == 0 ) )
+                // FUN_008B2B60 offers an entry only with its building: Hire Heroes the tavern
+                // (FUN_00418B90(9)), Learn Spells the first mage guild (0x14), Purchase Equipment the
+                // blacksmith (0x0A), Visit Prisoners the prison (+0xA4 bit 8), the Undead Transformer
+                // (+0xA8 bit 0 = 0x20), Learn Skills the university (bit 0x1E), Build Ship the shipyard
+                // (bit 6), the three caravan entries the caravan building (bit 7). Choose Governor only in
+                // the current player's own town (0x008B395D). 🟡 Marketplace depends on a global flag
+                // (FUN_007C9180, 0x00AC1179) not decoded - always offered here.
+                static const std::map<std::string, int32_t> required{ { "hire_heroes", Town::TAVERN },
+                                                                      { "learn_spells", Town::MAGE_GUILD_1 },
+                                                                      { "purchase_equipment", Town::BLACKSMITH },
+                                                                      { "visit_prisoners", Town::PRISON },
+                                                                      { "undead_transformer", Town::SKELETON_TRANSFORMER },
+                                                                      { "learn_skills", Town::UNIVERSITY },
+                                                                      { "seminary", Town::SEMINARY },
+                                                                      { "build_ship", Town::SHIPYARD },
+                                                                      { "create_caravans", Town::CARAVAN },
+                                                                      { "view_caravans", Town::CARAVAN },
+                                                                      { "manage_caravans", Town::CARAVAN } };
+                if ( const auto need = required.find( action.id );
+                     need != required.end() && ( purchase.town == nullptr || ( purchase.town->townBuilt & Town::bit( need->second ) ) == 0 ) )
+                    continue;
+                if ( std::string( action.id ) == "choose_governor" && !purchase.viewerOwns )
                     continue;
                 offered.push_back( &action );
                 entries.push_back( { action.label, {} } );
@@ -2993,6 +3428,96 @@ namespace Game
                         Cursor::Get().setCustomImage( splitCursor.front().sprite, { splitCursor.front().sprite.width() / 2, splitCursor.front().sprite.height() / 2 } );
                     else
                         Cursor::Get().SetThemes( Cursor::POINTER, true );
+                }
+            }
+            // A right click on a panel button: the help table rows the window ctor (FUN_008AD9D0) and
+            // the army panel (FUN_008B0210) give them with FUN_0074BE10 - OK "shared/ok", the menu
+            // "town_screen/main_menu", the creature stats and skills buttons "town_screen/stats_button"
+            // and "skills_button", move up / down "shared/move_adjacent_to_garrison" and
+            // "move_garrison_to_adjacent", the split button "town_screen/split" - shown by the
+            // generic right-click help under the button.
+            if ( events.isMouseRightButtonPressed() ) {
+                struct ButtonHelp
+                {
+                    const char * piece;
+                    const char * window;
+                    const char * item;
+                };
+                static constexpr std::array<ButtonHelp, 8> buttonHelp{ { { "ok_button", "shared", "ok" },
+                                                                          { "menu_button", "town_screen", "main_menu" },
+                                                                          { "creature_stats_button", "town_screen", "stats_button" },
+                                                                          { "creature_skills_button", "town_screen", "skills_button" },
+                                                                          { "move_up", "shared", "move_adjacent_to_garrison" },
+                                                                          { "move_down", "shared", "move_garrison_to_adjacent" },
+                                                                          { "split_button", "town_screen", "split" },
+                                                                          { "single_split_button", "town_screen", "split" } } };
+                const engine4heroes::Point mouse = events.getMouseCursorPos();
+                bool shown = false;
+                for ( const ButtonHelp & help : buttonHelp ) {
+                    if ( ( std::string( help.piece ) == "split_button" && singleRow ) || ( std::string( help.piece ) == "single_split_button" && !singleRow ) )
+                        continue;
+                    engine4heroes::Rect area{ 0, 0, 0, 0 };
+                    if ( const Button * b = panel.button( help.piece ) )
+                        area = b->area;
+                    else if ( const Piece * piece = panel.find( help.piece ) )
+                        area = piece->rect();
+                    if ( area.width <= 0 || !( area & mouse ) )
+                        continue;
+                    const std::string text = Game::interfaceRightClickText( help.window, help.item );
+                    if ( !text.empty() )
+                        showRightClickHelp( text, area.x + area.width / 2, area.y + area.height );
+                    redraw();
+                    shown = true;
+                    break;
+                }
+                if ( shown )
+                    continue;
+            }
+            // A right click on a material's icon or amount: the town's materials row is the shared
+            // material display (FUN_008AC0C0 -> FUN_0078FDA0), whose icons and "<material>_number"
+            // texts take table.interface's "material_display" rows ("Gold is vital for purchasing
+            // both troops and buildings."), shown by the generic right-click help under the piece.
+            if ( purchase.materials != nullptr && events.isMouseRightButtonPressed() ) {
+                static constexpr std::array<const char *, H4Map::MATERIAL_COUNT> materialKeys{ "gold", "wood", "ore", "crystal", "sulfur", "mercury", "gems" };
+                const engine4heroes::Point mouse = events.getMouseCursorPos();
+                const Piece * hit = nullptr;
+                const char * key = nullptr;
+                for ( const char * material : materialKeys )
+                    for ( const std::string & pieceName : { std::string( material ), std::string( material ) + "_number" } )
+                        if ( const Piece * piece = panel.find( pieceName ); piece != nullptr && hit == nullptr && ( piece->rect() & mouse ) ) {
+                            hit = piece;
+                            key = material;
+                        }
+                if ( hit != nullptr ) {
+                    const std::string text = Game::interfaceRightClickText( "material_display", key );
+                    if ( !text.empty() ) {
+                        showRightClickHelp( text, hit->rect().x + hit->rect().width / 2, hit->rect().y + hit->rect().height );
+                        redraw();
+                    }
+                    continue;
+                }
+            }
+            // A right click on a stack: the slot window's right-click text (window +0x80), which the
+            // row's refresh (FUN_00644CD0) takes from the stack (vtable +0x80) - a creature's Long Help
+            // Text (FUN_0063E800, record +0xA4), a hero's class description (FUN_0072B5D0) - shown by
+            // the generic right-click help (FUN_007200A0) under the ring. An empty slot has none.
+            if ( dragRow < 0 && events.isMouseRightButtonPressed() ) {
+                const auto [row, slot] = slotUnder( events.getMouseCursorPos() );
+                TownArmy garrison = garrisonArmy( *purchase.town );
+                const TownArmy * army = row >= 0 ? armyOf( row, garrison ) : nullptr;
+                if ( army != nullptr && !( *army )[static_cast<size_t>( slot )].empty() ) {
+                    const TownArmySlot & stack = ( *army )[static_cast<size_t>( slot )];
+                    std::string text;
+                    if ( stack.hero )
+                        text = context.heroHelp ? context.heroHelp( stack.heroIndex ) : std::string();
+                    else if ( const Town::CreatureInfo * creature = Town::creatureInfoById( stack.creature ) )
+                        text = creature->longHelp;
+                    if ( !text.empty() ) {
+                        const engine4heroes::Rect ring = armyPortraits( display, panel, singleRow )[static_cast<size_t>( row )][static_cast<size_t>( slot )];
+                        showRightClickHelp( text, ring.x + ring.width / 2, ring.y + ring.height );
+                        redraw();
+                    }
+                    continue;
                 }
             }
             // The army rows: a press on a stack, then either a click (released where it was pressed)
@@ -3165,6 +3690,12 @@ namespace Game
                     opened = true;
                     break;
                 }
+                if ( events.isMouseRightButtonPressedInArea( ring ) ) {
+                    showGrowthPopup( factionIndex, *purchase.town, building );
+                    redraw();
+                    opened = true;
+                    break;
+                }
             }
             if ( opened )
                 continue;
@@ -3179,9 +3710,7 @@ namespace Game
                     continue;
                 }
                 if ( building >= 0 && events.isMouseRightButtonPressed() ) {
-                    if ( const Town::BuildingInfo * info = Town::buildingInfo( factionIndex, building ) )
-                        showRightClickHelp( info->name + "\n\n" + info->help, mouse.x, mouse.y );
-                    redraw();
+                    buildingHelp( building );
                     continue;
                 }
             }
@@ -3379,7 +3908,7 @@ namespace Game
     }
 
     int32_t showTeacherDialog( const std::string & dialog, const std::string & title, const std::string & text, const std::vector<TeacherOffer> & offers,
-                               const std::string & gold, const std::function<std::string( int32_t )> & statusOf )
+                               const std::string & gold, const std::function<std::string( int32_t )> & statusOf, TeacherHeroes * heroes )
     {
         auto & display = engine4heroes::Display::instance();
         auto & events = LocalEvent::Get();
@@ -3420,6 +3949,15 @@ namespace Game
                    || name == "gold_icon" || name.find( "purchase" ) != std::string::npos || name == "hero_portraits" || name == "hero_ring_portraits"
                    || name == "hero_rings";
         };
+        // FUN_0083E9F0: two rows over Double_Ring_Background when the second army has stacks, else one
+        // over Single_Ring_Background.
+        const bool twoRows = heroes != nullptr && heroes->lower != nullptr && stackCount( *heroes->lower ) > 0;
+        if ( heroes != nullptr )
+            view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(),
+                                                   [&]( const size_t i ) {
+                                                       return view.layout.pieces[i].name == ( twoRows ? "single_ring_background" : "double_ring_background" );
+                                                   } ),
+                                   view.layout.art.end() );
         view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
                                view.layout.art.end() );
         // Buy / Learn / OK: a marked place drawn from the stand-alone button art (layers.button.buy /
@@ -3445,6 +3983,27 @@ namespace Game
                 engine4heroes::Blit( look->sprite, display, area.x + ( area.width - look->sprite.width() ) / 2, area.y + ( area.height - look->sprite.height() ) / 2 );
         };
         const bool buyIsLayoutButton = view.layout.button( "ok_button" ) != nullptr && buyArt == "ok";
+        // The rows at hero_ring_portraits' left: the first army (style 1, or 0 alone) and under it the
+        // second (style 2) one top piece's height lower; one row is centred in the single ring
+        // background's height (🟡 its exact place not traced).
+        std::array<const TownArmy *, 2> ringArmies{ heroes != nullptr ? heroes->upper : nullptr, twoRows ? heroes->lower : nullptr };
+        std::array<engine4heroes::Point, 2> ringOrigins{ engine4heroes::Point{ -1000, -1000 }, engine4heroes::Point{ -1000, -1000 } };
+        std::array<std::array<engine4heroes::Rect, 7>, 2> ringAreas{};
+        if ( heroes != nullptr ) {
+            const RingArt & ringArt = townRingArt();
+            const Piece * topRing = ringArt.find( "top_left" );
+            const Piece * leftRing = ringArt.find( "left" );
+            const engine4heroes::Rect anchor = areaOf( "hero_ring_portraits" ).value_or( engine4heroes::Rect{ view.offsetX, view.offsetY, 0, 0 } );
+            if ( twoRows )
+                ringOrigins = { engine4heroes::Point{ anchor.x, anchor.y }, engine4heroes::Point{ anchor.x, anchor.y + ( topRing != nullptr ? topRing->sprite.height() : 72 ) } };
+            else {
+                const engine4heroes::Rect band = areaOf( "single_ring_background" ).value_or( anchor );
+                ringOrigins[0] = { anchor.x, band.y + ( band.height - ( leftRing != nullptr ? leftRing->sprite.height() : 80 ) ) / 2 };
+            }
+            engine4heroes::Image scratch( 1, 1 );
+            for ( size_t r = 0; r < ( twoRows ? 2u : 1u ); ++r )
+                ringAreas[r] = drawRingRow( scratch, twoRows ? static_cast<int32_t>( r ) + 1 : 0, ringOrigins[r], false );
+        }
         const bool closeIsLayoutButton = view.layout.button( "close_button" ) != nullptr || view.layout.button( "cancel_button" ) != nullptr;
 
         // One offer, or none (a guild's fee alone), is chosen from the start.
@@ -3484,6 +4043,16 @@ namespace Game
                 if ( const auto area = areaOf( "text_gold" ) )
                     drawCentred( gold, *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
             }
+            if ( heroes != nullptr )
+                for ( size_t r = twoRows ? 2u : 1u; r-- > 0; ) {
+                    if ( ringArmies[r] == nullptr )
+                        continue;
+                    drawRingRow( display, twoRows ? static_cast<int32_t>( r ) + 1 : 0, ringOrigins[r], true,
+                                 heroes->row == static_cast<int32_t>( r ) ? heroes->slot : -1 );
+                    for ( size_t i = 0; i < 7; ++i )
+                        if ( !( *ringArmies[r] )[i].empty() )
+                            drawStack( display, ( *ringArmies[r] )[i], ringAreas[r][i], &heroes->portrait );
+                }
             if ( buyArea && !buyIsLayoutButton )
                 drawButtonAt( buyArt, *buyArea, selected >= 0 );
             if ( closeArea && !closeIsLayoutButton )
@@ -3514,6 +4083,17 @@ namespace Game
                     shownText = statusOf( selected );
                 changed = true;
             }
+            // A hero in the rows becomes the student; the chosen course's text follows it.
+            if ( heroes != nullptr )
+                for ( size_t r = 0; r < ( twoRows ? 2u : 1u ); ++r )
+                    for ( size_t i = 0; i < 7; ++i )
+                        if ( ringArmies[r] != nullptr && ( *ringArmies[r] )[i].hero && events.MouseClickLeft( ringAreas[r][i] ) ) {
+                            heroes->row = static_cast<int32_t>( r );
+                            heroes->slot = static_cast<int32_t>( i );
+                            if ( statusOf && selected >= 0 )
+                                shownText = statusOf( selected );
+                            changed = true;
+                        }
             engine4heroes::Rect hover{ -1, -1, 0, 0 };
             for ( const std::optional<engine4heroes::Rect> & area : { buyArea, closeArea } )
                 if ( area && events.isMouseCursorPosInArea( *area ) )
@@ -3812,8 +4392,11 @@ namespace Game
     void showBlacksmithDialog( const std::string & title, const std::vector<std::string> & gear, const std::vector<std::string> & potions, int32_t & gold,
                                const TownArmy & army, const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52,
                                const std::function<const engine4heroes::Sprite *( int32_t )> & portrait82,
-                               const std::function<void( int32_t slot, const std::vector<std::string> & artifacts )> & buy )
+                               const std::function<void( int32_t row, int32_t slot, const std::vector<std::string> & artifacts )> & buy,
+                               const TownArmy * visitors, const std::string & shelvesName )
     {
+        const bool twoRows = visitors != nullptr;
+        const bool byKeyword = shelvesName != "generic";
         auto & display = engine4heroes::Display::instance();
         auto & events = LocalEvent::Get();
         DialogView view;
@@ -3828,15 +4411,17 @@ namespace Game
         };
         // The adventure version (FUN_00670D90) lays the one-row "Border" over the background's
         // two-row ring area and draws the rest itself; the town's hero list pieces are not used.
-        const auto own = []( const std::string & name ) {
+        // With an army at the gate the town's shop shows both rows in Army_display and no Border
+        // (FUN_0059D2C0 adds the Border only without one).
+        const auto own = [twoRows]( const std::string & name ) {
             return name.rfind( "army_display", 0 ) == 0 || name == "hero_portrait" || name == "large_portrait_frame" || name == "picture" || name == "title_banner"
-                   || name.find( "_text" ) != std::string::npos;
+                   || name.find( "_text" ) != std::string::npos || ( twoRows && name == "border" );
         };
         view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
                                view.layout.art.end() );
         const Piece * frame = findPiece( view.layout.pieces, "large_portrait_frame" );
         const std::optional<engine4heroes::Rect> picture = areaOf( "picture" );
-        const std::optional<engine4heroes::Rect> row = areaOf( "army_display_single" );
+        const std::optional<engine4heroes::Rect> row = areaOf( twoRows ? "army_display" : "army_display_single" );
         const std::optional<engine4heroes::Rect> portraitArea = areaOf( "hero_portrait" );
         const Button * purchase = view.layout.button( "purchase_button" );
         const std::optional<engine4heroes::Rect> closeArea = areaOf( "close_button" );
@@ -3848,7 +4433,7 @@ namespace Game
         // where the item's own art goes (layers.dialog.blacksmith.<keyword>: its Released /
         // Highlighted / Pressed looks, relative to that corner), "l_arrow_" / "r_arrow_" its count
         // buttons, "number_" the count and "text_" the price (FUN_00672520).
-        const std::vector<Piece> shelves = loadPieces( "layers.dialog.blacksmith.generic.h4d" );
+        const std::vector<Piece> shelves = loadPieces( "layers.dialog.blacksmith." + shelvesName + ".h4d" );
         const std::vector<Piece> leftArrow = loadPieces( "layers.dialog.blacksmith.l_arrow.h4d" );
         const std::vector<Piece> rightArrow = loadPieces( "layers.dialog.blacksmith.r_arrow.h4d" );
         const auto shelfArea = [&]( const std::string & name ) -> engine4heroes::Rect {
@@ -3878,13 +4463,15 @@ namespace Game
                 ware.art = loadPieces( "layers.dialog.blacksmith." + lowerCase( keyword ) + ".h4d" );
             if ( ware.art.empty() )
                 ware.icon = artifactIcon( artifact );
-            const std::string suffix = kind + "_" + std::to_string( index );
+            // The generic shelves name their places item_N / potion_N; a faction's (FUN_0059C2B0) after
+            // the ware's keyword ("Plate_Mail", "L_Arrow_Plate_Mail", ...).
+            const std::string suffix = byKeyword ? lowerCase( keyword ) : kind + "_" + std::to_string( index );
             ware.item = shelfArea( suffix );
             ware.left = shelfArea( "l_arrow_" + suffix );
             ware.right = shelfArea( "r_arrow_" + suffix );
             ware.number = shelfArea( "number_" + suffix );
             ware.price = shelfArea( "text_" + suffix );
-            ware.iconArea = shelfArea( "icon_" + suffix );
+            ware.iconArea = byKeyword ? ware.item : shelfArea( "icon_" + suffix );
             wares.push_back( std::move( ware ) );
         };
         for ( size_t i = 0; i < gear.size() && i < 4; ++i )
@@ -3899,23 +4486,51 @@ namespace Game
             return { ware.item.x + look->sprite.x(), ware.item.y + look->sprite.y(), look->sprite.width(), look->sprite.height() };
         };
 
-        // The ring row (one row, "left" / "middle" / "right"), centred in Army_Display_Single's height.
+        // The ring rows: one ("left" / "middle" / "right") centred in Army_Display_Single's height,
+        // or - the town's shop with an army at the gate - the garrison (style 1) at Army_display's top
+        // left and the visitors (style 2) one top piece's height (72) below, as the town panel.
         const RingArt & rings = townRingArt();
         const Piece * leftRing = rings.find( "left" );
-        const engine4heroes::Point rowOrigin{ row->x, row->y + ( leftRing != nullptr ? ( row->height - leftRing->sprite.height() ) / 2 : 0 ) };
+        const Piece * topRing = rings.find( "top_left" );
+        const std::array<const TownArmy *, 2> armies{ &army, visitors };
+        const std::array<int32_t, 2> styles{ twoRows ? 1 : 0, 2 };
+        std::array<engine4heroes::Point, 2> rowOrigins{ engine4heroes::Point{ row->x, row->y + ( leftRing != nullptr ? ( row->height - leftRing->sprite.height() ) / 2 : 0 ) },
+                                                        engine4heroes::Point{ -1000, -1000 } };
+        if ( twoRows )
+            rowOrigins = { engine4heroes::Point{ row->x, row->y }, engine4heroes::Point{ row->x, row->y + ( topRing != nullptr ? topRing->sprite.height() : 72 ) } };
         engine4heroes::Image scratch( 1, 1 );
-        const std::array<engine4heroes::Rect, 7> ringAreas = drawRingRow( scratch, 0, rowOrigin, false );
-        // Who gets what is bought (the army display's selection, +0x5C8): the first hero here.
+        std::array<std::array<engine4heroes::Rect, 7>, 2> ringAreas{};
+        for ( size_t r = 0; r < ( twoRows ? 2u : 1u ); ++r )
+            ringAreas[r] = drawRingRow( scratch, styles[r], rowOrigins[r], false );
+        // Who gets what is bought (the army display's selection, +0x5C8). The adventure shop: the
+        // first hero here. The town's (FUN_0059D2C0 -> FUN_00645960): the first stack at the gate,
+        // else the garrison's first.
+        int32_t selectedRow = -1;
         int32_t selected = -1;
-        for ( size_t i = 0; i < army.size() && selected < 0; ++i )
-            if ( army[i].hero )
-                selected = static_cast<int32_t>( i );
+        if ( twoRows ) {
+            for ( int32_t r = 1; r >= 0 && selected < 0; --r )
+                for ( size_t i = 0; i < 7 && selected < 0; ++i )
+                    if ( !( *armies[static_cast<size_t>( r )] )[i].empty() ) {
+                        selectedRow = r;
+                        selected = static_cast<int32_t>( i );
+                    }
+        }
+        else
+            for ( size_t i = 0; i < army.size() && selected < 0; ++i )
+                if ( byKeyword ? !army[i].empty() : army[i].hero ) {
+                    selectedRow = 0;
+                    selected = static_cast<int32_t>( i );
+                }
+        const auto selectedStack = [&]() -> const TownArmySlot * {
+            return selected >= 0 ? &( *armies[static_cast<size_t>( selectedRow )] )[static_cast<size_t>( selected )] : nullptr;
+        };
 
         int32_t total = 0;
-        // FUN_006740C0: Purchase only for a picked army member, something chosen, and gold enough.
-        // 🟡 Only a hero carries artifacts here, so a creature stack cannot be the buyer.
+        // FUN_006740C0: Purchase only for a picked army member, something chosen, and gold enough. A
+        // creature stack may buy too: the wares go into its pack, which it cannot use (user check of
+        // heroes4.exe, 2026-10-02).
         const auto canBuy = [&]() {
-            return selected >= 0 && army[static_cast<size_t>( selected )].hero && total > 0 && total <= gold;
+            return selectedStack() != nullptr && !selectedStack()->empty() && total > 0 && total <= gold;
         };
         const auto drawLook = [&]( const std::vector<Piece> & looks, const engine4heroes::Rect & area, const bool enabled ) {
             const bool hovered = enabled && events.isMouseCursorPosInArea( area );
@@ -3955,14 +4570,23 @@ namespace Game
                 drawCentred( std::to_string( ware.count ), ware.number, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
                 drawCentred( std::to_string( ware.cost ), ware.price, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
             }
-            drawRingRow( display, 0, rowOrigin, true, selected );
-            for ( size_t i = 0; i < army.size(); ++i )
-                if ( !army[i].empty() )
-                    drawStack( display, army[i], ringAreas[i], &portrait52 );
-            if ( portraitArea && selected >= 0 && army[static_cast<size_t>( selected )].hero && portrait82 )
-                if ( const engine4heroes::Sprite * face = portrait82( army[static_cast<size_t>( selected )].heroIndex ) )
-                    engine4heroes::Blit( *face, display, portraitArea->x + ( portraitArea->width - face->width() ) / 2,
-                                         portraitArea->y + ( portraitArea->height - face->height() ) / 2 );
+            // The visitors' row first: the garrison's rings overlap it from above (as the town panel).
+            for ( size_t r = twoRows ? 2u : 1u; r-- > 0; ) {
+                drawRingRow( display, styles[r], rowOrigins[r], true, selectedRow == static_cast<int32_t>( r ) ? selected : -1 );
+                for ( size_t i = 0; i < 7; ++i )
+                    if ( !( *armies[r] )[i].empty() )
+                        drawStack( display, ( *armies[r] )[i], ringAreas[r][i], &portrait52 );
+            }
+            // The 82 px portrait at Hero_Portrait's top left (the marker is 88x90 at 44,472): its
+            // centre is then large_portrait_frame's (128x128 at 21,449 -> 85,513). Centring it in the
+            // marker put it 3 px right and 4 px down in the ring (user report, 2026-10-02).
+            // A creature stack shows its own 82 px picture there (layers.icons.creatures.82).
+            if ( portraitArea && selectedStack() != nullptr && !selectedStack()->empty() ) {
+                const engine4heroes::Sprite * face = selectedStack()->hero ? ( portrait82 ? portrait82( selectedStack()->heroIndex ) : nullptr )
+                                                                           : creaturePicture( Town::creatureInfoById( selectedStack()->creature ), true );
+                if ( face != nullptr && !face->empty() )
+                    engine4heroes::Blit( *face, display, portraitArea->x, portraitArea->y );
+            }
             if ( frame != nullptr )
                 engine4heroes::Blit( frame->sprite, display, frame->sprite.x() + view.offsetX, frame->sprite.y() + view.offsetY );
             if ( const auto area = areaOf( "title_banner" ) )
@@ -3997,11 +4621,13 @@ namespace Game
                     changed = true;
                 }
             }
-            for ( size_t i = 0; i < ringAreas.size(); ++i )
-                if ( !army[i].empty() && events.MouseClickLeft( ringAreas[i] ) ) {
-                    selected = static_cast<int32_t>( i );
-                    changed = true;
-                }
+            for ( size_t r = 0; r < ( twoRows ? 2u : 1u ); ++r )
+                for ( size_t i = 0; i < 7; ++i )
+                    if ( !( *armies[r] )[i].empty() && events.MouseClickLeft( ringAreas[r][i] ) ) {
+                        selectedRow = static_cast<int32_t>( r );
+                        selected = static_cast<int32_t>( i );
+                        changed = true;
+                    }
             // FUN_00673DC0: every chosen ware, count times, to the picked army member; the counts
             // back to 0, the total paid in gold.
             if ( ( clickSound( events, purchaseArea ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) && canBuy() ) {
@@ -4014,7 +4640,7 @@ namespace Game
                 gold -= total;
                 total = 0;
                 if ( buy )
-                    buy( selected, bought );
+                    buy( selectedRow, selected, bought );
                 changed = true;
             }
             engine4heroes::Rect hover{ -1, -1, 0, 0 };
@@ -4184,7 +4810,13 @@ namespace Game
             engine4heroes::Copy( under, display );
             drawPiece( "background" );
             const std::string hero = currentHero( selected );
-            drawPortrait( hero, 82, areaOf( "selected_portrait" ) );
+            // The 82 px portrait at the "selected_portrait" marker's top left (the marker is only
+            // 72x73): that puts its centre on selected_ring's (587,138 at 1x), as heroes4.exe shows it.
+            // Centring it in the marker left it 5 px left and 4 px up in the ring (user report, 2026-10-02).
+            {
+                const engine4heroes::Rect marker = areaOf( "selected_portrait" );
+                drawPortrait( hero, 82, { marker.x, marker.y, 82, 82 } );
+            }
             drawScrollbar();
             const uint8_t gender = state[selected].gender;
             drawCheckbox( maleBox, gender == 1, !heroesOf( selected, 1 ).empty() );

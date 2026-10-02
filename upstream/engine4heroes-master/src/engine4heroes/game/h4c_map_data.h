@@ -265,6 +265,14 @@ namespace H4Map
         // In play: a building was bought here today (one a day), and each dwelling's creatures
         // ready to recruit in 1/700ths of a creature (t_town +0x120 / +0x130, TOWN_SCREEN.md 4e).
         bool townBuiltToday{ false };
+        // The days until its tavern sells another hero (t_town +0x18C): 7 after a hire, one less
+        // each day (FUN_00899D50); a hero can be bought at 0.
+        int32_t townTavernDays{ 0 };
+        // The treasury's last payout in 1/256ths of a gold (t_town +0x128): its click shows >> 8.
+        int32_t townTreasuryPayout{ 0 };
+        // The four courses of its Seminary / University (t_town +0x17C, FUN_0089B8F0), skill ids; empty
+        // until rolled.
+        std::vector<int32_t> townCourses;
         std::array<int32_t, 8> townPopulation{};
         // The town's garrison (t_town +0x54, TOWN_SCREEN.md 4h): seven (creature id, count) slots,
         // id -1 when empty. Filled from `guards` at set-up; recruits land here. A slot whose id is
@@ -272,6 +280,8 @@ namespace H4Map
         // any number of heroes fit. A hero is off the map (level -1) while it is in there.
         std::array<std::pair<int32_t, int32_t>, 7> townGarrison{ { { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 } } };
         static constexpr int32_t TOWN_GARRISON_HERO = -2;
+        // Each garrison creature stack's pack: artifacts it bought in the town's equipment shop.
+        std::array<std::vector<std::string>, 7> townGarrisonArtifacts{};
 
         // H4LinkageObject, carried by the random placeholders: what the roll is tied to. Either
         // "player" with `linkPlayer` set, "town" with `linkTown` naming another town, or empty.

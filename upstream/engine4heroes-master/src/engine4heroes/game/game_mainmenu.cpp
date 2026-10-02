@@ -592,24 +592,30 @@ namespace
         engine4heroes::Blit( bottomRight, output, area.x + area.width - fromRight( bottomRight ), area.y + area.height - fromBottom( bottomRight ) );
     }
 
-    // heroes4.exe's text layout for dialogs (FUN_0071C100 wraps greedily at a width).
+    // heroes4.exe's text layout for dialogs (FUN_0071C100 wraps greedily at a width). A line break
+    // starts a new line (the town's growth popup puts one source of growth on each).
     std::vector<std::string> wrapWords( const std::string & text, const engine4heroes::FontType font, const int32_t width )
     {
         std::vector<std::string> lines;
-        std::istringstream words( text );
-        std::string word;
-        std::string line;
-        while ( words >> word ) {
-            const std::string candidate = line.empty() ? word : line + " " + word;
-            if ( !line.empty() && engine4heroes::Text{ candidate, font }.width() > width ) {
-                lines.push_back( line );
-                line = word;
+        std::istringstream paragraphs( text );
+        std::string paragraph;
+        while ( std::getline( paragraphs, paragraph ) ) {
+            std::istringstream words( paragraph );
+            std::string word;
+            std::string line;
+            while ( words >> word ) {
+                const std::string candidate = line.empty() ? word : line + " " + word;
+                if ( !line.empty() && engine4heroes::Text{ candidate, font }.width() > width ) {
+                    lines.push_back( line );
+                    line = word;
+                }
+                else
+                    line = candidate;
             }
-            else
-                line = candidate;
-        }
-        if ( !line.empty() )
             lines.push_back( line );
+        }
+        while ( !lines.empty() && lines.back().empty() )
+            lines.pop_back();
         return lines;
     }
 
@@ -653,7 +659,8 @@ namespace
     // alone; returns whether Okay was chosen.
     bool showMaterialsDialog( const std::string & titleText, const std::string & message, const std::vector<std::pair<int32_t, int32_t>> & materials,
                               const std::vector<std::string> & artifacts, const bool preview, const std::function<void()> & updateBackground,
-                              const bool question = false, const std::vector<Game::AdventureStat> & stats = {} )
+                              const bool question = false, const std::vector<Game::AdventureStat> & stats = {},
+                              const std::vector<Game::MessagePicture> & pictures = {} )
     {
         auto & display = engine4heroes::Display::instance();
         auto & eventHandler = LocalEvent::Get();
@@ -679,6 +686,8 @@ namespace
             std::string caption;
             int32_t captionWidth{};
             std::vector<std::string> captionLines;
+            // A picture built of several images instead of `icon` (MessagePicture).
+            std::vector<std::pair<const engine4heroes::Sprite *, engine4heroes::Point>> layers;
         };
         std::vector<Item> items;
         for ( const auto & [material, amount] : materials ) {
@@ -696,6 +705,8 @@ namespace
         for ( const Game::AdventureStat & stat : stats )
             items.push_back( { stat.iconSet.empty() ? findStatIcon( stat.icon ) : findNamedIcon( stat.iconSet, stat.icon ), 44, 44,
                                !stat.label.empty() ? stat.label : ( stat.amount >= 0 ? "+" : "" ) + std::to_string( stat.amount ) + " " + stat.caption } );
+        for ( const Game::MessagePicture & picture : pictures )
+            items.push_back( { {}, picture.width, picture.height, picture.caption, 0, {}, picture.layers } );
         int32_t cellWidth = 0;
         int32_t iconRowHeight = 0;
         int32_t captionRowHeight = 0;
@@ -774,6 +785,9 @@ namespace
                     const int32_t iconY = dialogY + iconsY + iconRowHeight - item.height;
                     engine4heroes::Blit( item.icon, display, iconX + item.icon.x(), iconY + item.icon.y() );
                 }
+                for ( const auto & [image, at] : item.layers )
+                    if ( image != nullptr )
+                        engine4heroes::Blit( *image, display, cellX + ( cellWidth - item.width ) / 2 + at.x, dialogY + iconsY + iconRowHeight - item.height + at.y );
                 drawLines( item.captionLines, cellX + ( cellWidth - item.captionWidth ) / 2, dialogY + captionsY, item.captionWidth );
                 cellX += cellWidth + gap;
             }
@@ -3065,6 +3079,12 @@ namespace Game
                                    const std::function<void()> & updateBackground )
     {
         showMaterialsDialog( title, message, {}, {}, false, updateBackground, false, stats );
+    }
+
+    void showAdventurePictureMessage( const std::string & title, const std::string & message, const std::vector<MessagePicture> & pictures,
+                                      const std::function<void()> & updateBackground )
+    {
+        showMaterialsDialog( title, message, {}, {}, false, updateBackground, false, {}, pictures );
     }
 
     bool askAdventureStatQuestion( const std::string & title, const std::string & message, const std::vector<AdventureStat> & stats,
