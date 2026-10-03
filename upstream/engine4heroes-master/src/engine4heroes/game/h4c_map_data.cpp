@@ -761,9 +761,13 @@ namespace
     void skipCastleObject( ROStreamBuf & in, uint8_t * owner, H4Map::PlacedObject * out )
     {
         in.get(); // start spells (must-have) count
-        in.skip( 24 );
+        std::vector<uint8_t> must = in.getRaw( 24 );
         in.get(); // start spells (may-have) count
-        in.skip( 24 );
+        std::vector<uint8_t> may = in.getRaw( 24 );
+        if ( out != nullptr ) {
+            out->townSpellsMust = std::move( must );
+            out->townSpellsMay = std::move( may );
+        }
         skipCastleInfo( in, owner, out );
     }
 
@@ -971,12 +975,14 @@ namespace
         in.skip( 5 );
     }
 
-    void skipSpellRestrictions( ROStreamBuf & in )
+    // The scenario's spells (H4SpellsParser): with custom settings a count and a bit per spell (set:
+    // the spell may be used); `allowed` stays empty without.
+    void readSpellRestrictions( ROStreamBuf & in, std::vector<uint8_t> & allowed )
     {
         if ( in.get() != 1 )
             return;
         const uint16_t numSpells = readU16( in );
-        in.skip( ( numSpells + 7 ) / 8 );
+        allowed = in.getRaw( ( numSpells + 7 ) / 8 );
     }
 
     void skipCarryover( ROStreamBuf & in )
@@ -2872,9 +2878,9 @@ namespace H4Map
         skipSkillRestrictions( in );
         if ( parseTrace() )
             std::cerr << "skipSkillRestrictions done, left " << in.size() << std::endl;
-        skipSpellRestrictions( in );
+        readSpellRestrictions( in, result.allowedSpells );
         if ( parseTrace() )
-            std::cerr << "skipSpellRestrictions done, left " << in.size() << std::endl;
+            std::cerr << "readSpellRestrictions done, left " << in.size() << std::endl;
         skipCarryover( in );
         if ( parseTrace() )
             std::cerr << "skipCarryover done, left " << in.size() << std::endl;

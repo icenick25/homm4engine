@@ -42,6 +42,7 @@
 #include "game_assets.h"
 #include "game_mainmenu.h"
 #include "game_scrollmenu.h"
+#include "game_spells.h"
 #include "game_town.h"
 #include "h4c_map_data.h"
 #include "h4d_file.h"
@@ -467,9 +468,10 @@ namespace
                 }
                 pieces.push_back( std::move( piece ) );
             }
-            // Only the book's empty pages and its buttons for now: the rest are spell slots.
+            // The book's pages and its close button; runMageGuild draws the spreads (the titles, the page
+            // arrows, the spell slots).
             for ( Piece & piece : book ) {
-                if ( piece.name != "book_pages" && piece.name.find( "button" ) == std::string::npos && piece.name.find( "page" ) == std::string::npos )
+                if ( piece.name != "book_pages" && piece.name != "close_button" )
                     continue;
                 piece.sprite.setPosition( piece.sprite.x() + bookX, piece.sprite.y() + bookY );
                 pieces.push_back( std::move( piece ) );
@@ -904,6 +906,347 @@ namespace
         const engine4heroes::Text label{ text, { size, color } };
         const int32_t height = label.height( area.width );
         label.draw( area.x, area.y + ( area.height - height ) / 2, area.width, output );
+    }
+
+    // The mage guild (t_mage_guild_window, FUN_0075F7C0; TOWN_SCREEN.md "The mage guild's spells"):
+    // the book in the faction's frame (none under 1024 wide), two spreads - levels 1 and 2, then 3, 4
+    // and 5 - each level's title over its background, and every spell the guild shows
+    // (Game::Town::guildSpells) in the level's next slot: the town's school first, then the first
+    // library's, then the second's (FUN_007628B0). A click on the page corner (the Next_Page /
+    // Previous_Page markers) turns the spread; the close button,
+    // Escape or a right click close it.
+    void runMageGuild( const std::string & faction, const H4Map::PlacedObject & town, const Game::TownContext * context, engine4heroes::Image * renderTo = nullptr,
+                       const int32_t renderSpread = 0 )
+    {
+        auto & display = engine4heroes::Display::instance();
+        engine4heroes::Image & target = renderTo != nullptr ? *renderTo : display;
+        DialogView view;
+        if ( !prepareDialog( view, faction, "mage_guild", target.width(), target.height() ) )
+            return;
+        const std::vector<Piece> book = loadPieces( "layers.dialog.mage_guild.book.h4d" );
+        const Piece * placed = view.layout.find( "book_pages" );
+        const Piece * pages = findPiece( book, "book_pages" );
+        if ( placed == nullptr || pages == nullptr )
+            return;
+        const int32_t bookX = placed->sprite.x() - pages->sprite.x();
+        const int32_t bookY = placed->sprite.y() - pages->sprite.y();
+        const auto bookRect = [bookX, bookY]( const Piece & piece ) {
+            return engine4heroes::Rect{ piece.sprite.x() + bookX, piece.sprite.y() + bookY, piece.sprite.width(), piece.sprite.height() };
+        };
+        const auto blitBook = [&]( const Piece * piece, const int32_t dx = 0, const int32_t dy = 0 ) {
+            if ( piece != nullptr && !piece->sprite.empty() )
+                engine4heroes::Blit( piece->sprite, target, piece->sprite.x() + bookX + dx, piece->sprite.y() + bookY + dy );
+        };
+
+        // A slot's art (icons.spell_frames: the school's 60x60 frame, the icon 4,4 inside it) and the
+        // school's 52 px icons by lower-cased spell name.
+        static const std::vector<Piece> frames = loadPieces( "layers.icons.spell_frames.h4d" );
+        static constexpr std::array<const char *, 5> schoolNames{ "life", "order", "death", "chaos", "nature" };
+        static std::array<std::vector<Piece>, 5> icons;
+        const Piece * iconMarker = findPiece( frames, "icon" );
+        const auto iconOf = [&]( const Game::Spells::Info & info ) -> const engine4heroes::Sprite * {
+            if ( info.school < 0 || info.school >= 5 )
+                return nullptr;
+            std::vector<Piece> & set = icons[static_cast<size_t>( info.school )];
+            if ( set.empty() )
+                set = loadPieces( Game::Spells::iconResource( info.school, 52 ) );
+            for ( const std::string & name : { lowerCase( info.name ), lowerCase( info.shortName ), lowerCase( info.keyword ) } )
+                if ( const Piece * piece = findPiece( set, name ); piece != nullptr && !piece->sprite.empty() )
+                    return &piece->sprite;
+            return nullptr;
+        };
+
+        // Each shown spell's slot: level_L_frame_N, N counted from the group's first slot - the town's
+        // school has 3/3/2/2/1 a level, each library school 2/2/2/1/1 (Game::Town::rollGuildSpells).
+        struct Slot
+        {
+            int32_t spell{ -1 };
+            int32_t level{ 0 };
+            const Piece * frame{ nullptr };
+        };
+        static constexpr std::array<int32_t, 5> ownSlots{ 3, 3, 2, 2, 1 };
+        static constexpr std::array<int32_t, 5> librarySlots{ 2, 2, 2, 1, 1 };
+        std::vector<Slot> slots;
+        {
+            std::array<std::array<int32_t, 3>, 5> used{};
+            for ( const Game::Town::GuildSpell & shown : Game::Town::guildSpells( town ) ) {
+                const size_t level = static_cast<size_t>( shown.level - 1 );
+                const int32_t first = shown.group == 0 ? 0 : shown.group == 1 ? ownSlots[level] : ownSlots[level] + librarySlots[level];
+                const int32_t number = first + used[level][static_cast<size_t>( shown.group )]++ + 1;
+                const Piece * frame = findPiece( book, "level_" + std::to_string( shown.level ) + "_frame_" + std::to_string( number ) );
+                if ( frame != nullptr )
+                    slots.push_back( { shown.spell, shown.level, frame } );
+            }
+        }
+        // The slot template: spell_background and the name's box, placed against level_1_frame_1.
+        const Piece * templateFrame = findPiece( book, "level_1_frame_1" );
+        const Piece * slotBackground = findPiece( book, "spell_background" );
+        const Piece * nameBox = findPiece( book, "level_1_name_1" );
+
+        std::string titleText = Game::Town::stringsText( "level_x_spells.mage_guild" );
+        if ( titleText.empty() )
+            titleText = "Level %level Spells";
+        const auto levelTitle = [&titleText]( const int32_t level ) {
+            std::string text = titleText;
+            const std::string key = "%level";
+            for ( size_t at = text.find( key ); at != std::string::npos; at = text.find( key, at ) )
+                text.replace( at, key.size(), std::to_string( level ) );
+            return text;
+        };
+
+        int32_t spread = renderSpread; // 0: levels 1-2, 1: levels 3-5
+        const Piece * nextPage = findPiece( book, "next_page" );
+        const Piece * previousPage = findPiece( book, "previous_page" );
+
+        // A spell's page (FUN_00763BC0): `shown` is the spell's index in `slots`, -1 on the spreads.
+        // (renderSpread 2: a render of the first spell's page.)
+        int32_t shown = renderTo != nullptr && renderSpread >= 2 && !slots.empty() ? 0 : -1;
+        if ( shown >= 0 )
+            spread = 0;
+        struct BookButton
+        {
+            const Piece * marker{ nullptr };
+            std::vector<Piece> looks;
+        };
+        const BookButton lastSpell{ findPiece( book, "last_spell_button" ), loadPieces( "layers.button.mage_guild.last_spell.h4d" ) };
+        const BookButton nextSpell{ findPiece( book, "next_spell_button" ), loadPieces( "layers.button.mage_guild.next_spell.h4d" ) };
+        const BookButton indexButton{ findPiece( book, "index_button" ), loadPieces( "layers.button.spellbook.index.h4d" ) };
+        const BookButton lastHero{ findPiece( book, "last_hero_button" ), loadPieces( "layers.button.spellbook.last_hero.h4d" ) };
+        const BookButton nextHero{ findPiece( book, "next_hero_button" ), loadPieces( "layers.button.spellbook.next_hero.h4d" ) };
+        // The right page (FUN_00764270): the heroes here who know the shown spell (TownContext::spellKnowers),
+        // five rows from `firstKnower`, each made of icons.spellbook_frames' row - Hero_Frame, the 52 px
+        // portrait at hero_portrait, the line in hero_text - placed at the book's hero_frame_N.
+        static const std::vector<Piece> rowArt = loadPieces( "layers.icons.spellbook_frames.h4d" );
+        std::vector<std::pair<int32_t, std::string>> knowers;
+        int32_t firstKnower = 0;
+        const std::string heroListTitle = Game::Town::stringsText( "hero_list.mage_guild" );
+        const std::string noKnowledge = Game::Town::stringsText( "no_knowledge.mage_guild" );
+        // The 180 px icons by school, and the one shown faded as on a t_blended_bitmap_window at blend
+        // level 4 of 15 (FUN_0059EE20): its alpha x 4/16. 🟡 The blend is taken to be plain alpha.
+        static std::array<std::vector<Piece>, 5> largeIcons;
+        const auto fadedIcon = [&]( const Game::Spells::Info & info ) {
+            engine4heroes::Sprite faded;
+            if ( info.school < 0 || info.school >= 5 )
+                return faded;
+            std::vector<Piece> & set = largeIcons[static_cast<size_t>( info.school )];
+            if ( set.empty() )
+                set = loadPieces( Game::Spells::iconResource( info.school, 180 ) );
+            for ( const std::string & name : { lowerCase( info.name ), lowerCase( info.shortName ), lowerCase( info.keyword ) } )
+                if ( const Piece * piece = findPiece( set, name ); piece != nullptr && !piece->sprite.empty() ) {
+                    faded = piece->sprite;
+                    uint32_t * pixel = faded.image();
+                    for ( size_t i = 0; i < static_cast<size_t>( faded.width() ) * static_cast<size_t>( faded.height() ); ++i )
+                        pixel[i] = ( pixel[i] & 0x00FFFFFFu ) | ( ( ( pixel[i] >> 24 ) * 4 / 16 ) << 24 );
+                    break;
+                }
+            return faded;
+        };
+        engine4heroes::Sprite shownIcon;
+        const std::string costLabel = []() {
+            const std::string label = Game::Town::stringsText( "Cost.mage_guild" );
+            return label.empty() ? std::string( "Cost" ) : label;
+        }();
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( target, under );
+        auto & events = LocalEvent::Get();
+        const auto buttonArea = [&]( const BookButton & button ) { return button.marker != nullptr ? bookRect( *button.marker ) : engine4heroes::Rect{ 0, 0, 0, 0 }; };
+        // A page button: its look (pressed, highlighted or released) centred on the book's marker.
+        const auto drawBookButton = [&]( const BookButton & button ) {
+            if ( button.marker == nullptr )
+                return;
+            const engine4heroes::Rect area = buttonArea( button );
+            const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( area );
+            const bool hovered = events.isMouseCursorPosInArea( area );
+            const Piece * look = findPiece( button.looks, pressed ? "pressed" : hovered ? "highlighted" : "released" );
+            if ( look == nullptr )
+                look = findPiece( button.looks, "released" );
+            if ( look != nullptr )
+                engine4heroes::Blit( look->sprite, target, area.x + ( area.width - look->sprite.width() ) / 2, area.y + ( area.height - look->sprite.height() ) / 2 );
+        };
+        // The left page of a spell's page: its name, its framed icon, the large icon faded behind the
+        // help text with the cost, and the flavor text under it when it still starts inside the box.
+        const auto drawSpellPage = [&]() {
+            const Slot & slot = slots[static_cast<size_t>( shown )];
+            const Game::Spells::Info & info = Game::Spells::info( slot.spell );
+            blitBook( findPiece( book, "spell_name_background" ) );
+            if ( const Piece * box = findPiece( book, "spell_name" ) )
+                drawCentred( info.name, bookRect( *box ), engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, target );
+            if ( const Piece * frameBox = findPiece( book, "spell_frame" ) ) {
+                const engine4heroes::Rect at = bookRect( *frameBox );
+                if ( info.school >= 0 && info.school < 5 )
+                    if ( const Piece * frame = findPiece( frames, schoolNames[static_cast<size_t>( info.school )] ) )
+                        engine4heroes::Blit( frame->sprite, target, at.x, at.y );
+                if ( const engine4heroes::Sprite * icon = iconOf( info ) )
+                    engine4heroes::Blit( *icon, target, at.x + ( iconMarker != nullptr ? iconMarker->sprite.x() : 4 ), at.y + ( iconMarker != nullptr ? iconMarker->sprite.y() : 4 ) );
+            }
+            if ( const Piece * silhouette = findPiece( book, "icon_silhouette" ); silhouette != nullptr && !shownIcon.empty() ) {
+                const engine4heroes::Rect at = bookRect( *silhouette );
+                engine4heroes::Blit( shownIcon, target, at.x, at.y );
+            }
+            if ( const Piece * description = findPiece( book, "description_text" ) ) {
+                const engine4heroes::Rect box = bookRect( *description );
+                const engine4heroes::Text help{ info.helpText + "\n\n" + costLabel + ": " + std::to_string( info.cost ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
+                const int32_t height = std::min( help.height( box.width ), box.height );
+                help.draw( box.x, box.y, box.width, target );
+                const int32_t flavorTop = box.y + height + 0x14;
+                if ( !info.flavorText.empty() && flavorTop <= box.y + box.height ) {
+                    const engine4heroes::Text flavor{ info.flavorText, { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
+                    flavor.draw( box.x, flavorTop, box.width, target );
+                }
+            }
+            if ( shown > 0 )
+                drawBookButton( lastSpell );
+            if ( shown + 1 < static_cast<int32_t>( slots.size() ) )
+                drawBookButton( nextSpell );
+            drawBookButton( indexButton );
+
+            // The right page: the title, then the rows.
+            blitBook( findPiece( book, "hero_list_background" ) );
+            if ( const Piece * title = findPiece( book, "hero_list" ); title != nullptr && !heroListTitle.empty() )
+                drawCentred( heroListTitle, bookRect( *title ), engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, target );
+            const Piece * rowMarker = findPiece( rowArt, "hero_frame_1" );
+            const Piece * rowFrame = findPiece( rowArt, "hero_frame" );
+            const Piece * rowPortrait = findPiece( rowArt, "hero_portrait" );
+            const Piece * rowText = findPiece( rowArt, "hero_text" );
+            const auto rowOrigin = [&]( const int32_t row ) -> std::optional<engine4heroes::Point> {
+                const Piece * place = findPiece( book, "hero_frame_" + std::to_string( row + 1 ) );
+                if ( place == nullptr )
+                    return std::nullopt;
+                const engine4heroes::Rect at = bookRect( *place );
+                return engine4heroes::Point{ at.x - ( rowMarker != nullptr ? rowMarker->sprite.x() : 0 ), at.y - ( rowMarker != nullptr ? rowMarker->sprite.y() : 0 ) };
+            };
+            const auto rowTextBox = [&]( const engine4heroes::Point & origin ) {
+                return rowText != nullptr ? engine4heroes::Rect{ origin.x + rowText->sprite.x(), origin.y + rowText->sprite.y(), rowText->sprite.width(), rowText->sprite.height() }
+                                          : engine4heroes::Rect{ origin.x + 83, origin.y + 4, 204, 67 };
+            };
+            if ( knowers.empty() ) {
+                // Nobody here knows it: no_knowledge.mage_guild. 🟡 Drawn in the first row's text box.
+                if ( const std::optional<engine4heroes::Point> origin = rowOrigin( 0 ) ) {
+                    std::string text = noKnowledge.empty() ? std::string( "No one here knows %spell_name." ) : noKnowledge;
+                    for ( size_t at = text.find( "%spell_name" ); at != std::string::npos; at = text.find( "%spell_name" ) )
+                        text.replace( at, std::string( "%spell_name" ).size(), info.name );
+                    drawCentred( text, rowTextBox( *origin ), engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, target );
+                }
+            }
+            for ( int32_t row = 0; row < 5 && firstKnower + row < static_cast<int32_t>( knowers.size() ); ++row ) {
+                const std::optional<engine4heroes::Point> origin = rowOrigin( row );
+                if ( !origin )
+                    break;
+                const auto & [hero, line] = knowers[static_cast<size_t>( firstKnower + row )];
+                if ( rowFrame != nullptr )
+                    engine4heroes::Blit( rowFrame->sprite, target, origin->x + rowFrame->sprite.x(), origin->y + rowFrame->sprite.y() );
+                if ( context != nullptr && context->heroPortrait )
+                    if ( const engine4heroes::Sprite * portrait = context->heroPortrait( hero ); portrait != nullptr && !portrait->empty() )
+                        engine4heroes::Blit( *portrait, target, origin->x + ( rowPortrait != nullptr ? rowPortrait->sprite.x() : 13 ),
+                                             origin->y + ( rowPortrait != nullptr ? rowPortrait->sprite.y() : 12 ) );
+                drawCentred( line, rowTextBox( *origin ), engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, target );
+            }
+            if ( firstKnower > 0 )
+                drawBookButton( lastHero );
+            if ( firstKnower + 5 < static_cast<int32_t>( knowers.size() ) )
+                drawBookButton( nextHero );
+        };
+        const auto showSpell = [&]( const int32_t index ) {
+            shown = index;
+            shownIcon = index >= 0 ? fadedIcon( Game::Spells::info( slots[static_cast<size_t>( index )].spell ) ) : engine4heroes::Sprite{};
+            firstKnower = 0;
+            knowers.clear();
+            if ( index >= 0 && context != nullptr && context->spellKnowers )
+                knowers = context->spellKnowers( slots[static_cast<size_t>( index )].spell );
+        };
+        if ( shown >= 0 )
+            showSpell( shown );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, target );
+            drawLayout( view.layout, target, view.offsetX, view.offsetY, &events );
+            if ( shown >= 0 ) {
+                drawSpellPage();
+                if ( renderTo == nullptr )
+                    display.render();
+                return;
+            }
+            // The level titles; 3 and 4 use 1's and 2's background, moved to their own title box.
+            static constexpr std::array<std::pair<int32_t, int32_t>, 5> titles{ { { 1, 1 }, { 2, 2 }, { 3, 1 }, { 4, 2 }, { 5, 5 } } };
+            for ( const auto & [level, background] : titles ) {
+                if ( ( level <= 2 ) != ( spread == 0 ) )
+                    continue;
+                const Piece * back = findPiece( book, "level_" + std::to_string( background ) + "_spells_background" );
+                const Piece * box = findPiece( book, "level_" + std::to_string( level ) + "_spells" );
+                const Piece * home = findPiece( book, "level_" + std::to_string( background ) + "_spells" );
+                if ( back != nullptr && box != nullptr && home != nullptr )
+                    blitBook( back, box->sprite.x() - home->sprite.x(), box->sprite.y() - home->sprite.y() );
+                if ( box != nullptr )
+                    drawCentred( levelTitle( level ), bookRect( *box ), engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, target );
+            }
+            for ( const Slot & slot : slots ) {
+                if ( ( slot.level <= 2 ) != ( spread == 0 ) )
+                    continue;
+                const Game::Spells::Info & info = Game::Spells::info( slot.spell );
+                const int32_t dx = templateFrame != nullptr ? slot.frame->sprite.x() - templateFrame->sprite.x() : 0;
+                const int32_t dy = templateFrame != nullptr ? slot.frame->sprite.y() - templateFrame->sprite.y() : 0;
+                blitBook( slotBackground, dx, dy );
+                const engine4heroes::Rect at = bookRect( *slot.frame );
+                if ( info.school >= 0 && info.school < 5 )
+                    if ( const Piece * frame = findPiece( frames, schoolNames[static_cast<size_t>( info.school )] ) )
+                        engine4heroes::Blit( frame->sprite, target, at.x, at.y );
+                if ( const engine4heroes::Sprite * icon = iconOf( info ) )
+                    engine4heroes::Blit( *icon, target, at.x + ( iconMarker != nullptr ? iconMarker->sprite.x() : 4 ), at.y + ( iconMarker != nullptr ? iconMarker->sprite.y() : 4 ) );
+                if ( nameBox != nullptr ) {
+                    engine4heroes::Rect box = bookRect( *nameBox );
+                    box.x += dx;
+                    box.y += dy;
+                    drawCentred( info.name, box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, target );
+                }
+            }
+            if ( renderTo == nullptr )
+                display.render();
+        };
+        redraw();
+        if ( renderTo != nullptr )
+            return;
+
+        const auto areaOf = [&view]( const engine4heroes::Rect & r ) {
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
+                break;
+            bool done = false;
+            for ( const Button & b : view.layout.buttons )
+                if ( clickSound( events, areaOf( b.area ) ) && closes( b.name ) )
+                    done = true;
+            if ( done )
+                break;
+            if ( shown >= 0 ) {
+                if ( shown > 0 && clickSound( events, buttonArea( lastSpell ) ) )
+                    showSpell( shown - 1 );
+                else if ( shown + 1 < static_cast<int32_t>( slots.size() ) && clickSound( events, buttonArea( nextSpell ) ) )
+                    showSpell( shown + 1 );
+                else if ( firstKnower > 0 && clickSound( events, buttonArea( lastHero ) ) )
+                    --firstKnower;
+                else if ( firstKnower + 5 < static_cast<int32_t>( knowers.size() ) && clickSound( events, buttonArea( nextHero ) ) )
+                    ++firstKnower;
+                else if ( clickSound( events, buttonArea( indexButton ) ) ) {
+                    // Back to the spread the spell is on.
+                    spread = slots[static_cast<size_t>( shown )].level <= 2 ? 0 : 1;
+                    showSpell( -1 );
+                }
+                redraw();
+                continue;
+            }
+            const Piece * arrow = spread == 0 ? nextPage : previousPage;
+            if ( arrow != nullptr && clickSound( events, bookRect( *arrow ) ) )
+                spread = 1 - spread;
+            for ( size_t i = 0; i < slots.size(); ++i )
+                if ( ( slots[i].level <= 2 ) == ( spread == 0 ) && clickSound( events, bookRect( *slots[i].frame ) ) ) {
+                    showSpell( static_cast<int32_t>( i ) );
+                    break;
+                }
+            redraw();
+        }
+        engine4heroes::Copy( under, target );
+        display.render();
     }
 
     // An amount as the town dialogs write it: thousands split by commas ("15,000").
@@ -2888,6 +3231,28 @@ namespace Game
 
     bool renderTownDialog( engine4heroes::Image & output, const std::string & faction, const std::string & action )
     {
+        if ( action == "learn_spells" || action == "learn_spells_2" || action == "learn_spells_page" ) {
+            // The faction's town with every building (guild 5, both libraries), its guild rolled as at
+            // game start; learn_spells_2 shows the second spread (levels 3-5), learn_spells_page the first
+            // spell's page.
+            H4Map::MapData map;
+            map.gameSeed = 7;
+            H4Map::PlacedObject town;
+            town.name = std::string( "castle." ) + townName( faction );
+            town.owner = 0;
+            town.townCustomBuildings = true;
+            town.townBuilt = sampleTownBuildings( faction, "all" );
+            map.objects.push_back( town );
+            Town::initializeTowns( map );
+            // The page's hero list with two sample lines (no portraits).
+            TownContext sample;
+            sample.spellKnowers = []( const int32_t spell ) {
+                const std::string name = Game::Spells::info( spell ).name;
+                return std::vector<std::pair<int32_t, std::string>>{ { -1, "Sample Hero knows " + name + "." }, { -1, "Another Hero knows " + name + "." } };
+            };
+            runMageGuild( faction, map.objects.front(), &sample, &output, action == "learn_spells_2" ? 1 : action == "learn_spells_page" ? 2 : 0 );
+            return true;
+        }
         if ( action == "purchase_building" ) {
             renderBuyBuildingDialog( output, faction, sampleTownBuildings( faction, "start" ), { 20000, 30, 30, 10, 10, 10, 10 } );
             return true;
@@ -3415,6 +3780,15 @@ namespace Game
             }
             if ( std::string( actionId ) == "purchase_building" ) {
                 purchaseBuilding();
+                return;
+            }
+            if ( std::string( actionId ) == "learn_spells" ) {
+                // 0x008B7DD0: the guild's window, or without a guild no_mage_guild.misc.
+                if ( context.town == nullptr || Game::Town::guildLevel( *context.town ) == 0 )
+                    Game::showInformationMessage( Town::stringsText( "no_mage_guild.misc" ) );
+                else
+                    runMageGuild( faction, *context.town, &context );
+                redraw();
                 return;
             }
             if ( std::string( actionId ) == "marketplace" && purchase.materials != nullptr ) {

@@ -24,11 +24,14 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <bitset>
+#include <limits>
 #include <optional>
 #include <map>
 
 #include "adv_actor_model.h"
 #include "game_assets.h"
+#include "game_spells.h"
 #include "game_townscreen.h"
 
 namespace
@@ -637,6 +640,147 @@ namespace Game::Town
         uint32_t lcg = map.gameSeed ^ 0x746F776Eu; // "town": a sequence of its own
         for ( H4Map::PlacedObject & town : map.objects )
             initializeTown( town, lcg );
+        rollGuildSpells( map );
+    }
+
+    int32_t librarySchool( const int32_t faction, const int32_t which )
+    {
+        // 0x00995D38: (library 1, library 2) by alignment; 6 = none.
+        static constexpr std::array<std::array<int32_t, 2>, 5> schools{ { { 4, 1 }, { 0, 2 }, { 1, 3 }, { 2, 4 }, { 3, 0 } } };
+        if ( faction < 0 || faction >= static_cast<int32_t>( schools.size() ) || which < 0 || which > 1 )
+            return -1;
+        return schools[static_cast<size_t>( faction )][static_cast<size_t>( which )];
+    }
+
+    void rollGuildSpells( H4Map::MapData & map )
+    {
+        using Set = std::bitset<Spells::COUNT>;
+        // How many towns' lists hold each spell (game +0x6C4): a town's random picks go to the least held.
+        std::array<int32_t, Spells::COUNT> held{};
+        for ( const H4Map::PlacedObject & town : map.objects )
+            if ( town.townGuildRolled )
+                for ( const int32_t spell : town.townGuildSpells )
+                    if ( spell >= 0 && spell < Spells::COUNT )
+                        ++held[static_cast<size_t>( spell )];
+        // 🟡 The game LCG's own state is not modelled: a sequence of the game seed's.
+        uint32_t lcg = map.gameSeed ^ 0x6775696Cu; // "guil"
+        // 0x009951CC: spells a level, [level] for the town's own school, [level + 5] for a neighbour's.
+        static constexpr std::array<int32_t, 11> perLevel{ 0, 3, 3, 2, 2, 1, 2, 2, 2, 1, 1 };
+        for ( H4Map::PlacedObject & town : map.objects ) {
+            if ( !town.townReady || town.townGuildRolled )
+                continue;
+            town.townGuildRolled = true;
+            town.townGuildSpells.clear();
+            const int32_t faction = factionIndex( Game::townFaction( town.name ) );
+            if ( !validFaction( faction ) || faction == 5 )
+                continue; // Might has no guild
+            Set chosen;
+            const auto add = [&]( const int32_t spell ) {
+                town.townGuildSpells.push_back( spell );
+                chosen.set( static_cast<size_t>( spell ) );
+                ++held[static_cast<size_t>( spell )];
+            };
+            // FUN_0089B490 / FUN_004E5E20: a uniform pick (rand() % count) among `candidates`, first
+            // narrowed to those the fewest towns hold when `leastHeld`.
+            const auto pick = [&]( Set candidates, const bool leastHeld ) {
+                if ( leastHeld ) {
+                    int32_t fewest = std::numeric_limits<int32_t>::max();
+                    for ( int32_t i = 0; i < Spells::COUNT; ++i )
+                        if ( candidates.test( static_cast<size_t>( i ) ) )
+                            fewest = std::min( fewest, held[static_cast<size_t>( i )] );
+                    for ( int32_t i = 0; i < Spells::COUNT; ++i )
+                        if ( candidates.test( static_cast<size_t>( i ) ) && held[static_cast<size_t>( i )] > fewest )
+                            candidates.reset( static_cast<size_t>( i ) );
+                }
+                lcg = lcg * 0x343FDu + 0x269EC3u;
+                size_t index = ( ( lcg >> 16 ) & 0x7FFFu ) % candidates.count();
+                for ( int32_t i = 0; i < Spells::COUNT; ++i )
+                    if ( candidates.test( static_cast<size_t>( i ) ) && index-- == 0 ) {
+                        add( i );
+                        return;
+                    }
+            };
+            for ( int32_t level = 1; level <= 5; ++level ) {
+                for ( int32_t school = 0; school < 5; ++school ) {
+                    const int32_t relation = faction == school ? 0 : ( ( faction - school + 5 ) % 5 == 1 || ( faction - school + 5 ) % 5 == 4 ) ? 1 : 3;
+                    if ( relation > 1 )
+                        continue;
+                    int32_t count = perLevel[static_cast<size_t>( level + relation * 5 )];
+                    const auto ofThis = [&]( const int32_t spell ) {
+                        const Spells::Info & info = Spells::info( spell );
+                        return info.school == school && info.level == level;
+                    };
+                    // The map's must-have spells, in id order.
+                    for ( int32_t spell = 0; spell < Spells::COUNT && count > 0; ++spell )
+                        if ( Spells::inMask( town.townSpellsMust, spell, false ) && ofThis( spell ) ) {
+                            add( spell );
+                            --count;
+                        }
+                    Set teachable, offered;
+                    for ( int32_t spell = 0; spell < Spells::COUNT; ++spell ) {
+                        if ( !ofThis( spell ) || !Spells::info( spell ).teachable )
+                            continue;
+                        teachable.set( static_cast<size_t>( spell ) );
+                        if ( Spells::inMask( town.townSpellsMay, spell, true ) && Spells::inMask( map.allowedSpells, spell, true ) )
+                            offered.set( static_cast<size_t>( spell ) );
+                    }
+                    // One high-priority spell, unless one is in already.
+                    if ( count > 0 ) {
+                        Set priority;
+                        for ( int32_t spell = 0; spell < Spells::COUNT; ++spell )
+                            if ( offered.test( static_cast<size_t>( spell ) ) && Spells::info( spell ).highPriority )
+                                priority.set( static_cast<size_t>( spell ) );
+                        if ( ( priority & chosen ).none() && priority.any() ) {
+                            pick( priority, false );
+                            --count;
+                        }
+                    }
+                    // The rest: what the map allows, then what the town may have, then any teachable one.
+                    Set mayHave;
+                    for ( int32_t spell = 0; spell < Spells::COUNT; ++spell )
+                        if ( teachable.test( static_cast<size_t>( spell ) ) && Spells::inMask( town.townSpellsMay, spell, true ) )
+                            mayHave.set( static_cast<size_t>( spell ) );
+                    for ( const Set & pool : { offered, mayHave, teachable } )
+                        while ( count > 0 && ( pool & ~chosen ).any() ) {
+                            pick( pool & ~chosen, true );
+                            --count;
+                        }
+                }
+            }
+        }
+    }
+
+    int32_t guildLevel( const H4Map::PlacedObject & town )
+    {
+        for ( int32_t building = MAGE_GUILD_5; building >= MAGE_GUILD_1; --building )
+            if ( ( town.townBuilt & bit( building ) ) != 0 )
+                return building - MAGE_GUILD_1 + 1;
+        return 0;
+    }
+
+    std::vector<GuildSpell> guildSpells( const H4Map::PlacedObject & town )
+    {
+        // FUN_0089B780. 🟡 Not here: an Order town's guild counting as level 5 when its +0x9C object
+        // says so (the Order grail, likely - not traced).
+        std::vector<GuildSpell> shown;
+        const int32_t level = guildLevel( town );
+        const int32_t faction = factionIndex( Game::townFaction( town.name ) );
+        if ( level == 0 || !validFaction( faction ) || faction == 5 )
+            return shown;
+        const bool firstLibrary = ( town.townBuilt & bit( LIBRARY_1 ) ) != 0;
+        const bool secondLibrary = ( town.townBuilt & bit( LIBRARY_2 ) ) != 0;
+        for ( const int32_t spell : town.townGuildSpells ) {
+            const Spells::Info & info = Spells::info( spell );
+            if ( info.level < 1 || info.level > level )
+                continue;
+            if ( info.school == faction )
+                shown.push_back( { spell, info.level, info.school, 0 } );
+            else if ( firstLibrary && info.school == librarySchool( faction, 0 ) )
+                shown.push_back( { spell, info.level, info.school, 1 } );
+            else if ( secondLibrary && info.school == librarySchool( faction, 1 ) )
+                shown.push_back( { spell, info.level, info.school, 2 } );
+        }
+        return shown;
     }
 
     void refreshExternalDwellingGrowth( H4Map::MapData & map )

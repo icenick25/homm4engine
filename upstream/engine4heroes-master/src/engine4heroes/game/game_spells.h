@@ -1,0 +1,80 @@
+/***************************************************************************
+ *   engine4heroes: https://github.com/ihhub/engine4heroes                 *
+ *   Copyright (C) 2026                                                    *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU General Public License as published by  *
+ *   the Free Software Foundation; either version 2 of the License, or     *
+ *   (at your option) any later version.                                   *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU General Public License     *
+ *   along with this program; if not, write to the                         *
+ *   Free Software Foundation, Inc.,                                       *
+ *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
+ ***************************************************************************/
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+// heroes4.exe's spells (t_spell, table.spells.h4d): ids 0-187 are spells, the map editor's H4Spell order
+// - the order the heroes' known-spell bits, the shrines' and towns' 24-byte masks and the guilds' lists
+// use - then the potions. Read once from the table; nothing is drawn here.
+namespace Game::Spells
+{
+    // The spells proper (heroes4.exe loops to 0xBC); the potions follow.
+    constexpr int32_t COUNT = 188;
+
+    struct Info
+    {
+        std::string name; // the table's Name (column 1; the editor's name until matched): what the guild shows
+        std::string keyword; // table.spells.h4d's Keyword
+        std::string shortName; // Short Name: what the guild's slots show
+        std::string helpText; // Help Text: a spell's page
+        std::string flavorText; // Flavor Text: under the help text when it fits
+        std::string guildHeroText; // Mage Guild Hero Text ("%hero_name knows %spell_name.")
+        int32_t level{ 0 }; // 1-5; 0 for none (creature abilities, potions)
+        int32_t cost{ 0 }; // spell points
+        int32_t school{ -1 }; // 0 life, 1 order, 2 death, 3 chaos, 4 nature
+        // Power (columns 6-8, record +0x28 / +0x2C / +0x30): Base, Increase, Per Level (FUN_00865200).
+        int32_t powerBase{ 0 };
+        int32_t powerIncrease{ 0 };
+        int32_t powerPerLevel{ 0 };
+        std::string summonedCreature; // column 9: a creature keyword
+        bool damage{ false }; // column 14 (flag 0x2000): Sorcery adds to its power
+        bool summoning{ false }; // column 15 (flag 0x4000000): its power buys creatures
+        bool teachable{ false }; // column 32 (flag 0x10000000): guilds and shrines teach it
+        bool highPriority{ false }; // column 37 (flag 0x40000): a guild offers one of these first
+    };
+
+    // A spell's row; an empty Info (level 0, school -1) for an id the table does not have.
+    const Info & info( int32_t spell );
+
+    // A spell's power for a caster (FUN_00865200): `percent` the caster's power percentage, `level` its
+    // level. Base * percent / 100 without an increase, else (Base * Per Level + Increase * level) *
+    // percent / (Per Level * 100).
+    int32_t power( int32_t spell, int32_t level, int32_t percent );
+
+    // The power percentage of a hero (FUN_0072DB90) from its skills' masteries (-1 none, 0 Basic ..
+    // 4 Grandmaster): 100 + 20 per mastery of the school's power skill (Spirit, Mind, Demonology,
+    // Pyromancy, Meditation) + for a damage spell 20 per mastery of Sorcery. 🟡 Not here: the artifacts'
+    // bonus (FUN_00725430) and FUN_00410040(school).
+    int32_t powerPercent( int32_t spell, int32_t schoolPowerMastery, int32_t sorceryMastery );
+
+    // The skill whose mastery raises a school's power (0x00989014): 22, 25, 28, 31, 34.
+    int32_t powerSkill( int32_t school );
+
+    // The icon layers of a school's spells, named by spell name: size 52 or 180 (82 for order only).
+    std::string iconResource( int32_t school, int32_t size );
+
+    // Whether a 24-byte spell mask (bit i = spell id i, LSB first) holds `spell`. An empty mask, or one
+    // too short to reach the spell, is `whenMissing`.
+    bool inMask( const std::vector<uint8_t> & mask, int32_t spell, bool whenMissing );
+}

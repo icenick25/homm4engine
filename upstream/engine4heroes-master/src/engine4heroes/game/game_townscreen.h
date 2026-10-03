@@ -136,6 +136,11 @@ namespace Game
         bool visitorsMustRemain{ false };
         // The 52 px portrait of a hero (by MapData::heroes index).
         std::function<const engine4heroes::Sprite *( int32_t heroIndex )> heroPortrait;
+        // The mage guild's hero list for a spell (FUN_00764270): the heroes of the garrison, then of the
+        // army at the gate, who know it - each its MapData::heroes index and its line (the spell's Mage
+        // Guild Hero Text filled in). The heroes in the town learn the guild's spells first, as
+        // heroes4.exe's FUN_008961A0 keeps them taught. Unset: nobody is listed.
+        std::function<std::vector<std::pair<int32_t, std::string>>( int32_t spell )> spellKnowers;
         // The town list at the panel's bottom left (heroes4.exe's t_town_list with "town.list"
         // art): the player's towns, `townListCurrent` the one shown (highlighted), and the whole
         // map fitted into the list's 48x48 map window. Empty: the list shows empty frames.

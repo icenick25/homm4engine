@@ -285,6 +285,15 @@ namespace H4Map
         // The four courses of its Seminary / University (t_town +0x17C, FUN_0089B8F0), skill ids; empty
         // until rolled.
         std::vector<int32_t> townCourses;
+        // The mage guild (H4Castle, TOWN_SCREEN.md 1): the spells it must offer and may offer, 24-byte masks
+        // (bit i = spell id i). A random town has none: nothing must, anything may.
+        std::vector<uint8_t> townSpellsMust;
+        std::vector<uint8_t> townSpellsMay;
+        // The guild's spells (t_town +0x170), spell ids in the order rolled at game start
+        // (Game::Town::rollGuildSpells, FUN_0089B010) - every level, its own school and the neighbours a
+        // library would add; which show depends on the guild and libraries built (Game::Town::guildSpells).
+        std::vector<int32_t> townGuildSpells;
+        bool townGuildRolled{ false };
         std::array<int32_t, 8> townPopulation{};
         // The town's garrison (t_town +0x54, TOWN_SCREEN.md 4h): seven (creature id, count) slots,
         // id -1 when empty. Filled from `guards` at set-up; recruits land here. A slot whose id is
@@ -470,6 +479,9 @@ namespace H4Map
         std::vector<TileGrid> levels; // one grid per level, indexed [row][col]
         std::vector<VertexGrid> vertices; // one per level, zero-based game coordinates (see VertexGrid)
         std::vector<Hero> heroes;
+        // The scenario's spells (the map's spell restrictions, game +0x4C): bit i = spell id i may be
+        // used. Empty when the map sets none - every spell.
+        std::vector<uint8_t> allowedSpells;
         std::vector<PlacedObject> objects;
         std::vector<Ship> ships;
         std::vector<ArmyStack> armies; // every placed army stack (wandering monsters and hero escorts)

@@ -174,6 +174,32 @@ namespace Game::Town
     // the map is parsed and its random towns are resolved.
     void initializeTowns( H4Map::MapData & map );
 
+    // The mage guild (TOWN_SCREEN.md "The mage guild's spells"). Every town's list is rolled once, in
+    // map order, as heroes4.exe's FUN_0089B010 does when it sets a town up: for each level 1-5, its own
+    // school's spells and each neighbour school's (3/3/2/2/1 and 2/2/2/1/1) - the map's must-have
+    // spells first, then one high-priority spell, then random ones among those the fewest towns have.
+    // initializeTowns calls it; a town already rolled keeps its list.
+    void rollGuildSpells( H4Map::MapData & map );
+
+    // The guild level: the highest mage guild built, 1-5; 0 without one.
+    int32_t guildLevel( const H4Map::PlacedObject & town );
+
+    // The school a town's library adds (`which` 0: library 1, 1: library 2), heroes4.exe's table at
+    // 0x00995CD4 - the alignment's two neighbours; -1 for Might.
+    int32_t librarySchool( int32_t faction, int32_t which );
+
+    // A spell the guild shows (FUN_0089B780: its level <= the guild level, its school the town's or a
+    // built library's) and which group of the book's slots it takes: 0 the town's school, 1 the first
+    // library's, 2 the second's.
+    struct GuildSpell
+    {
+        int32_t spell{ -1 };
+        int32_t level{ 0 };
+        int32_t school{ -1 };
+        int32_t group{ 0 };
+    };
+    std::vector<GuildSpell> guildSpells( const H4Map::PlacedObject & town );
+
     // Every creature dwelling on the map (heroes4.exe t_creature_dwelling ctor FUN_0043C1F0 / FUN_0043C700):
     // one week of its creature's growth ready (14 x growth, in 1/14ths); an unowned one (`players`: the
     // number of players, owners from it up are nobody) of creature level 2-4 guarded by its own creature,
