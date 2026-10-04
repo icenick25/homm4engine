@@ -767,6 +767,27 @@ namespace AdvActor
         return found == creatureStats().end() ? 0 : found->second.second;
     }
 
+    int32_t leaderCreature( const std::vector<std::pair<uint16_t, uint16_t>> & creatures, const std::vector<uint8_t> & slots )
+    {
+        std::vector<size_t> order( creatures.size() );
+        for ( size_t i = 0; i < order.size(); ++i )
+            order[i] = i;
+        if ( slots.size() == creatures.size() )
+            std::stable_sort( order.begin(), order.end(), [&slots]( const size_t a, const size_t b ) { return slots[a] < slots[b]; } );
+        int32_t leader = -1;
+        int32_t best = -1;
+        for ( const size_t i : order ) {
+            if ( creatures[i].second == 0 )
+                continue;
+            const int32_t value = creatureStrength( creatures[i].first );
+            if ( value > best ) {
+                best = value;
+                leader = creatures[i].first;
+            }
+        }
+        return leader;
+    }
+
     int32_t creatureAlignment( const int32_t creatureId )
     {
         // table.creatures.h4d's Alignment column, in id order (0 life, 1 order, 2 might, 3 nature,

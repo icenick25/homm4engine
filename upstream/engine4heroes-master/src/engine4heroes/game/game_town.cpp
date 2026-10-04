@@ -930,10 +930,7 @@ namespace Game::Town
             const double base = static_cast<double>( ( *owned )[H4Map::MATERIAL_GOLD] ) * 256.0 + ( goldFraction != nullptr ? *goldFraction : 0 );
             town.townTreasuryPayout = static_cast<int32_t>( std::floor( base * rate + 0.5 ) );
         }
-        int32_t gold = ( town.townBuilt & bit( CITY_HALL ) ) != 0 ? 1000 : ( town.townBuilt & bit( TOWN_HALL ) ) != 0 ? 750 : 500;
-        if ( ( town.townBuilt & bit( GRAIL ) ) != 0 )
-            gold += 3000;
-        ( *owned )[H4Map::MATERIAL_GOLD] += gold;
+        ( *owned )[H4Map::MATERIAL_GOLD] += goldIncome( town );
         if ( ( town.townBuilt & bit( TREASURY ) ) != 0 ) {
             int32_t fraction = ( goldFraction != nullptr ? *goldFraction : 0 ) + town.townTreasuryPayout;
             ( *owned )[H4Map::MATERIAL_GOLD] += fraction >> 8;
@@ -941,6 +938,14 @@ namespace Game::Town
             if ( goldFraction != nullptr )
                 *goldFraction = fraction;
         }
+    }
+
+    int32_t goldIncome( const H4Map::PlacedObject & town )
+    {
+        int32_t gold = ( town.townBuilt & bit( CITY_HALL ) ) != 0 ? 1000 : ( town.townBuilt & bit( TOWN_HALL ) ) != 0 ? 750 : 500;
+        if ( ( town.townBuilt & bit( GRAIL ) ) != 0 )
+            gold += 3000;
+        return gold;
     }
 
     int32_t available( const H4Map::PlacedObject & town, const int32_t building )

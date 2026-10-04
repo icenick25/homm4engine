@@ -25,12 +25,14 @@
 #include <chrono>
 #include <cctype>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <map>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <tuple>
 #include <cstdint>
 #include <vector>
@@ -283,14 +285,15 @@ namespace
     }
 
     void drawLayout( const Layout & layout, engine4heroes::Image & output, const int32_t offsetX, const int32_t offsetY, const LocalEvent * events,
-                     const std::string & hiddenButton = {} );
+                     const std::string & hiddenButton = {}, const std::string & disabledButton = {} );
 
-    void drawStandAloneButton( const Button & b, engine4heroes::Image & output, const int32_t offsetX, const int32_t offsetY, const bool hovered, const bool pressed )
+    void drawStandAloneButton( const Button & b, engine4heroes::Image & output, const int32_t offsetX, const int32_t offsetY, const bool hovered, const bool pressed,
+                               const bool enabled = true )
     {
         const std::vector<Piece> * pieces = standAloneButton( b.name );
         if ( pieces == nullptr )
             return;
-        const Piece * look = findPiece( *pieces, pressed ? "pressed" : hovered ? "highlighted" : "released" );
+        const Piece * look = findPiece( *pieces, !enabled ? "disabled" : pressed ? "pressed" : hovered ? "highlighted" : "released" );
         if ( look == nullptr )
             look = findPiece( *pieces, "released" );
         if ( look == nullptr )
@@ -300,8 +303,9 @@ namespace
     }
 
     // `hiddenButton`: a button the dialog does not have this time (Purchase <building>'s Buy).
+    // `disabledButton`: one it shows greyed (its art's Disabled look), deaf to the pointer.
     void drawLayout( const Layout & layout, engine4heroes::Image & output, const int32_t offsetX, const int32_t offsetY, const LocalEvent * events,
-                     const std::string & hiddenButton )
+                     const std::string & hiddenButton, const std::string & disabledButton )
     {
         for ( const size_t i : layout.art ) {
             const engine4heroes::Sprite & sprite = layout.pieces[i].sprite;
@@ -311,10 +315,11 @@ namespace
             if ( !hiddenButton.empty() && b.name == hiddenButton )
                 continue;
             const engine4heroes::Rect area{ b.area.x + offsetX, b.area.y + offsetY, b.area.width, b.area.height };
-            const bool hovered = events != nullptr && events->isMouseCursorPosInArea( area );
-            const bool pressed = events != nullptr && events->isMouseLeftButtonPressedAndHeldInArea( area );
+            const bool enabled = disabledButton.empty() || b.name != disabledButton;
+            const bool hovered = enabled && events != nullptr && events->isMouseCursorPosInArea( area );
+            const bool pressed = enabled && events != nullptr && events->isMouseLeftButtonPressedAndHeldInArea( area );
             if ( b.released == nullptr )
-                drawStandAloneButton( b, output, offsetX, offsetY, hovered, pressed );
+                drawStandAloneButton( b, output, offsetX, offsetY, hovered, pressed, enabled );
             else
                 drawButton( b, output, offsetX, offsetY, hovered, pressed );
         }
@@ -369,7 +374,7 @@ namespace
         { "build_ship", "Build Ship", "", nullptr },
         { "create_caravans", "Create Caravans", "caravan_create", nullptr },
         { "view_caravans", "View Caravans", "caravan_view", nullptr },
-        { "manage_caravans", "Manage Caravans", "caravan_arrival", nullptr },
+        { "redirect_caravans", "Redirect Caravans", "", nullptr },
         { "choose_governor", "Choose Governor", "choose_lord", nullptr },
         { "marketplace", "Marketplace", "marketplace", nullptr },
         { "caravans", nullptr, "caravan_initial", nullptr }, // the A hot key: the caravan hub
@@ -396,10 +401,9 @@ namespace
     };
     // (Purchase Building and the castle window are real dialogs now: runBuyBuildingDialog,
     // runCastleWindow.)
-    constexpr std::array<DialogLink, 3> dialogLinks{ {
+    constexpr std::array<DialogLink, 2> dialogLinks{ {
         { "caravan_initial", "create", "caravan_create" },
         { "caravan_initial", "view", "caravan_view" },
-        { "caravan_initial", "arrived", "caravan_arrival" },
     } };
 
     // Pieces of one dialog that are alternatives to others at nearly the same place: drawing both
@@ -955,6 +959,24 @@ namespace
                     return &piece->sprite;
             return nullptr;
         };
+        // The frame drawn round each icon is the spellbook's (icons.spellbook_frames: Life violet, Order
+        // blue, Death grey, Chaos orange, Nature green, 67x64 with the icon at its spell_icon marker 7,6),
+        // as heroes4.exe's guild shows them (user's screenshots, 2026-10-03), not spell_frames' plain
+        // squares; the icon keeps its place.
+        static const std::vector<Piece> bookFrames = loadPieces( "layers.icons.spellbook_frames.h4d" );
+        const Piece * bookIconMarker = findPiece( bookFrames, "spell_icon" );
+        const auto drawFramedIcon = [&]( const Game::Spells::Info & info, const engine4heroes::Rect & at ) {
+            const int32_t iconX = at.x + ( iconMarker != nullptr ? iconMarker->sprite.x() : 4 );
+            const int32_t iconY = at.y + ( iconMarker != nullptr ? iconMarker->sprite.y() : 4 );
+            const Piece * frame = info.school >= 0 && info.school < 5 ? findPiece( bookFrames, schoolNames[static_cast<size_t>( info.school )] ) : nullptr;
+            if ( frame == nullptr )
+                frame = findPiece( bookFrames, "generic" );
+            if ( frame != nullptr )
+                engine4heroes::Blit( frame->sprite, target, iconX - ( bookIconMarker != nullptr ? bookIconMarker->sprite.x() : 7 ),
+                                     iconY - ( bookIconMarker != nullptr ? bookIconMarker->sprite.y() : 6 ) );
+            if ( const engine4heroes::Sprite * icon = iconOf( info ) )
+                engine4heroes::Blit( *icon, target, iconX, iconY );
+        };
 
         // Each shown spell's slot: level_L_frame_N, N counted from the group's first slot - the town's
         // school has 3/3/2/2/1 a level, each library school 2/2/2/1/1 (Game::Town::rollGuildSpells).
@@ -1011,6 +1033,10 @@ namespace
         const BookButton lastSpell{ findPiece( book, "last_spell_button" ), loadPieces( "layers.button.mage_guild.last_spell.h4d" ) };
         const BookButton nextSpell{ findPiece( book, "next_spell_button" ), loadPieces( "layers.button.mage_guild.next_spell.h4d" ) };
         const BookButton indexButton{ findPiece( book, "index_button" ), loadPieces( "layers.button.spellbook.index.h4d" ) };
+        // The page corners (Next_Page / Previous_Page) show the guild's arrows, as heroes4.exe does (user's
+        // screenshot, 2026-10-03): the spreads' next on the first, previous on the second.
+        const BookButton nextPageButton{ nextPage, nextSpell.looks };
+        const BookButton previousPageButton{ previousPage, lastSpell.looks };
         const BookButton lastHero{ findPiece( book, "last_hero_button" ), loadPieces( "layers.button.spellbook.last_hero.h4d" ) };
         const BookButton nextHero{ findPiece( book, "next_hero_button" ), loadPieces( "layers.button.spellbook.next_hero.h4d" ) };
         // The right page (FUN_00764270): the heroes here who know the shown spell (TownContext::spellKnowers),
@@ -1051,7 +1077,10 @@ namespace
         engine4heroes::Copy( target, under );
         auto & events = LocalEvent::Get();
         const auto buttonArea = [&]( const BookButton & button ) { return button.marker != nullptr ? bookRect( *button.marker ) : engine4heroes::Rect{ 0, 0, 0, 0 }; };
-        // A page button: its look (pressed, highlighted or released) centred on the book's marker.
+        // A page button: its look (pressed, highlighted or released) on the book's marker. The looks share
+        // their top left (all at 0,0 in the art) but not their size - next_spell's Released is 49 wide, the
+        // others 37 - so they are placed by one of them (Highlighted, else Released), centred, and the
+        // arrow no longer jumps sideways under the pointer (user report, 2026-10-03).
         const auto drawBookButton = [&]( const BookButton & button ) {
             if ( button.marker == nullptr )
                 return;
@@ -1061,8 +1090,48 @@ namespace
             const Piece * look = findPiece( button.looks, pressed ? "pressed" : hovered ? "highlighted" : "released" );
             if ( look == nullptr )
                 look = findPiece( button.looks, "released" );
+            const Piece * anchor = findPiece( button.looks, "highlighted" );
+            if ( anchor == nullptr )
+                anchor = look;
             if ( look != nullptr )
-                engine4heroes::Blit( look->sprite, target, area.x + ( area.width - look->sprite.width() ) / 2, area.y + ( area.height - look->sprite.height() ) / 2 );
+                engine4heroes::Blit( look->sprite, target, area.x + ( area.width - anchor->sprite.width() ) / 2 + look->sprite.x() - anchor->sprite.x(),
+                                     area.y + ( area.height - anchor->sprite.height() ) / 2 + look->sprite.y() - anchor->sprite.y() );
+        };
+        // Text wrapped to `box`'s width, each line from its left edge (the engine's Text centres its lines),
+        // paragraphs at '\n', no lower than its bottom. Returns the height used.
+        const auto drawLeftWrapped = [&]( const std::string & text, const engine4heroes::FontSize size, const engine4heroes::Rect & box ) {
+            const engine4heroes::FontType font{ size, engine4heroes::FontColor::GRAY };
+            const int32_t lineHeight = engine4heroes::getFontHeight( size );
+            int32_t y = box.y;
+            const auto emit = [&]( const std::string & line ) {
+                if ( y + lineHeight <= box.y + box.height && !line.empty() )
+                    engine4heroes::Text{ line, font }.draw( box.x, y, target );
+                y += lineHeight;
+            };
+            size_t start = 0;
+            while ( start <= text.size() ) {
+                const size_t end = std::min( text.find( '\n', start ), text.size() );
+                const std::string paragraph = text.substr( start, end - start );
+                std::string line;
+                size_t at = 0;
+                while ( at < paragraph.size() ) {
+                    size_t space = paragraph.find( ' ', at );
+                    if ( space == std::string::npos )
+                        space = paragraph.size();
+                    const std::string word = paragraph.substr( at, space - at );
+                    const std::string candidate = line.empty() ? word : line + " " + word;
+                    if ( !line.empty() && engine4heroes::Text{ candidate, font }.width() > box.width ) {
+                        emit( line );
+                        line = word;
+                    }
+                    else
+                        line = candidate;
+                    at = space + 1;
+                }
+                emit( line );
+                start = end + 1;
+            }
+            return y - box.y;
         };
         // The left page of a spell's page: its name, its framed icon, the large icon faded behind the
         // help text with the cost, and the flavor text under it when it still starts inside the box.
@@ -1072,28 +1141,21 @@ namespace
             blitBook( findPiece( book, "spell_name_background" ) );
             if ( const Piece * box = findPiece( book, "spell_name" ) )
                 drawCentred( info.name, bookRect( *box ), engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, target );
-            if ( const Piece * frameBox = findPiece( book, "spell_frame" ) ) {
-                const engine4heroes::Rect at = bookRect( *frameBox );
-                if ( info.school >= 0 && info.school < 5 )
-                    if ( const Piece * frame = findPiece( frames, schoolNames[static_cast<size_t>( info.school )] ) )
-                        engine4heroes::Blit( frame->sprite, target, at.x, at.y );
-                if ( const engine4heroes::Sprite * icon = iconOf( info ) )
-                    engine4heroes::Blit( *icon, target, at.x + ( iconMarker != nullptr ? iconMarker->sprite.x() : 4 ), at.y + ( iconMarker != nullptr ? iconMarker->sprite.y() : 4 ) );
-            }
+            if ( const Piece * frameBox = findPiece( book, "spell_frame" ) )
+                drawFramedIcon( info, bookRect( *frameBox ) );
             if ( const Piece * silhouette = findPiece( book, "icon_silhouette" ); silhouette != nullptr && !shownIcon.empty() ) {
                 const engine4heroes::Rect at = bookRect( *silhouette );
                 engine4heroes::Blit( shownIcon, target, at.x, at.y );
             }
+            // As heroes4.exe shows it (user's screenshots, 2026-10-03): the help text and cost left-aligned in
+            // the normal face, the flavor text under them in the script face (font.script).
             if ( const Piece * description = findPiece( book, "description_text" ) ) {
                 const engine4heroes::Rect box = bookRect( *description );
-                const engine4heroes::Text help{ info.helpText + "\n\n" + costLabel + ": " + std::to_string( info.cost ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
-                const int32_t height = std::min( help.height( box.width ), box.height );
-                help.draw( box.x, box.y, box.width, target );
+                const int32_t height = std::min( drawLeftWrapped( info.helpText + "\n\n" + costLabel + ": " + std::to_string( info.cost ), engine4heroes::FontSize::NORMAL, box ),
+                                                 box.height );
                 const int32_t flavorTop = box.y + height + 0x14;
-                if ( !info.flavorText.empty() && flavorTop <= box.y + box.height ) {
-                    const engine4heroes::Text flavor{ info.flavorText, { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
-                    flavor.draw( box.x, flavorTop, box.width, target );
-                }
+                if ( !info.flavorText.empty() && flavorTop <= box.y + box.height )
+                    drawLeftWrapped( info.flavorText, engine4heroes::FontSize::SCRIPT, { box.x, flavorTop, box.width, box.y + box.height - flavorTop } );
             }
             if ( shown > 0 )
                 drawBookButton( lastSpell );
@@ -1121,12 +1183,13 @@ namespace
                                           : engine4heroes::Rect{ origin.x + 83, origin.y + 4, 204, 67 };
             };
             if ( knowers.empty() ) {
-                // Nobody here knows it: no_knowledge.mage_guild. 🟡 Drawn in the first row's text box.
+                // Nobody here knows it: no_knowledge.mage_guild. 🟡 Drawn in the first row's text box (the place
+                // read from a screenshot).
                 if ( const std::optional<engine4heroes::Point> origin = rowOrigin( 0 ) ) {
                     std::string text = noKnowledge.empty() ? std::string( "No one here knows %spell_name." ) : noKnowledge;
                     for ( size_t at = text.find( "%spell_name" ); at != std::string::npos; at = text.find( "%spell_name" ) )
                         text.replace( at, std::string( "%spell_name" ).size(), info.name );
-                    drawCentred( text, rowTextBox( *origin ), engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, target );
+                    drawLeftWrapped( text, engine4heroes::FontSize::SMALL, rowTextBox( *origin ) ); // left-aligned from the top, as heroes4.exe
                 }
             }
             for ( int32_t row = 0; row < 5 && firstKnower + row < static_cast<int32_t>( knowers.size() ); ++row ) {
@@ -1179,6 +1242,7 @@ namespace
                 if ( box != nullptr )
                     drawCentred( levelTitle( level ), bookRect( *box ), engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, target );
             }
+            drawBookButton( spread == 0 ? nextPageButton : previousPageButton );
             for ( const Slot & slot : slots ) {
                 if ( ( slot.level <= 2 ) != ( spread == 0 ) )
                     continue;
@@ -1186,12 +1250,7 @@ namespace
                 const int32_t dx = templateFrame != nullptr ? slot.frame->sprite.x() - templateFrame->sprite.x() : 0;
                 const int32_t dy = templateFrame != nullptr ? slot.frame->sprite.y() - templateFrame->sprite.y() : 0;
                 blitBook( slotBackground, dx, dy );
-                const engine4heroes::Rect at = bookRect( *slot.frame );
-                if ( info.school >= 0 && info.school < 5 )
-                    if ( const Piece * frame = findPiece( frames, schoolNames[static_cast<size_t>( info.school )] ) )
-                        engine4heroes::Blit( frame->sprite, target, at.x, at.y );
-                if ( const engine4heroes::Sprite * icon = iconOf( info ) )
-                    engine4heroes::Blit( *icon, target, at.x + ( iconMarker != nullptr ? iconMarker->sprite.x() : 4 ), at.y + ( iconMarker != nullptr ? iconMarker->sprite.y() : 4 ) );
+                drawFramedIcon( info, bookRect( *slot.frame ) );
                 if ( nameBox != nullptr ) {
                     engine4heroes::Rect box = bookRect( *nameBox );
                     box.x += dx;
@@ -1541,6 +1600,27 @@ namespace
     // "%.1lf" when a bonus under 5 creatures has a fraction (35..665 / 700), else "%.0lf".
     // â“ Not yet: the governor's line (town_nobility_growth.misc, +Nobility %) and the Might grail's
     // (+100% in its town, +25% in its owner's other Strongholds) - no governors or grails in play.
+    // A creature as an adventure message shows it (FUN_0055CA90 -> FUN_0055CB80): its 52 px portrait
+    // at layers.creature_rings' "portrait" marker, the "drag_border" ring over it at its own offset
+    // (52x52 at 15,15 and 62x62 at 10,10): a 62 px cell with the portrait 5 px in, over `caption`.
+    Game::MessagePicture creatureRingPicture( const Game::Town::CreatureInfo * creature, const std::string & caption )
+    {
+        static const std::vector<Piece> rings = loadPieces( "layers.creature_rings.h4d" );
+        Game::MessagePicture picture;
+        const Piece * marker = findPiece( rings, "portrait" );
+        const Piece * border = findPiece( rings, "drag_border" );
+        const engine4heroes::Rect cell = border != nullptr ? border->rect() : engine4heroes::Rect{ 10, 10, 62, 62 };
+        const engine4heroes::Point portraitAt = marker != nullptr ? engine4heroes::Point{ marker->sprite.x() - cell.x, marker->sprite.y() - cell.y } : engine4heroes::Point{ 5, 5 };
+        if ( const engine4heroes::Sprite * face = creaturePicture( creature, false ) )
+            picture.layers.emplace_back( face, portraitAt );
+        if ( border != nullptr )
+            picture.layers.emplace_back( &border->sprite, engine4heroes::Point{ 0, 0 } );
+        picture.width = cell.width;
+        picture.height = cell.height;
+        picture.caption = caption;
+        return picture;
+    }
+
     void showGrowthPopup( const int32_t factionIndex, const H4Map::PlacedObject & town, const int32_t building )
     {
         const Game::Town::CreatureInfo * creature = Game::Town::buildingCreatureInfo( town, building );
@@ -1570,22 +1650,8 @@ namespace
         if ( external != 0 )
             text += "\n+" + amount( external ) + ( external == 700 ? " External Dwelling" : " External Dwellings" );
 
-        // The portrait at the "portrait" marker, the ring over it at its own offset (52x52 at 15,15
-        // and 62x62 at 10,10 in layers.creature_rings): a 62 px cell with the portrait 5 px in.
-        static const std::vector<Piece> rings = loadPieces( "layers.creature_rings.h4d" );
-        Game::MessagePicture picture;
-        const Piece * marker = findPiece( rings, "portrait" );
-        const Piece * border = findPiece( rings, "drag_border" );
-        const engine4heroes::Rect cell = border != nullptr ? border->rect() : engine4heroes::Rect{ 10, 10, 62, 62 };
-        const engine4heroes::Point portraitAt = marker != nullptr ? engine4heroes::Point{ marker->sprite.x() - cell.x, marker->sprite.y() - cell.y } : engine4heroes::Point{ 5, 5 };
-        if ( const engine4heroes::Sprite * face = creaturePicture( creature, false ) )
-            picture.layers.emplace_back( face, portraitAt );
-        if ( border != nullptr )
-            picture.layers.emplace_back( &border->sprite, engine4heroes::Point{ 0, 0 } );
-        picture.width = cell.width;
-        picture.height = cell.height;
-        picture.caption = "+" + amount( total ) + " " + ( total <= 700 ? creature->name : creature->plural ) + " Per Week";
-        Game::showAdventurePictureMessage( "Weekly " + creature->name + " Growth", text, { picture } );
+        Game::showAdventurePictureMessage( "Weekly " + creature->name + " Growth", text,
+                                           { creatureRingPicture( creature, "+" + amount( total ) + " " + ( total <= 700 ? creature->name : creature->plural ) + " Per Week" ) } );
     }
 
     // A horizontal slider on a layout's "scrollbar" rectangle, as the split dialog draws it:
@@ -1694,7 +1760,9 @@ namespace
             if ( const auto area = areaOf( name ) )
                 drawCentred( value, *area, size, engine4heroes::FontColor::GRAY, output );
         };
-        drawLayout( view.layout, output, view.offsetX, view.offsetY, events );
+        // Buy is greyed while not one can be hired - too few ready or the materials short
+        // (FUN_007FAE00 enables it for a count of at least 1).
+        drawLayout( view.layout, output, view.offsetX, view.offsetY, events, {}, slider.maximum > 0 ? std::string() : std::string( "buy_button" ) );
         // The title in the large font, the creature's name capitalised as the original shows it.
         text( "title", replaceToken( "Recruit %creatures", "%creatures", titleCase( creature.plural ) ), engine4heroes::FontSize::LARGE ); // recruit_creatures.recruit
         // The creature standing on its alignment's ground, animated (the creature model window,
@@ -1849,8 +1917,9 @@ namespace
             const Button * cancel = view.layout.button( "cancel_button" );
             if ( cancel != nullptr && clickSound( events, areaOf( *cancel ) ) )
                 break;
-            // Buy works only with something to hire (FUN_007FAE00 enables it for count >= 1).
-            if ( ( ( buy != nullptr && clickSound( events, areaOf( *buy ) ) ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) && slider.value > 0 ) {
+            // Buy works only with something to hire (FUN_007FAE00 enables it for count >= 1); greyed,
+            // it does not even click.
+            if ( slider.value > 0 && ( ( buy != nullptr && clickSound( events, areaOf( *buy ) ) ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) ) {
                 chosen = slider.value;
                 break;
             }
@@ -2142,24 +2211,30 @@ namespace
                     redraw();
                     continue;
                 }
-                // FUN_005C6D00: from the last card (the highest level) to the first.
+                // FUN_005C6D00: the dwellings' cards from the last (the highest level) to the first,
+                // then the creature portal's.
+                std::vector<int32_t> order( dwellings.rbegin(), dwellings.rend() );
+                const auto portal = std::find( order.begin(), order.end(), Game::Town::CREATURE_PORTAL );
+                if ( portal != order.end() )
+                    std::rotate( portal, portal + 1, order.end() );
                 bool anyAvailable = false;
                 bool anyRoom = false;
-                std::string hired;
-                for ( auto it = dwellings.rbegin(); it != dwellings.rend(); ++it ) {
-                    const Game::Town::CreatureInfo * creature = Game::Town::buildingCreatureInfo( *context.town, *it );
-                    if ( creature == nullptr || Game::Town::available( *context.town, *it ) <= 0 )
+                std::vector<Game::MessagePicture> hired;
+                for ( const int32_t building : order ) {
+                    const Game::Town::CreatureInfo * creature = Game::Town::buildingCreatureInfo( *context.town, building );
+                    if ( creature == nullptr || Game::Town::available( *context.town, building ) <= 0 )
                         continue;
                     anyAvailable = true;
                     if ( !Game::Town::garrisonHasRoom( *context.town, creature->id ) )
                         continue;
                     anyRoom = true;
-                    const int32_t count = Game::Town::recruit( *context.town, *it, Game::Town::available( *context.town, *it ), *context.materials );
+                    const int32_t count = Game::Town::recruit( *context.town, building, Game::Town::available( *context.town, building ), *context.materials );
+                    // Each one bought: the creature in its ring over the number (FUN_0055D220(creature, count, 0)).
                     if ( count > 0 )
-                        hired += ( hired.empty() ? "" : "\n" ) + std::to_string( count ) + " " + ( count == 1 ? creature->name : creature->plural );
+                        hired.push_back( creatureRingPicture( creature, std::to_string( count ) ) );
                 }
                 if ( !hired.empty() )
-                    Game::showAdventureMessage( "", "Here are the creatures you recruited:\n\n" + hired, {} ); // creatures_recruited.castle_window
+                    Game::showAdventurePictureMessage( "", "Here are the creatures you recruited:", hired ); // creatures_recruited.castle_window
                 else if ( !anyAvailable )
                     Game::showAdventureMessage( "", "There aren't enough creatures for hire.", {} ); // not_enough_creatures.castle_window
                 else if ( !anyRoom )
@@ -2236,19 +2311,21 @@ namespace
 
     // Where each of a row's seven portraits goes, and the row's ring art drawn.
     std::array<engine4heroes::Rect, 7> drawRingRow( engine4heroes::Image & output, const int32_t style, const engine4heroes::Point & origin, const bool drawArt,
-                                                    const int32_t highlighted = -1, const std::array<uint8_t, 7> * looks = nullptr )
+                                                    const int32_t highlighted = -1, const std::array<uint8_t, 7> * looks = nullptr, const RingArt * ringArt = nullptr,
+                                                    const size_t count = 7 )
     {
+        // `count`: rings in the row, up to 7 (the Kingdom Overview's six for-hire rings).
         // `looks`: per slot 0 plain, 1 "_highlight", 2 "_disabled" (the Undead Transformer's rows).
         // Style 0 one row (left, middle x5, right), 1 the top row, 2 the bottom row (FUN_006439C0's
         // table at 0x00984B50). The selected slot shows its piece's "_highlight" look (FUN_00645960).
         static constexpr std::array<std::array<const char *, 3>, 3> names{
             { { "left", "middle", "right" }, { "top_left", "top", "top_right" }, { "bottom_left", "bottom", "bottom_right" } } };
-        const RingArt & art = townRingArt();
+        const RingArt & art = ringArt != nullptr ? *ringArt : townRingArt(); // `ringArt`: another ring set (layers.icons.creature_rings)
         const Piece * marker = art.find( "portrait" );
         std::array<engine4heroes::Rect, 7> portraits{};
         int32_t x = origin.x;
-        for ( size_t i = 0; i < 7; ++i ) {
-            const std::string name = names[static_cast<size_t>( style )][i == 0 ? 0 : i == 6 ? 2 : 1];
+        for ( size_t i = 0; i < std::min<size_t>( count, 7 ); ++i ) {
+            const std::string name = names[static_cast<size_t>( style )][i == 0 ? 0 : i + 1 == count ? 2 : 1];
             const Piece * piece = art.find( name );
             if ( piece == nullptr || marker == nullptr )
                 return portraits;
@@ -2523,10 +2600,12 @@ namespace
             centreIn( "luck", info.luck );
             return;
         }
+        // The holders' grid shows also with no stack to describe (an empty town; user's heroes4.exe
+        // comparison, 2026-10-03), only empty.
         blitPiece( "skill_icon_background" );
+        blitPiece( "creature icon holders" );
         if ( !any )
             return;
-        blitPiece( "creature icon holders" );
         for ( size_t i = 0; i < info.holders.size() && i < 8; ++i ) {
             const Piece * holder = panel.find( "creature_skill_" + std::to_string( i + 1 ) );
             if ( holder == nullptr )
@@ -3354,6 +3433,727 @@ namespace Game
         return runRecruitDialog( "", { &town, &owned, true }, Town::CREATURE_PORTAL );
     }
 
+    // The caravan hub (heroes4.exe t_dialog_caravan_initial, ctor FUN_00693A90, layers.dialog.caravan_initial;
+    // TOWN_SCREEN.md "Caravans"): caravan_initial.title over caravan_initial.text, the Create / View /
+    // Arrived buttons over caravan_initial.create_text / view_text / arrived_text ("Manage Arrivals"; the engine
+    // writes "Redirect" there - TOWN_UI_PLAN.md B10f),
+    // and Close. Returns what the caravan building's handler FUN_008BC390 acts on: 1 Create, 2 View,
+    // 3 Redirect (Manage Arrivals in the original), 0 closed.
+    int32_t showCaravanHub( const std::string & faction )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        DialogView view;
+        if ( !prepareDialog( view, faction, "caravan_initial", display.width(), display.height() ) )
+            return 0;
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        const auto buttonArea = [&view]( const Button & b ) {
+            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(),
+                                               [&view]( const size_t i ) {
+                                                   const std::string & name = view.layout.pieces[i].name;
+                                                   return name == "title" || name == "text" || name.find( "_text" ) != std::string::npos;
+                                               } ),
+                               view.layout.art.end() );
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            if ( const auto area = areaOf( "title" ) )
+                drawCentred( Town::stringsText( "caravan_initial.title" ), *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "text" ) )
+                // caravan_initial.text ends on Manage Arrivals; the engine's third button is Redirect (B10f).
+                drawCentred( "The caravan masters keep a close eye on all transports.  From here, you can create new caravans, view caravans approaching the town, or send one of them on to another of your towns.", *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            for ( const auto & [piece, key] : { std::pair<const char *, const char *>{ "create_text", "caravan_initial.create_text" },
+                                                { "view_text", "caravan_initial.view_text" },
+                                                { "arrived_text", "" } } )
+                if ( const auto area = areaOf( piece ) )
+                    drawCentred( *key == 0 ? std::string( "Redirect" ) : Town::stringsText( key ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            display.render();
+        };
+        redraw();
+        if ( Game::savedObjectDialogPreview( display, under ) )
+            return 0;
+        int32_t chosen = 0;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) && chosen == 0 ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
+                break;
+            bool closed = false;
+            for ( const Button & b : view.layout.buttons ) {
+                if ( !clickSound( events, buttonArea( b ) ) )
+                    continue;
+                if ( b.name == "create" )
+                    chosen = 1;
+                else if ( b.name == "view" )
+                    chosen = 2;
+                else if ( b.name == "arrived" )
+                    chosen = 3;
+                else if ( closes( b.name ) )
+                    closed = true;
+            }
+            if ( closed )
+                break;
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const Button & b : view.layout.buttons )
+                if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
+                    hover = buttonArea( b );
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return chosen;
+    }
+
+    // Create Caravan (heroes4.exe t_dialog_caravan_creation, ctor FUN_00688220, layers.dialog.caravan_create;
+    // TOWN_SCREEN.md 9, TOWN_UI_PLAN.md B10b). Deliberate differences (user decision, 2026-10-03): the
+    // list holds only the player's adventure-map dwellings (the origins) and the destination is always this
+    // town, so the garrison and caravan rows, the move arrows and Transport are left out - as in the
+    // original's dwelling origin, buying sends the caravan at once (FUN_0068C8D0: FUN_005B7990 makes it,
+    // FUN_0043DEE0 pays, then caravan.dwelling_caravan_sent_*). Each location: "%name: %days"
+    // (caravan.location_title) on its name plate, its frame (highlighted when chosen), the creature's
+    // portrait (🟡 the original draws the object's picture, FUN_0044C460) and the small map with its place
+    // marked (🟡 the original's is a mini-mini-map around it, FUN_0044BC40). The chosen one: its creature on
+    // Buy_Portrait, the caravan.buy_* text, Buy (the recruit slider, then the caravan leaves).
+    void showCaravanCreate( const std::string & faction, const std::string & townName, const TownContext & context )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        std::vector<CaravanSource> sources = context.caravanSources ? context.caravanSources() : std::vector<CaravanSource>{};
+        if ( sources.empty() ) {
+            // Engine text: the original's caravan.no_other_locations speaks of destinations.
+            showInformationMessage( "You don't own any creature dwellings a caravan could come from." );
+            return;
+        }
+        DialogView view;
+        if ( !prepareDialog( view, faction, "caravan_create", display.width(), display.height() ) )
+            return;
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        const auto drawPiece = [&]( const std::string & name ) {
+            if ( const Piece * piece = findPiece( view.layout.pieces, name ) )
+                engine4heroes::Blit( piece->sprite, display, piece->sprite.x() + view.offsetX, piece->sprite.y() + view.offsetY );
+        };
+        const auto replaceAll = []( std::string text, const std::string & token, const std::string & value ) {
+            for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
+                text.replace( at, token.size(), value );
+            return text;
+        };
+        // Drawn here, or not at all: the location template, the town-origin parts, the toggles.
+        const auto own = []( const std::string & name ) {
+            static const std::array<const char *, 18> prefixes{ "location",      "garrison", "caravan", "double", "single", "move_",  "transport", "pressed", "text",
+                                                               "buy",           "from_town", "to_town", "target", "title",  "split", "mini_mini_map", "ok_button", "cancel_button" };
+            for ( const char * prefix : prefixes )
+                if ( name.rfind( prefix, 0 ) == 0 )
+                    return true;
+            return false;
+        };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
+                               view.layout.art.end() );
+        view.layout.buttons.erase( std::remove_if( view.layout.buttons.begin(), view.layout.buttons.end(),
+                                                   []( const Button & b ) { return b.name != "ok_button" && b.name != "cancel_button" && b.name != "buy_button"; } ),
+                                   view.layout.buttons.end() );
+        // The four location places: Location_N's offset from Location_1 moves the template pieces.
+        const Piece * first = findPiece( view.layout.pieces, "location_1" );
+        std::vector<engine4heroes::Point> placeOffsets;
+        for ( int32_t i = 1; i <= 4 && first != nullptr; ++i )
+            if ( const Piece * place = findPiece( view.layout.pieces, "location_" + std::to_string( i ) ) )
+                placeOffsets.push_back( { place->sprite.x() - first->sprite.x(), place->sprite.y() - first->sprite.y() } );
+        const auto movedArea = [&]( const std::string & name, const engine4heroes::Point & offset ) -> std::optional<engine4heroes::Rect> {
+            auto area = areaOf( name );
+            if ( area ) {
+                area->x += offset.x;
+                area->y += offset.y;
+            }
+            return area;
+        };
+        const auto drawMoved = [&]( const std::string & name, const engine4heroes::Point & offset ) {
+            if ( const Piece * piece = findPiece( view.layout.pieces, name ) )
+                engine4heroes::Blit( piece->sprite, display, piece->sprite.x() + view.offsetX + offset.x, piece->sprite.y() + view.offsetY + offset.y );
+        };
+        const int32_t visible = static_cast<int32_t>( placeOffsets.size() );
+        const std::optional<engine4heroes::Rect> listArea = [&]() -> std::optional<engine4heroes::Rect> {
+            const auto top = areaOf( "location_1" );
+            const auto bottom = areaOf( "location_" + std::to_string( visible ) );
+            if ( !top || !bottom )
+                return std::nullopt;
+            return engine4heroes::Rect{ top->x, top->y, top->width, bottom->y + bottom->height - top->y };
+        }();
+        int32_t selected = 0;
+        int32_t offset = 0;
+        bool scrollDragging = false;
+        const auto maximumOffset = [&]() { return std::max( 0, static_cast<int32_t>( sources.size() ) - visible ); };
+        const auto buyText = [&]( const CaravanSource & source ) {
+            const Town::CreatureInfo * creature = Town::creatureInfoById( source.creature );
+            const std::string singular = creature != nullptr ? creature->name : std::string();
+            const std::string plural = creature != nullptr ? creature->plural : std::string();
+            const char * kind = source.ready <= 0 ? "none" : source.ready == 1 ? "one" : "multiple";
+            std::string text = Town::stringsText( std::string( "caravan.buy_" ) + kind + ( source.days == 1 ? "_1_day" : "_multiple_days" ) );
+            text = replaceAll( text, "%creature_name", plural );
+            text = replaceAll( text, "%the_creatures", "1 " + singular );
+            text = replaceAll( text, "%creatures", std::to_string( source.ready ) + " " + plural );
+            text = replaceAll( text, "%origin", source.name );
+            text = replaceAll( text, "%destination", townName );
+            return replaceAll( text, "%days", std::to_string( source.days ) );
+        };
+        // A place's picture or mini-map, centred in its box.
+        const auto drawCentredSprite = [&]( const engine4heroes::Sprite & sprite, const engine4heroes::Rect & area ) {
+            if ( !sprite.empty() )
+                engine4heroes::Blit( sprite, display, area.x + ( area.width - sprite.width() ) / 2, area.y + ( area.height - sprite.height() ) / 2 );
+        };
+        const CaravanSource target = context.caravanTarget ? context.caravanTarget() : CaravanSource{ townName };
+        // The dialog's Background, for the caption plates painted into it.
+        const Piece * background = findPiece( view.layout.pieces, "background" );
+        // The location list's scrollbar (the layout's Scrollbar, layers.control.vertical_scroll): Up and Down
+        // (Pressed while held), the Background repeated between them, the Thumb along it - dragged, or the
+        // track clicked to page.
+        static const std::vector<Piece> scrollArt = loadPieces( "layers.control.vertical_scroll.h4d" );
+        const Piece * upReleased = findPiece( scrollArt, "up_released" );
+        const Piece * upPressed = findPiece( scrollArt, "up_pressed" );
+        const Piece * downReleased = findPiece( scrollArt, "down_released" );
+        const Piece * downPressed = findPiece( scrollArt, "down_pressed" );
+        const Piece * track = findPiece( scrollArt, "background" );
+        const Piece * thumb = findPiece( scrollArt, "thumb" );
+        const std::optional<engine4heroes::Rect> scrollBox = areaOf( "scrollbar" );
+        const bool scrollable = scrollBox && upReleased != nullptr && downReleased != nullptr && track != nullptr && thumb != nullptr;
+        const int32_t scrollX = scrollable ? scrollBox->x + ( scrollBox->width - upReleased->sprite.width() ) / 2 : 0;
+        const engine4heroes::Rect upArea = scrollable ? engine4heroes::Rect{ scrollX, scrollBox->y, upReleased->sprite.width(), upReleased->sprite.height() } : engine4heroes::Rect{ -1, -1, 0, 0 };
+        const engine4heroes::Rect downArea = scrollable ? engine4heroes::Rect{ scrollX, scrollBox->y + scrollBox->height - downReleased->sprite.height(), downReleased->sprite.width(),
+                                                                                downReleased->sprite.height() }
+                                                        : engine4heroes::Rect{ -1, -1, 0, 0 };
+        const int32_t trackTop = upArea.y + upArea.height;
+        const int32_t trackBottom = downArea.y;
+        const int32_t thumbTravel = scrollable ? std::max( 0, trackBottom - trackTop - thumb->sprite.height() ) : 0;
+        const auto thumbY = [&]() { return trackTop + ( maximumOffset() > 0 ? offset * thumbTravel / maximumOffset() : 0 ); };
+        const auto drawScrollbar = [&]() {
+            if ( !scrollable )
+                return;
+            for ( int32_t y = trackTop; y < trackBottom; y += track->sprite.height() )
+                engine4heroes::Blit( track->sprite, 0, 0, display, scrollX, y, track->sprite.width(), std::min( track->sprite.height(), trackBottom - y ) );
+            const bool upHeld = events.isMouseLeftButtonPressedAndHeldInArea( upArea ) && offset > 0;
+            const bool downHeld = events.isMouseLeftButtonPressedAndHeldInArea( downArea ) && offset < maximumOffset();
+            engine4heroes::Blit( ( upHeld && upPressed != nullptr ? upPressed : upReleased )->sprite, display, upArea.x, upArea.y );
+            engine4heroes::Blit( ( downHeld && downPressed != nullptr ? downPressed : downReleased )->sprite, display, downArea.x, downArea.y );
+            engine4heroes::Blit( thumb->sprite, display, scrollX + thumb->sprite.x(), thumbY() );
+        };
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            const CaravanSource & chosen = sources[static_cast<size_t>( selected )];
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events, {}, chosen.ready > 0 ? std::string() : std::string( "buy_button" ) );
+            if ( const auto area = areaOf( "title" ) )
+                drawCentred( Town::stringsText( "caravan.title" ), *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            // The destination, this town (the From / To toggles are left out: the list is always the origins
+            // - user decision, 2026-10-03).
+            // The From / To caption plates are painted into the Background (88x34 at 350,70 and 350,134):
+            // each is covered with the clean parchment under the second one (rows 166-199), and the plate art is drawn again
+            // beside the chosen creature, showing what it has ready and how long its caravan takes (engine
+            // addition, user request 2026-10-03).
+            if ( background != nullptr ) {
+                const engine4heroes::Sprite & art = background->sprite;
+                const int32_t baseX = art.x() + view.offsetX;
+                const int32_t baseY = art.y() + view.offsetY;
+                engine4heroes::Blit( art, 346, 166, display, baseX + 350, baseY + 70, 88, 34 );
+                engine4heroes::Blit( art, 352, 166, display, baseX + 350, baseY + 134, 88, 34 );
+                if ( const auto ring = areaOf( "buy_portrait" ) ) {
+                    const int32_t plateY = ring->y + ( ring->height - 34 ) / 2;
+                    const std::array<std::pair<int32_t, std::string>, 2> plates{
+                        { { ring->x - 8 - 88, "Ready: " + std::to_string( chosen.ready ) },
+                          { ring->x + ring->width + 8,
+                            std::to_string( chosen.days ) + " " + Town::stringsText( chosen.days == 1 ? "caravan_view.day_subtext" : "caravan_view.days_subtext" ) } } };
+                    for ( const auto & [plateX, caption] : plates ) {
+                        engine4heroes::Blit( art, 350, 70, display, plateX, plateY, 88, 34 );
+                        drawCentred( caption, { plateX + 10, plateY + 6, 68, 22 }, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                    }
+                }
+            }
+            drawPiece( "target_town_frame" );
+            if ( const auto area = areaOf( "target_town_name" ) )
+                drawCentred( townName, *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "target_town_picture" ) )
+                drawCentredSprite( target.picture, *area );
+            if ( const auto area = areaOf( "target_town_map" ) )
+                drawCentredSprite( target.map, *area );
+            // The locations.
+            for ( int32_t i = 0; i < visible; ++i ) {
+                const int32_t index = offset + i;
+                if ( index >= static_cast<int32_t>( sources.size() ) )
+                    break;
+                const CaravanSource & source = sources[static_cast<size_t>( index )];
+                const engine4heroes::Point & at = placeOffsets[static_cast<size_t>( i )];
+                drawMoved( "location_1_name_background", at );
+                if ( const auto area = movedArea( "location_1_name", at ) )
+                    drawCentred( replaceAll( replaceAll( Town::stringsText( "caravan.location_title" ), "%name", source.name ), "%days", std::to_string( source.days ) + " " + Town::stringsText( source.days == 1 ? "caravan_view.day_subtext" : "caravan_view.days_subtext" ) ), *area,
+                                 engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                if ( const auto area = movedArea( "location_1_picture", at ) )
+                    drawCentredSprite( source.picture, *area );
+                if ( const auto area = movedArea( "location_1_map", at ) )
+                    drawCentredSprite( source.map, *area );
+                drawMoved( index == selected ? "location_1_frame_highlighted" : "location_1_frame", at );
+            }
+            drawScrollbar();
+            // The chosen dwelling: its creature in its ring, what it offers, Buy.
+            drawPiece( "buy_text_scroll" );
+            if ( const auto area = areaOf( "buy_text" ) )
+                drawCentred( buyText( chosen ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "buy_portrait" ) ) {
+                const Game::MessagePicture ring = creatureRingPicture( Town::creatureInfoById( chosen.creature ), {} );
+                const int32_t x = area->x + ( area->width - ring.width ) / 2;
+                const int32_t y = area->y + ( area->height - ring.height ) / 2;
+                for ( const auto & [image, place] : ring.layers )
+                    if ( image != nullptr )
+                        engine4heroes::Blit( *image, display, x + place.x, y + place.y );
+            }
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return;
+        const auto buttonArea = [&view]( const Button & b ) {
+            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        };
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
+                break;
+            bool closed = false;
+            bool changed = false;
+            for ( const Button & b : view.layout.buttons ) {
+                if ( b.name != "buy_button" ) {
+                    if ( clickSound( events, buttonArea( b ) ) )
+                        closed = true;
+                    continue;
+                }
+                const CaravanSource chosen = sources[static_cast<size_t>( selected )];
+                if ( chosen.ready <= 0 || context.materials == nullptr || !clickSound( events, buttonArea( b ) ) )
+                    continue;
+                const int32_t bought = showRecruitDialog( chosen.creature, chosen.ready, *context.materials );
+                if ( bought > 0 && context.sendCaravan ) {
+                    context.sendCaravan( static_cast<size_t>( selected ), bought );
+                    const std::string sent
+                        = Town::stringsText( chosen.days == 1 ? "caravan.dwelling_caravan_sent_1_day" : "caravan.dwelling_caravan_sent_multiple_days" );
+                    showInformationMessage( replaceAll( replaceAll( sent, "%destination", townName ), "%days", std::to_string( chosen.days ) ) );
+                    sources = context.caravanSources();
+                    if ( sources.empty() ) {
+                        closed = true;
+                        break;
+                    }
+                    selected = std::min( selected, static_cast<int32_t>( sources.size() ) - 1 );
+                }
+                changed = true;
+            }
+            if ( closed )
+                break;
+            for ( int32_t i = 0; i < visible; ++i ) {
+                const int32_t index = offset + i;
+                if ( index >= static_cast<int32_t>( sources.size() ) )
+                    break;
+                const auto place = movedArea( "location_1", placeOffsets[static_cast<size_t>( i )] );
+                if ( place && index != selected && events.MouseClickLeft( *place ) ) {
+                    selected = index;
+                    changed = true;
+                }
+            }
+            if ( listArea && events.isMouseWheelUpInArea( *listArea ) && offset > 0 ) {
+                --offset;
+                changed = true;
+            }
+            else if ( listArea && events.isMouseWheelDownInArea( *listArea ) && offset < maximumOffset() ) {
+                ++offset;
+                changed = true;
+            }
+            // The scrollbar: the arrows a row at a time, the track a page (4 rows), the thumb dragged.
+            if ( scrollable && maximumOffset() > 0 ) {
+                const engine4heroes::Point mouse = events.getMouseCursorPos();
+                const engine4heroes::Rect trackArea{ scrollX, trackTop, upArea.width, trackBottom - trackTop };
+                const int32_t before = offset;
+                if ( clickSound( events, upArea ) )
+                    offset = std::max( 0, offset - 1 );
+                else if ( clickSound( events, downArea ) )
+                    offset = std::min( maximumOffset(), offset + 1 );
+                else if ( events.isMouseLeftButtonPressedInArea( trackArea ) ) {
+                    const int32_t top = thumbY();
+                    if ( mouse.y >= top && mouse.y < top + thumb->sprite.height() )
+                        scrollDragging = true;
+                    else if ( !scrollDragging && events.MouseClickLeft( trackArea ) )
+                        offset = std::clamp( offset + ( mouse.y < top ? -visible : visible ), 0, maximumOffset() );
+                }
+                if ( scrollDragging ) {
+                    if ( !events.isMouseLeftButtonPressed() )
+                        scrollDragging = false;
+                    else if ( thumbTravel > 0 )
+                        offset = std::clamp( ( ( mouse.y - trackTop - thumb->sprite.height() / 2 ) * maximumOffset() + thumbTravel / 2 ) / thumbTravel, 0, maximumOffset() );
+                }
+                changed = changed || offset != before;
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const Button & b : view.layout.buttons )
+                if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
+                    hover = buttonArea( b );
+            for ( const engine4heroes::Rect & arrow : { upArea, downArea } )
+                if ( events.isMouseCursorPosInArea( arrow ) )
+                    hover = arrow;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+    }
+
+    // View Caravans (heroes4.exe t_dialog_caravan_view, ctor FUN_00695FA0, run FUN_006962A0, one caravan
+    // FUN_006981D0; layers.dialog.caravan_view; TOWN_SCREEN.md 9, TOWN_UI_PLAN.md B10d). With no caravan the
+    // message box shows `emptyText` (caravan_view.no_caravans_global / _town) and nothing opens. Else three
+    // caravans at a time - Caravan_1..3 move Caravan_1's pieces - each: its owner's flag
+    // (layers.icons.flags.55, named by colour as the table at 0x0098EBB8 spells them) at Flag_1, the days
+    // left on Days_Background (a number over caravan_view.day_subtext / days_subtext; "Today" at 0,
+    // "Arrived" when camped), the creatures on Rings_Background with their counts on Number_background, and
+    // on location_scroll caravan_view.location_self "From %origin To %destination" for the viewer's own,
+    // else location_other "To %destination". The scrollbar (vertical_scroll) and Close.
+    int32_t showCaravanView( const std::string & title, const std::string & emptyText, const std::vector<CaravanEntry> & caravans, const bool pick )
+    {
+        if ( caravans.empty() ) {
+            showInformationMessage( emptyText );
+            return -1;
+        }
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        DialogView view;
+        if ( !prepareDialog( view, "", "caravan_view", display.width(), display.height() ) )
+            return -1;
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        const auto replaceAll = []( std::string text, const std::string & token, const std::string & value ) {
+            for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
+                text.replace( at, token.size(), value );
+            return text;
+        };
+        // The caravan pieces are drawn per caravan; the markers not at all.
+        const auto own = []( const std::string & name ) {
+            static const std::array<const char *, 12> names{ "caravan_", "days_", "flag_1", "red", "rings_background", "number_background", "location", "title",
+                                                             "scrollbar", "close_button", "caravan_rings", "days_background" };
+            for ( const char * prefix : names )
+                if ( name.rfind( prefix, 0 ) == 0 && name != "title scroll" )
+                    return true;
+            return false;
+        };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
+                               view.layout.art.end() );
+        view.layout.buttons.clear();
+        // Pick mode is narrower (user request, 2026-10-03): the background loses the empty strip x 585-745
+        // at the right of the rows (their right ends and the frame kept), the title and location scrolls move
+        // to the shortened rows' middle, and Close goes to the foot of the left column (under the scrollbar).
+        constexpr int32_t cutFrom = 585;
+        constexpr int32_t cutWidth = 160;
+        if ( pick ) {
+            for ( Piece & piece : view.layout.pieces ) {
+                if ( piece.name == "background" && piece.sprite.width() > cutFrom + cutWidth ) {
+                    const engine4heroes::Sprite & wide = piece.sprite;
+                    engine4heroes::Image narrow( wide.width() - cutWidth, wide.height() );
+                    narrow.reset();
+                    engine4heroes::Copy( wide, 0, 0, narrow, 0, 0, cutFrom, wide.height() );
+                    engine4heroes::Copy( wide, cutFrom + cutWidth, 0, narrow, cutFrom, 0, wide.width() - cutFrom - cutWidth, wide.height() );
+                    piece.sprite = engine4heroes::Sprite( std::move( narrow ), wide.x(), wide.y() );
+                }
+                else if ( piece.name == "title scroll" || piece.name == "title" || piece.name == "location_scroll" || piece.name == "location" ) {
+                    // The rows run x 118-765, 118-605 after the cut: centred on their middle (the title scroll's
+                    // middle is 400, the location scroll's 415).
+                    const int32_t rowsMiddle = ( 118 + 765 - cutWidth ) / 2;
+                    const int32_t shift = rowsMiddle - ( piece.name.rfind( "location", 0 ) == 0 ? 415 : 400 );
+                    piece.sprite = engine4heroes::Sprite( engine4heroes::Image( piece.sprite ), piece.sprite.x() + shift, piece.sprite.y() );
+                }
+            }
+            view.offsetX += cutWidth / 2;
+        }
+        const Piece * first = findPiece( view.layout.pieces, "caravan_1" );
+        std::vector<engine4heroes::Point> placeOffsets;
+        for ( int32_t i = 1; i <= 3 && first != nullptr; ++i )
+            if ( const Piece * place = findPiece( view.layout.pieces, "caravan_" + std::to_string( i ) ) )
+                placeOffsets.push_back( { place->sprite.x() - first->sprite.x(), place->sprite.y() - first->sprite.y() } );
+        const int32_t visible = static_cast<int32_t>( placeOffsets.size() );
+        const auto movedArea = [&]( const std::string & name, const engine4heroes::Point & at ) -> std::optional<engine4heroes::Rect> {
+            auto area = areaOf( name );
+            if ( area ) {
+                area->x += at.x;
+                area->y += at.y;
+            }
+            return area;
+        };
+        const auto drawMoved = [&]( const std::string & name, const engine4heroes::Point & at ) {
+            if ( const Piece * piece = findPiece( view.layout.pieces, name ) )
+                engine4heroes::Blit( piece->sprite, display, piece->sprite.x() + view.offsetX + at.x, piece->sprite.y() + view.offsetY + at.y );
+        };
+        static const std::vector<Piece> flags = loadPieces( "layers.icons.flags.55.h4d" );
+        static constexpr std::array<const char *, 7> colours{ "red", "blue", "green", "orange", "purple", "teal", "gray" };
+        // Close: the marked place drawn from layers.button.ok (the check mark, as heroes4.exe shows it).
+        static const std::vector<Piece> closeArt = loadPieces( "layers.button.ok.h4d" );
+        static const RingArt iconRings{ loadPieces( "layers.icons.creature_rings.h4d" ) };
+        std::optional<engine4heroes::Rect> closeArea = areaOf( "close_button" );
+        if ( pick && closeArea ) // the left column (x 45-110) under the scrollbar, level with the original
+            closeArea = engine4heroes::Rect{ view.offsetX + 45 + ( 65 - closeArea->width ) / 2, closeArea->y - 14, closeArea->width, closeArea->height };
+        // The scrollbar (as Create Caravan's): Up / Down Pressed while held, the track, the thumb.
+        static const std::vector<Piece> scrollArt = loadPieces( "layers.control.vertical_scroll.h4d" );
+        const Piece * upReleased = findPiece( scrollArt, "up_released" );
+        const Piece * upPressed = findPiece( scrollArt, "up_pressed" );
+        const Piece * downReleased = findPiece( scrollArt, "down_released" );
+        const Piece * downPressed = findPiece( scrollArt, "down_pressed" );
+        const Piece * track = findPiece( scrollArt, "background" );
+        const Piece * thumb = findPiece( scrollArt, "thumb" );
+        const std::optional<engine4heroes::Rect> scrollBox = areaOf( "scrollbar" );
+        const bool scrollable = scrollBox && upReleased != nullptr && downReleased != nullptr && track != nullptr && thumb != nullptr;
+        const int32_t scrollX = scrollable ? scrollBox->x + ( scrollBox->width - upReleased->sprite.width() ) / 2 : 0;
+        const engine4heroes::Rect upArea = scrollable ? engine4heroes::Rect{ scrollX, scrollBox->y, upReleased->sprite.width(), upReleased->sprite.height() } : engine4heroes::Rect{ -1, -1, 0, 0 };
+        const engine4heroes::Rect downArea = scrollable ? engine4heroes::Rect{ scrollX, scrollBox->y + scrollBox->height - downReleased->sprite.height(), downReleased->sprite.width(),
+                                                                                downReleased->sprite.height() }
+                                                        : engine4heroes::Rect{ -1, -1, 0, 0 };
+        const int32_t trackTop = upArea.y + upArea.height;
+        const int32_t trackBottom = downArea.y;
+        const int32_t thumbTravel = scrollable ? std::max( 0, trackBottom - trackTop - thumb->sprite.height() ) : 0;
+        int32_t offset = 0;
+        bool scrollDragging = false;
+        const int32_t maximumOffset = std::max( 0, static_cast<int32_t>( caravans.size() ) - visible );
+        const auto thumbY = [&]() { return trackTop + ( maximumOffset > 0 ? offset * thumbTravel / maximumOffset : 0 ); };
+        // Pick mode (Redirect, TOWN_UI_PLAN.md B10f; user design 2026-10-03): one ring with the caravan's creature
+        // instead of the row of seven, and beside it Create Caravan's Move_To_Caravan_Single arrow (released /
+        // highlighted / pressed) turned to point right; its click picks the caravan.
+        static const std::array<engine4heroes::Sprite, 3> pickArrow = []() {
+            const std::vector<Piece> create = loadPieces( "layers.dialog.caravan_create.h4d" );
+            std::array<engine4heroes::Sprite, 3> turned;
+            const std::array<const char *, 3> looks{ "move_to_caravan_single_released", "move_to_caravan_single_highlighted", "move_to_caravan_single_pressed" };
+            for ( size_t i = 0; i < looks.size(); ++i ) {
+                const Piece * piece = findPiece( create, looks[i] );
+                if ( piece == nullptr || piece->sprite.empty() )
+                    continue;
+                // A quarter turn anticlockwise: down becomes right.
+                const engine4heroes::Sprite & source = piece->sprite;
+                engine4heroes::Image image( source.height(), source.width() );
+                const uint32_t * from = source.image();
+                uint32_t * to = image.image();
+                for ( int32_t y = 0; y < source.height(); ++y )
+                    for ( int32_t x = 0; x < source.width(); ++x )
+                        to[( source.width() - 1 - x ) * image.width() + y] = from[y * source.width() + x];
+                turned[i] = engine4heroes::Sprite( std::move( image ) );
+            }
+            return turned;
+        }();
+        const auto ringPlace = [&]( const engine4heroes::Point & at ) -> std::optional<engine4heroes::Rect> {
+            const auto rings = movedArea( "caravan_rings", at );
+            if ( !rings )
+                return std::nullopt;
+            return drawRingRow( display, 0, { rings->x, rings->y }, false, -1, nullptr, &iconRings )[0];
+        };
+        const auto arrowArea = [&]( const int32_t row ) -> engine4heroes::Rect {
+            const auto place = row < visible ? ringPlace( placeOffsets[static_cast<size_t>( row )] ) : std::nullopt;
+            if ( !pick || !place || pickArrow[0].empty() )
+                return { -1, -1, 0, 0 };
+            return { place->x + place->width + 40, place->y + ( place->height - pickArrow[0].height() ) / 2, pickArrow[0].width(), pickArrow[0].height() };
+        };
+        int32_t picked = -1;
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            if ( const auto area = areaOf( "title" ) )
+                drawCentred( title, *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            for ( int32_t i = 0; i < visible; ++i ) {
+                const int32_t index = offset + i;
+                if ( index >= static_cast<int32_t>( caravans.size() ) )
+                    break;
+                const CaravanEntry & caravan = caravans[static_cast<size_t>( index )];
+                const engine4heroes::Point & at = placeOffsets[static_cast<size_t>( i )];
+                if ( !pick ) {
+                    drawMoved( "rings_background", at );
+                    drawMoved( "number_background", at );
+                }
+                drawMoved( "location_scroll", at );
+                // The owner's flag.
+                if ( const auto area = movedArea( "flag_1", at ) )
+                    if ( caravan.player >= 0 && caravan.player < static_cast<int32_t>( colours.size() ) )
+                        if ( const Piece * flag = findPiece( flags, colours[static_cast<size_t>( caravan.player )] ) )
+                            engine4heroes::Blit( flag->sprite, display, area->x + ( area->width - flag->sprite.width() ) / 2, area->y + ( area->height - flag->sprite.height() ) / 2 );
+                // The days left.
+                const std::string days = caravan.camped ? Town::stringsText( "caravan_view.arrived_text" )
+                                         : caravan.daysLeft <= 0 ? Town::stringsText( "caravan_view.today_text" )
+                                                                 : std::to_string( caravan.daysLeft );
+                const bool number = !caravan.camped && caravan.daysLeft > 0;
+                // The day scroll (Days_Background, 107x80: the roller its left 28 px, the paper rows 12-66)
+                // at the layout's x, its right end under the first ring, and moved down to the rings' middle
+                // (user request, 2026-10-03); the text centred on its visible paper rather than at Days_Text /
+                // Days_subtext, which put "days" on its lower edge.
+                const Piece * daysArt = findPiece( view.layout.pieces, "days_background" );
+                const auto ringRow = movedArea( "caravan_rings", at );
+                if ( daysArt != nullptr && ringRow ) {
+                    const engine4heroes::Sprite & scroll = daysArt->sprite;
+                    const Piece * portraitMarker = iconRings.find( "portrait" );
+                    const int32_t ringsMiddle = ringRow->y + ( portraitMarker != nullptr ? portraitMarker->sprite.y() + portraitMarker->sprite.height() / 2 : ringRow->height / 2 );
+                    // Across as the layout has it, its right end under the first ring; down, its paper's middle
+                    // (rows 12-66) on the rings' middle.
+                    const int32_t dayScrollX = scroll.x() + view.offsetX + at.x;
+                    const int32_t dayScrollY = ringsMiddle - 39;
+                    engine4heroes::Blit( scroll, display, dayScrollX, dayScrollY );
+                    const int32_t paperRight = std::min( dayScrollX + scroll.width() - 8, ringRow->x + 10 ); // the first ring's art begins there
+                    const engine4heroes::Rect paper{ dayScrollX + 28, dayScrollY + 12, paperRight - dayScrollX - 28, 54 };
+                    if ( number ) {
+                        drawCentred( days, { paper.x, paper.y + 4, paper.width, 30 }, engine4heroes::FontSize::LARGE, engine4heroes::FontColor::GRAY, display );
+                        drawCentred( Town::stringsText( caravan.daysLeft == 1 ? "caravan_view.day_subtext" : "caravan_view.days_subtext" ), { paper.x, paper.y + 33, paper.width, 16 },
+                                     engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                    }
+                    else {
+                        // "Today" / "Arrived": the small font when the normal one is wider than the paper.
+                        const bool fits = engine4heroes::Text{ days, { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY } }.width() <= paper.width - 4;
+                        drawCentred( days, paper, fits ? engine4heroes::FontSize::NORMAL : engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                    }
+                }
+                // The creatures: a row of seven rings at Caravan_rings (layers.icons.creature_rings, left /
+                // middle x5 / right - the original's creature-array window), the creature in the first
+                // and its count at that ring's number_text, under it.
+                if ( const auto rings = movedArea( "caravan_rings", at ) ) {
+                    // Pick mode: only the first ring, closed - the row's Right piece (its right rim) under its Left
+                    // piece, both where the row would put the first ring - so the day scroll still ends under it.
+                    const std::array<engine4heroes::Rect, 7> places = drawRingRow( display, 0, { rings->x, rings->y }, !pick, -1, nullptr, &iconRings );
+                    if ( pick ) {
+                        const Piece * left = iconRings.find( "left" );
+                        const Piece * right = iconRings.find( "right" );
+                        if ( left != nullptr && right != nullptr ) {
+                            engine4heroes::Blit( right->sprite, display, rings->x + right->sprite.x() - left->sprite.x(), rings->y );
+                            engine4heroes::Blit( left->sprite, display, rings->x, rings->y );
+                        }
+                        const engine4heroes::Rect arrow = arrowArea( i );
+                        const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( arrow );
+                        const engine4heroes::Sprite & look = pickArrow[pressed && !pickArrow[2].empty() ? 2 : events.isMouseCursorPosInArea( arrow ) && !pickArrow[1].empty() ? 1 : 0];
+                        engine4heroes::Blit( look, display, arrow.x + ( arrow.width - look.width() ) / 2, arrow.y + ( arrow.height - look.height() ) / 2 );
+                    }
+                    if ( const engine4heroes::Sprite * face = creaturePicture( Town::creatureInfoById( caravan.creature ), false ) )
+                        engine4heroes::Blit( *face, display, places[0].x + ( places[0].width - face->width() ) / 2, places[0].y + ( places[0].height - face->height() ) / 2 );
+                    const Piece * marker = iconRings.find( "portrait" );
+                    const Piece * numberText = iconRings.find( "number_text" );
+                    if ( marker != nullptr && numberText != nullptr )
+                        drawCentred( std::to_string( caravan.count ),
+                                     { places[0].x + numberText->sprite.x() - marker->sprite.x(), places[0].y + numberText->sprite.y() - marker->sprite.y(),
+                                       numberText->sprite.width(), numberText->sprite.height() },
+                                     engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+                }
+                // Where it goes.
+                if ( const auto area = movedArea( "location", at ) ) {
+                    std::string text = Town::stringsText( caravan.own ? "caravan_view.location_self" : "caravan_view.location_other" );
+                    text = replaceAll( replaceAll( text, "%origin", caravan.origin ), "%destination", caravan.destination );
+                    drawCentred( text, *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                }
+            }
+            if ( scrollable && maximumOffset > 0 ) { // only with more than three caravans
+                for ( int32_t y = trackTop; y < trackBottom; y += track->sprite.height() )
+                    engine4heroes::Blit( track->sprite, 0, 0, display, scrollX, y, track->sprite.width(), std::min( track->sprite.height(), trackBottom - y ) );
+                const bool upHeld = events.isMouseLeftButtonPressedAndHeldInArea( upArea ) && offset > 0;
+                const bool downHeld = events.isMouseLeftButtonPressedAndHeldInArea( downArea ) && offset < maximumOffset;
+                engine4heroes::Blit( ( upHeld && upPressed != nullptr ? upPressed : upReleased )->sprite, display, upArea.x, upArea.y );
+                engine4heroes::Blit( ( downHeld && downPressed != nullptr ? downPressed : downReleased )->sprite, display, downArea.x, downArea.y );
+                engine4heroes::Blit( thumb->sprite, display, scrollX + thumb->sprite.x(), thumbY() );
+            }
+            if ( closeArea ) {
+                const bool hovered = events.isMouseCursorPosInArea( *closeArea );
+                const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( *closeArea );
+                const Piece * look = findPiece( closeArt, pressed ? "pressed" : hovered ? "highlighted" : "released" );
+                if ( look == nullptr )
+                    look = findPiece( closeArt, "released" );
+                if ( look != nullptr )
+                    engine4heroes::Blit( look->sprite, display, closeArea->x + ( closeArea->width - look->sprite.width() ) / 2,
+                                         closeArea->y + ( closeArea->height - look->sprite.height() ) / 2 );
+            }
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return -1;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) || events.MouseClickRight() )
+                break;
+            if ( closeArea && clickSound( events, *closeArea ) )
+                break;
+            for ( int32_t i = 0; pick && i < visible && offset + i < static_cast<int32_t>( caravans.size() ); ++i )
+                if ( clickSound( events, arrowArea( i ) ) )
+                    picked = offset + i;
+            if ( picked >= 0 )
+                break;
+            bool changed = false;
+            const int32_t before = offset;
+            if ( events.isMouseWheelUp() && offset > 0 )
+                --offset;
+            else if ( events.isMouseWheelDown() && offset < maximumOffset )
+                ++offset;
+            if ( scrollable && maximumOffset > 0 ) {
+                const engine4heroes::Point mouse = events.getMouseCursorPos();
+                const engine4heroes::Rect trackArea{ scrollX, trackTop, upArea.width, trackBottom - trackTop };
+                if ( clickSound( events, upArea ) )
+                    offset = std::max( 0, offset - 1 );
+                else if ( clickSound( events, downArea ) )
+                    offset = std::min( maximumOffset, offset + 1 );
+                else if ( events.isMouseLeftButtonPressedInArea( trackArea ) ) {
+                    const int32_t top = thumbY();
+                    if ( mouse.y >= top && mouse.y < top + thumb->sprite.height() )
+                        scrollDragging = true;
+                    else if ( !scrollDragging && events.MouseClickLeft( trackArea ) )
+                        offset = std::clamp( offset + ( mouse.y < top ? -visible : visible ), 0, maximumOffset );
+                }
+                if ( scrollDragging ) {
+                    if ( !events.isMouseLeftButtonPressed() )
+                        scrollDragging = false;
+                    else if ( thumbTravel > 0 )
+                        offset = std::clamp( ( ( mouse.y - trackTop - thumb->sprite.height() / 2 ) * maximumOffset + thumbTravel / 2 ) / thumbTravel, 0, maximumOffset );
+                }
+            }
+            changed = offset != before;
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const std::optional<engine4heroes::Rect> & area : { closeArea, std::optional<engine4heroes::Rect>( upArea ), std::optional<engine4heroes::Rect>( downArea ) } )
+                if ( area && events.isMouseCursorPosInArea( *area ) )
+                    hover = *area;
+            for ( int32_t i = 0; pick && i < visible; ++i )
+                if ( events.isMouseCursorPosInArea( arrowArea( i ) ) )
+                    hover = arrowArea( i );
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return picked;
+    }
+
     void showUndeadTransformer( TownArmy & garrison, const bool garrisonOwned, TownArmy * visitors, const bool visitorsOwned,
                                 const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52 )
     {
@@ -3792,8 +4592,9 @@ namespace Game
                 return;
             }
             if ( std::string( actionId ) == "marketplace" && purchase.materials != nullptr ) {
-                // The town's marketplace trades at factor 3 (FUN_004BFF30 -> FUN_006C3B40).
-                Game::showMarketplaceDialog( "Marketplace", "", *purchase.materials, 3 );
+                // The town's marketplace trades at factor 3 (FUN_004BFF30 -> FUN_006C3B40), titled
+                // market_place.misc over the instructions market_place_intro.misc in the top parchment.
+                Game::showMarketplaceDialog( Town::stringsText( "market_place.misc" ), Town::stringsText( "market_place_intro.misc" ), *purchase.materials, 3 );
                 redraw();
                 return;
             }
@@ -3977,6 +4778,61 @@ namespace Game
                 redraw();
                 return;
             }
+            // View Caravans for this town: those heading for it (caravan_view.title_town "View Caravans for %Town.",
+            // or caravan_view.no_caravans_town in the message box).
+            const auto viewCaravansHere = [&]() {
+                const auto fillTown = [&]( std::string text ) {
+                    for ( const char * token : { "%Town", "%town" } )
+                        for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + name.size() ) )
+                            text.replace( at, std::string( token ).size(), name );
+                    return text;
+                };
+                showCaravanView( fillTown( Town::stringsText( "caravan_view.title_town" ) ), fillTown( Town::stringsText( "caravan_view.no_caravans_town" ) ),
+                                 context.caravansToTown ? context.caravansToTown() : std::vector<CaravanEntry>{} );
+            };
+            // Redirect (TOWN_UI_PLAN.md B10f; deliberate difference, user decision 2026-10-03): in place of the
+            // original's Manage Arrivals (FUN_008BC390 choice 3), one of the viewer's caravans heading here is
+            // sent to another of their towns (the context does it with the portal destination picker).
+            const auto redirectCaravans = [&]() {
+                if ( context.redirectCaravans )
+                    context.redirectCaravans();
+            };
+            if ( std::string( actionId ) == "redirect_caravans" ) {
+                redirectCaravans();
+                redraw();
+                return;
+            }
+            if ( std::string( actionId ) == "view_caravans" ) {
+                viewCaravansHere();
+                redraw();
+                return;
+            }
+            // The town menu's Create Caravans (town_create_caravan.misc; offered only with the building).
+            if ( std::string( actionId ) == "create_caravans" ) {
+                showCaravanCreate( faction, name, context );
+                redraw();
+                return;
+            }
+            if ( std::string( actionId ) == "caravans" ) {
+                // FUN_008BC390: without the caravan building caravan.no_caravan_building (the message
+                // box); else the hub, whose choice opens Create (FUN_008BC680), View (FUN_00695FA0 /
+                // FUN_006962A0) or, in the engine, Redirect (in place of Manage Arrivals).
+                if ( context.town == nullptr || ( context.town->townBuilt & Town::bit( Town::CARAVAN ) ) == 0 ) {
+                    Game::showInformationMessage( Town::stringsText( "caravan.no_caravan_building" ) );
+                    redraw();
+                    return;
+                }
+                const int32_t choice = Game::showCaravanHub( faction );
+                redraw();
+                if ( choice == 1 )
+                    showCaravanCreate( faction, name, context );
+                else if ( choice == 2 )
+                    viewCaravansHere();
+                else if ( choice == 3 )
+                    redirectCaravans();
+                redraw();
+                return;
+            }
             if ( const TownAction * action = findAction( actionId ) )
                 runDialog( faction, action->dialog );
             redraw();
@@ -4100,7 +4956,7 @@ namespace Game
                                                                       { "build_ship", Town::SHIPYARD },
                                                                       { "create_caravans", Town::CARAVAN },
                                                                       { "view_caravans", Town::CARAVAN },
-                                                                      { "manage_caravans", Town::CARAVAN } };
+                                                                      { "redirect_caravans", Town::CARAVAN } };
                 if ( const auto need = required.find( action.id );
                      need != required.end() && ( purchase.town == nullptr || ( purchase.town->townBuilt & Town::bit( need->second ) ) == 0 ) )
                     continue;
@@ -4538,7 +5394,7 @@ namespace Game
     }
 
     int32_t showTeleporterDialog( const std::string & title, const std::string & text, const std::vector<TeleportDestination> & destinations,
-                                  const engine4heroes::Sprite & smallMap )
+                                  const engine4heroes::Sprite & smallMap, const bool plainSelection )
     {
         if ( destinations.empty() )
             return -1;
@@ -4603,7 +5459,7 @@ namespace Game
                 if ( index == selected && frame != nullptr )
                     engine4heroes::Blit( frame->sprite, display, frame->sprite.x() + view.offsetX, frame->sprite.y() + view.offsetY + shift );
                 drawCentred( destinations[index].name, *names[row], engine4heroes::FontSize::NORMAL,
-                             index == selected ? engine4heroes::FontColor::YELLOW : engine4heroes::FontColor::GRAY, display );
+                             index == selected && !plainSelection ? engine4heroes::FontColor::YELLOW : engine4heroes::FontColor::GRAY, display );
             }
             if ( bar )
                 drawTownListScrollbar( display, *bar, offset, maximumOffset, &events );
@@ -4726,10 +5582,20 @@ namespace Game
         view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
                                view.layout.art.end() );
         // Buy / Learn / OK: a marked place drawn from the stand-alone button art (layers.button.buy /
-        // learn / ok), or a button of the layout's own.
+        // learn / ok), or a button of the layout's own. The universities' (FUN_0083EEB0) are Learn
+        // (the mortarboard) on purchase_button and OK (the check mark) on close_button.
+        const bool university = dialog == "magic_university";
         const std::optional<engine4heroes::Rect> buyArea = firstArea( { "purchase_button", "purchase_icon", "learn_button", "ok_button" } );
-        const std::string buyArt = areaOf( "learn_button" ) ? "learn" : areaOf( "ok_button" ) && !areaOf( "purchase_button" ) && !areaOf( "purchase_icon" ) ? "ok" : "buy";
+        const std::string buyArt = university || areaOf( "learn_button" ) ? "learn"
+                                   : areaOf( "ok_button" ) && !areaOf( "purchase_button" ) && !areaOf( "purchase_icon" ) ? "ok"
+                                                                                                                       : "buy";
+        const std::string closeArt = university ? "ok" : "close";
         const std::optional<engine4heroes::Rect> closeArea = firstArea( { "close_button", "cancel_button" } );
+        // The universities' courses are toggle buttons (FUN_00840540 -> FUN_0084D7A0): the skill icon at
+        // layers.button.skill_frame's "icon" marker (82x82 at 18,17) under its frame - Released, or
+        // Pressed for the chosen course (Highlighted under the pointer).
+        static const std::vector<Piece> skillFrame = loadPieces( "layers.button.skill_frame.h4d" );
+        const Piece * frameIcon = university ? findPiece( skillFrame, "icon" ) : nullptr;
         static std::map<std::string, std::vector<Piece>> buttonArt;
         const auto buttonLooks = [&]( const std::string & kind ) -> const std::vector<Piece> & {
             auto found = buttonArt.find( kind );
@@ -4769,11 +5635,21 @@ namespace Game
             for ( size_t r = 0; r < ( twoRows ? 2u : 1u ); ++r )
                 ringAreas[r] = drawRingRow( scratch, twoRows ? static_cast<int32_t>( r ) + 1 : 0, ringOrigins[r], false );
         }
+        // The universities draw their close_button as OK themselves.
+        if ( university )
+            view.layout.buttons.erase( std::remove_if( view.layout.buttons.begin(), view.layout.buttons.end(), []( const Button & b ) { return b.name == "close_button"; } ),
+                                       view.layout.buttons.end() );
         const bool closeIsLayoutButton = view.layout.button( "close_button" ) != nullptr || view.layout.button( "cancel_button" ) != nullptr;
 
-        // One offer, or none (a guild's fee alone), is chosen from the start.
-        int32_t selected = offers.size() <= 1 ? 0 : -1;
-        std::string shownText = text;
+        // One offer, or none (a guild's fee alone), is chosen from the start; a town university's first
+        // (FUN_0083D7F0 sets +0x1DC to 0), and its text is the status from the start (FUN_0083FA40).
+        const bool status = heroes != nullptr && statusOf;
+        int32_t selected = offers.size() <= 1 || status ? 0 : -1;
+        std::string shownText = status && !offers.empty() ? statusOf( 0 ) : text;
+        const auto shownGold = [&]() -> std::string {
+            return heroes != nullptr && heroes->feeOf && selected >= 0 ? std::to_string( heroes->feeOf( selected ) ) : gold;
+        };
+        const auto canBuy = [&]() { return selected >= 0 && ( heroes == nullptr || !heroes->feeOf || heroes->feeOf( selected ) > 0 ); };
         engine4heroes::Image under;
         engine4heroes::Copy( display, under );
         const auto redraw = [&]() {
@@ -4788,6 +5664,20 @@ namespace Game
                 const engine4heroes::Sprite & icon = offers[i].icon;
                 if ( !icon.empty() )
                     engine4heroes::Blit( icon, display, box.x + ( box.width - icon.width() ) / 2, box.y + ( box.height - icon.height() ) / 2 );
+                if ( frameIcon != nullptr ) {
+                    // The frame placed so its "icon" marker lies on the icon, centred in icon_N.
+                    const int32_t iconX = box.x + ( box.width - frameIcon->sprite.width() ) / 2;
+                    const int32_t iconY = box.y + ( box.height - frameIcon->sprite.height() ) / 2;
+                    const bool chosen = static_cast<int32_t>( i ) == selected;
+                    const char * state = chosen ? "pressed" : events.isMouseCursorPosInArea( box ) ? "highlighted" : "released";
+                    const Piece * look = findPiece( skillFrame, state );
+                    if ( look == nullptr )
+                        look = findPiece( skillFrame, "released" );
+                    if ( look != nullptr )
+                        engine4heroes::Blit( look->sprite, display, iconX + look->sprite.x() - frameIcon->sprite.x(), iconY + look->sprite.y() - frameIcon->sprite.y() );
+                    drawCentred( offers[i].caption, captionAreas[i], engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                    continue;
+                }
                 // The chosen one framed in yellow.
                 if ( static_cast<int32_t>( i ) == selected && offers.size() > 1 ) {
                     const engine4heroes::Rect f{ box.x + ( box.width - icon.width() ) / 2 - 2, box.y + ( box.height - icon.height() ) / 2 - 2, icon.width() + 4, icon.height() + 4 };
@@ -4806,7 +5696,7 @@ namespace Game
                     if ( const engine4heroes::Sprite * icon = materialIcons()[0] )
                         engine4heroes::Blit( *icon, display, area->x + ( area->width - icon->width() ) / 2, area->y + ( area->height - icon->height() ) / 2 );
                 if ( const auto area = areaOf( "text_gold" ) )
-                    drawCentred( gold, *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                    drawCentred( shownGold(), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
             }
             if ( heroes != nullptr )
                 for ( size_t r = twoRows ? 2u : 1u; r-- > 0; ) {
@@ -4819,9 +5709,9 @@ namespace Game
                             drawStack( display, ( *ringArmies[r] )[i], ringAreas[r][i], &heroes->portrait );
                 }
             if ( buyArea && !buyIsLayoutButton )
-                drawButtonAt( buyArt, *buyArea, selected >= 0 );
+                drawButtonAt( buyArt, *buyArea, canBuy() );
             if ( closeArea && !closeIsLayoutButton )
-                drawButtonAt( "close", *closeArea, true );
+                drawButtonAt( closeArt, *closeArea, true );
             display.render();
         };
         redraw();
@@ -4835,7 +5725,7 @@ namespace Game
                 break;
             if ( closeArea && clickSound( events, *closeArea ) )
                 break;
-            if ( ( ( buyArea && clickSound( events, *buyArea ) ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) && selected >= 0 ) {
+            if ( canBuy() && ( ( buyArea && clickSound( events, *buyArea ) ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) ) {
                 chosen = selected;
                 break;
             }
@@ -4863,6 +5753,10 @@ namespace Game
             for ( const std::optional<engine4heroes::Rect> & area : { buyArea, closeArea } )
                 if ( area && events.isMouseCursorPosInArea( *area ) )
                     hover = *area;
+            if ( frameIcon != nullptr ) // the course frames light up under the pointer
+                for ( const engine4heroes::Rect & area : iconAreas )
+                    if ( events.isMouseCursorPosInArea( area ) )
+                        hover = area;
             const bool held = events.isMouseLeftButtonPressedInArea( hover );
             if ( changed || !( hover == lastHover ) || held != lastHeld ) {
                 lastHover = hover;
@@ -5172,8 +6066,13 @@ namespace Game
             unit( sell, buy, give, take );
             if ( buy == 0 )
                 return std::to_string( take );
-            return std::to_string( take ) + "/" + std::to_string( give );
+            return std::to_string( take ) + " / " + std::to_string( give ); // "%d / %d" (0x00A69E5C)
         };
+        // Preview: H4_MARKET_TRADE=<sold>,<bought> (material indices) opens with that pair picked.
+        if ( const char * pair = std::getenv( "H4_MARKET_TRADE" ); pair != nullptr && std::sscanf( pair, "%d,%d", &selling, &buying ) == 2 ) {
+            resetSlider();
+            slider.value = slider.maximum;
+        }
 
         engine4heroes::Image under;
         engine4heroes::Copy( display, under );
@@ -5204,8 +6103,19 @@ namespace Game
                     if ( m == buying )
                         frameAt( *box );
                 }
-                if ( const auto box = areaOf( "kingdom_" + key ) )
-                    drawCentred( withCommas( owned[static_cast<size_t>( m )] ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                if ( const auto box = areaOf( "kingdom_" + key ) ) {
+                    // The slider shows the kingdom as it will be after the trade (FUN_006C65B0).
+                    int32_t count = owned[static_cast<size_t>( m )];
+                    if ( selling >= 0 && buying >= 0 && selling != buying ) {
+                        int32_t give = 0, take = 0;
+                        unit( selling, buying, give, take );
+                        if ( m == selling )
+                            count -= slider.value * give;
+                        else if ( m == buying )
+                            count += slider.value * take;
+                    }
+                    drawCentred( withCommas( count ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                }
                 if ( const auto box = areaOf( key + "_exchange" ) ) {
                     if ( selling >= 0 )
                         drawCentred( rateText( selling, m ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
@@ -5220,12 +6130,12 @@ namespace Game
             if ( selling >= 0 && buying >= 0 && selling != buying ) {
                 int32_t give = 0, take = 0;
                 unit( selling, buying, give, take );
+                // The amounts under the two picked icons; `exchange_rate` is the bought amount. The
+                // layout's `qty_trade` (under the slider) is a name heroes4.exe never uses: nothing there.
                 if ( const auto box = areaOf( "qty_selling" ) )
                     drawCentred( withCommas( slider.value * give ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
                 if ( const auto box = areaOf( "exchange_rate" ) )
                     drawCentred( withCommas( slider.value * take ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
-                if ( const auto box = areaOf( "qty_trade" ) )
-                    drawCentred( rateText( selling, buying ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
                 slider.draw( display, &events );
             }
             display.render();
@@ -5271,6 +6181,9 @@ namespace Game
                 owned[static_cast<size_t>( buying )] += slider.value * take;
                 std::cout << "Traded " << slider.value * give << " " << keys[static_cast<size_t>( selling )] << " for " << slider.value * take << " "
                           << keys[static_cast<size_t>( buying )] << std::endl;
+                // A trade clears both picks (FUN_006C6670).
+                selling = -1;
+                buying = -1;
                 resetSlider();
                 changed = true;
             }
@@ -5287,6 +6200,949 @@ namespace Game
             const bool held = events.isMouseLeftButtonPressedInArea( hover ) || slider.dragging;
             if ( changed || !( hover == lastHover ) || held != lastHeld ) {
                 lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+    }
+
+    KingdomOverviewChoice showKingdomOverview( const KingdomOverview & overview )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        DialogView view;
+        if ( !prepareDialog( view, "", "kingdom_overview.layout", display.width(), display.height() ) )
+            return {};
+        static constexpr std::array<const char *, H4Map::MATERIAL_COUNT> keys{ "gold", "wood", "ore", "crystal", "sulfur", "mercury", "gems" };
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        // The texts and the scroll bar are the dialog's own.
+        const auto own = []( const std::string & name ) {
+            return name == "title" || name == "scrollbar" || name == "views" || endsWith( name, "_earned" ) || endsWith( name, "_owned" );
+        };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
+                               view.layout.art.end() );
+        // The close button is the check mark (button.ok), as heroes4.exe shows it.
+        for ( Button & b : view.layout.buttons )
+            if ( b.name == "close_button" )
+                b.name = "ok_button";
+        // The views go in the layout's "Views" area, each a layers.dialog.kingdom_overview.<view> whose rows
+        // (Town_1..3, Army_1..5, Hero_1..5) are each laid out as the first: the Town List (FUN_00758BE0 /
+        // FUN_00758DB0), the Army List (FUN_00753B20 / FUN_00753DB0) and the Hero List (FUN_00754EE0 /
+        // FUN_00756EC0, with the selected hero's panel on the right).
+        enum class Shown
+        {
+            Towns,
+            Armies,
+            Heroes
+        };
+        Shown shown = Shown::Towns; // the ctor's FUN_0075A1F0(0)
+        if ( std::getenv( "H4_OVERVIEW_ARMIES" ) != nullptr ) // preview: open on the Army List
+            shown = Shown::Armies;
+        if ( std::getenv( "H4_OVERVIEW_HEROES" ) != nullptr ) // preview: open on the Hero List
+            shown = Shown::Heroes;
+        const std::vector<Piece> townView = loadPieces( "layers.dialog.kingdom_overview.town_list.h4d" );
+        const std::vector<Piece> armyView = loadPieces( "layers.dialog.kingdom_overview.army_list.h4d" );
+        const std::vector<Piece> heroView = loadPieces( "layers.dialog.kingdom_overview.hero_list.h4d" );
+        const std::optional<engine4heroes::Rect> viewsArea = areaOf( "views" );
+        const engine4heroes::Point viewOrigin = viewsArea ? engine4heroes::Point{ viewsArea->x, viewsArea->y } : engine4heroes::Point{ view.offsetX + 56, view.offsetY + 37 };
+        const auto piecePlace = [&]( const std::vector<Piece> & pieces, const std::string & rowName, const std::string & name,
+                                     const size_t row ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( pieces, name );
+            const Piece * rowArea = findPiece( pieces, rowName + "_" + std::to_string( row + 1 ) );
+            if ( piece == nullptr || rowArea == nullptr )
+                return std::nullopt;
+            return engine4heroes::Rect{ viewOrigin.x + piece->sprite.x(), viewOrigin.y + rowArea->sprite.y() + piece->sprite.y(), piece->sprite.width(),
+                                        piece->sprite.height() };
+        };
+        const auto rowPiece = [&]( const std::string & name, const size_t row ) { return piecePlace( townView, "town", name, row ); };
+        const auto armyPiece = [&]( const std::string & name, const size_t row ) { return piecePlace( armyView, "army", name, row ); };
+        const auto heroPiece = [&]( const std::string & name, const size_t row ) { return piecePlace( heroView, "hero", name, row ); };
+        // The hero panel's pieces, where they are (not per row).
+        const auto panelPiece = [&]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( heroView, name );
+            if ( piece == nullptr )
+                return std::nullopt;
+            return engine4heroes::Rect{ viewOrigin.x + piece->sprite.x(), viewOrigin.y + piece->sprite.y(), piece->sprite.width(), piece->sprite.height() };
+        };
+        // Three towns, five armies or five heroes at a time; the scroll bar from one more (FUN_0075A1F0 /
+        // FUN_00754CD0 / FUN_007580F0).
+        const auto rowsShown = [&]() -> size_t { return shown == Shown::Towns ? 3 : 5; };
+        const auto maximumOffset = [&]() -> size_t {
+            const size_t count = shown == Shown::Towns ? overview.towns.size() : shown == Shown::Armies ? overview.armies.size() : overview.heroes.size();
+            return count > rowsShown() ? count - rowsShown() : 0;
+        };
+        size_t offset = 0;
+        // The army whose row has Army_Frame_Highlight (window +0xE4, the first at the start; FUN_0075A8B0).
+        size_t selectedArmy = 0;
+        // The hero the panel shows (window +0x190; the ctor selects the first, FUN_0075AB10(0)).
+        size_t selectedHero = 0;
+        // A town's picture is the town list's (layers.town.list: its town and map windows and frame) at
+        // the row's "Town_list".
+        const TownListArt & listArt = townListArt();
+        const auto pictureArea = [&]( const size_t row ) -> std::optional<engine4heroes::Rect> {
+            const std::optional<engine4heroes::Rect> box = rowPiece( "town_list", row );
+            if ( !box || listArt.frame == nullptr )
+                return std::nullopt;
+            return engine4heroes::Rect{ box->x, box->y, listArt.frame->sprite.x() + listArt.frame->sprite.width(), listArt.frame->sprite.y() + listArt.frame->sprite.height() };
+        };
+        const std::string perDay = Town::stringsText( "day.text" ).empty() ? std::string( "day" ) : Town::stringsText( "day.text" );
+        const auto blitViewPiece = [&]( const std::vector<Piece> & pieces, const char * name, const std::optional<engine4heroes::Rect> & at ) {
+            const Piece * piece = findPiece( pieces, name );
+            if ( piece != nullptr && !piece->marker && at )
+                engine4heroes::Blit( piece->sprite, display, at->x, at->y );
+        };
+        // Seven rings in a row's Garrison_Rings, centred, with the stacks in them (FUN_006439C0).
+        const auto drawArmyRings = [&]( const std::optional<engine4heroes::Rect> & box, const TownArmy & slots ) {
+            if ( !box )
+                return;
+            const Piece * left = townRingArt().find( "left" );
+            const Piece * middle = townRingArt().find( "middle" );
+            const Piece * right = townRingArt().find( "right" );
+            if ( left == nullptr || middle == nullptr || right == nullptr )
+                return;
+            const int32_t width = left->sprite.width() + 5 * middle->sprite.width() + right->sprite.width();
+            const std::array<engine4heroes::Rect, 7> portraits
+                = drawRingRow( display, 0, { box->x + ( box->width - width ) / 2, box->y + ( box->height - left->sprite.height() ) / 2 }, true );
+            for ( size_t i = 0; i < portraits.size(); ++i )
+                if ( !slots[i].empty() )
+                    drawStack( display, slots[i], portraits[i], &overview.heroPortrait );
+        };
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto drawTown = [&]( const KingdomOverviewTown & town, const size_t row ) {
+            for ( const char * name : { "ring_background", "garrison_scroll", "hire_scroll", "gold_scroll", "gold" } )
+                blitViewPiece( townView, name, rowPiece( name, row ) );
+            if ( const std::optional<engine4heroes::Rect> box = pictureArea( row ) ) {
+                if ( listArt.town != nullptr )
+                    drawListTownPicture( display, town.entry,
+                                         { box->x + listArt.town->sprite.x(), box->y + listArt.town->sprite.y(), listArt.town->sprite.width(), listArt.town->sprite.height() } );
+                if ( listArt.map != nullptr ) {
+                    const engine4heroes::Rect window{ box->x + listArt.map->sprite.x(), box->y + listArt.map->sprite.y(), listArt.map->sprite.width(),
+                                                      listArt.map->sprite.height() };
+                    engine4heroes::Fill( display, window.x, window.y, window.width, window.height, 0xFF000000u );
+                    const engine4heroes::Sprite & map = overview.townListMap;
+                    if ( !map.empty() ) {
+                        const int32_t mapX = window.x + ( window.width - map.width() ) / 2, mapY = window.y + ( window.height - map.height() ) / 2;
+                        engine4heroes::Blit( map, 0, 0, display, mapX, mapY, std::min( map.width(), window.width ), std::min( map.height(), window.height ) );
+                        if ( listArt.marker != nullptr && town.entry.mapMarker.x >= 0 )
+                            engine4heroes::Blit( listArt.marker->sprite, display, mapX + town.entry.mapMarker.x - listArt.marker->sprite.width() / 2,
+                                                 mapY + town.entry.mapMarker.y - listArt.marker->sprite.height() / 2 );
+                    }
+                }
+                if ( listArt.frame != nullptr )
+                    engine4heroes::Blit( listArt.frame->sprite, display, box->x + listArt.frame->sprite.x(), box->y + listArt.frame->sprite.y() );
+            }
+            if ( const auto box = rowPiece( "garrison_text", row ) )
+                drawCentred( Town::stringsText( "kingdom_overview_garrison.misc" ), *box, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            if ( const auto box = rowPiece( "hire_text", row ) )
+                drawCentred( Town::stringsText( "kingdom_overview_hire.misc" ), *box, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            if ( const auto box = rowPiece( "gold_text", row ) )
+                drawCentred( withCommas( town.gold ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            // The garrison: the town's army display (FUN_006439C0), one row of seven rings in Garrison_Rings.
+            if ( const auto box = rowPiece( "garrison_rings", row ) ) {
+                const Piece * left = townRingArt().find( "left" );
+                const int32_t y = box->y + ( left != nullptr ? ( box->height - left->sprite.height() ) / 2 : 0 );
+                const std::array<engine4heroes::Rect, 7> portraits = drawRingRow( display, 0, { box->x, y }, true );
+                for ( size_t i = 0; i < portraits.size(); ++i )
+                    if ( !town.garrison[i].empty() )
+                        drawStack( display, town.garrison[i], portraits[i], &overview.heroPortrait );
+            }
+            // For hire: a ring per dwelling built (t_town_creature_window, FUN_00751900), six in Hire_Rings,
+            // each with the creatures ready.
+            if ( const auto box = rowPiece( "hire_rings", row ) ) {
+                // Centred in the area, over Ring_Background's six ring shadows (FUN_00751900 offsets by half a width).
+                const Piece * left = townRingArt().find( "left" );
+                const Piece * middle = townRingArt().find( "middle" );
+                const Piece * right = townRingArt().find( "right" );
+                const int32_t width = left != nullptr && middle != nullptr && right != nullptr ? left->sprite.width() + 4 * middle->sprite.width() + right->sprite.width() : 0;
+                const int32_t y = box->y + ( left != nullptr ? ( box->height - left->sprite.height() ) / 2 : 0 );
+                const std::array<engine4heroes::Rect, 7> portraits = drawRingRow( display, 0, { box->x + ( box->width - width ) / 2, y }, true, -1, nullptr, nullptr, 6 );
+                for ( size_t i = 0; i < town.forHire.size() && i < 6; ++i ) {
+                    const auto & [creature, ready] = town.forHire[i];
+                    if ( creature < 0 )
+                        continue; // an empty ring before the creature portal's
+                    if ( const engine4heroes::Sprite * picture = creaturePicture( Town::creatureInfoById( creature ), false ) )
+                        engine4heroes::Blit( *picture, display, portraits[i].x + ( portraits[i].width - picture->width() ) / 2,
+                                             portraits[i].y + ( portraits[i].height - picture->height() ) / 2 );
+                    drawCountInset( display, { portraits[i].x, portraits[i].y }, ready );
+                }
+            }
+        };
+        // One army's row (FUN_00753DB0): its leader's portrait in Army_Leader's frame (Army_Frame_Highlight
+        // on the selected army's row), the movement and strength bars (FUN_00754800), the whole map in Frame
+        // with the army's place marked, and its seven slots over Ring_Background.
+        const auto drawArmy = [&]( const KingdomOverviewArmy & army, const size_t row, const bool selected ) {
+            blitViewPiece( armyView, "ring_background", armyPiece( "ring_background", row ) );
+            if ( const auto box = armyPiece( "portrait", row ) ) {
+                const engine4heroes::Sprite * picture = army.hero >= 0 ? ( overview.heroPortrait ? overview.heroPortrait( army.hero ) : nullptr )
+                                                                       : creaturePicture( Town::creatureInfoById( army.leaderCreature ), false );
+                if ( picture != nullptr )
+                    engine4heroes::Blit( *picture, display, box->x + ( box->width - picture->width() ) / 2, box->y + ( box->height - picture->height() ) / 2 );
+            }
+            blitViewPiece( armyView, selected ? "army_frame_highlight" : "army_leader", armyPiece( selected ? "army_frame_highlight" : "army_leader", row ) );
+            // A bar shows its bottom rows: movement height x left / 1500; strength on a log scale from 100
+            // (empty) to 18000 (full), as the adventure panel's rings (the doubles at 0x0097B308..0x0097B318).
+            const auto bar = [&]( const char * name, const int32_t fillOf ) {
+                const Piece * piece = findPiece( armyView, name );
+                const std::optional<engine4heroes::Rect> at = armyPiece( name, row );
+                if ( piece == nullptr || !at )
+                    return;
+                const int32_t fill = std::clamp( fillOf, 0, at->height );
+                if ( fill > 0 )
+                    engine4heroes::Blit( piece->sprite, 0, at->height - fill, display, at->x, at->y + at->height - fill, at->width, fill );
+            };
+            if ( const auto box = armyPiece( "move_bar", row ) )
+                bar( "move_bar", box->height * army.movement / 1500 );
+            if ( const auto box = armyPiece( "mana_bar", row ); box && army.strength > 0 ) {
+                const int32_t value = static_cast<int32_t>( ( std::log( static_cast<double>( army.strength ) ) - std::log( 100.0 ) ) * 1000.0 );
+                const int32_t full = static_cast<int32_t>( ( std::log( 18000.0 ) - std::log( 100.0 ) ) * 1000.0 );
+                bar( "mana_bar", box->height * value / full );
+            }
+            if ( const auto window = armyPiece( "map", row ) ) {
+                engine4heroes::Fill( display, window->x, window->y, window->width, window->height, 0xFF000000u );
+                const engine4heroes::Sprite & map = overview.armyMap;
+                if ( !map.empty() ) {
+                    const int32_t mapX = window->x + ( window->width - map.width() ) / 2, mapY = window->y + ( window->height - map.height() ) / 2;
+                    engine4heroes::Blit( map, 0, 0, display, mapX, mapY, std::min( map.width(), window->width ), std::min( map.height(), window->height ) );
+                    const Piece * marker = findPiece( armyView, "marker" );
+                    if ( marker != nullptr && army.mapMarker.x >= 0 )
+                        engine4heroes::Blit( marker->sprite, display, mapX + army.mapMarker.x - marker->sprite.width() / 2, mapY + army.mapMarker.y - marker->sprite.height() / 2 );
+                }
+            }
+            blitViewPiece( armyView, "frame", armyPiece( "frame", row ) );
+            drawArmyRings( armyPiece( "garrison_rings", row ), army.slots );
+        };
+        const auto blitAt = [&]( const engine4heroes::Sprite * image, const std::optional<engine4heroes::Rect> & box ) {
+            if ( image != nullptr && box )
+                engine4heroes::Blit( *image, display, box->x + ( box->width - image->width() ) / 2, box->y + ( box->height - image->height() ) / 2 );
+        };
+        // A two-state look of the hero view (Portrait_ / Bio_ / SpellBook_): Pressed while held or `down`,
+        // Highlighted under the pointer, else Released.
+        const auto drawLook = [&]( const std::string & base, const std::optional<engine4heroes::Rect> & at, const bool down ) {
+            if ( !at )
+                return;
+            const bool held = events.isMouseLeftButtonPressedAndHeldInArea( *at );
+            const bool over = events.isMouseCursorPosInArea( *at );
+            const Piece * look = findPiece( heroView, base + ( down || held ? "_pressed" : over ? "_highlighted" : "_released" ) );
+            if ( look == nullptr )
+                look = findPiece( heroView, base + "_released" );
+            if ( look != nullptr )
+                engine4heroes::Blit( look->sprite, display, at->x, at->y );
+        };
+        // One hero's row (FUN_00756EC0): its portrait as a button (Pressed for the hero the panel shows), the
+        // name on Name_Scroll, and its primary skills (FUN_00729D30: those of the nine it has, in id order)
+        // in Primary_1..5 under Mini_Skill_Frame.
+        const auto drawHero = [&]( const KingdomOverviewHero & hero, const size_t row, const bool selected ) {
+            blitViewPiece( heroView, "primary_skills_background", heroPiece( "primary_skills_background", row ) );
+            size_t primary = 0;
+            for ( const auto & [skill, mastery] : hero.skills )
+                if ( skill < 9 && primary < 5 )
+                    blitAt( overview.skillIcon ? overview.skillIcon( skill, mastery ) : nullptr, heroPiece( "primary_" + std::to_string( ++primary ), row ) );
+            blitViewPiece( heroView, "mini_skill_frame", heroPiece( "mini_skill_frame", row ) );
+            drawLook( "portrait", heroPiece( "portrait_released", row ), selected );
+            blitAt( overview.heroPortrait ? overview.heroPortrait( hero.hero ) : nullptr, heroPiece( "hero_portrait", row ) );
+            blitViewPiece( heroView, "name_scroll", heroPiece( "name_scroll", row ) );
+            if ( const auto box = heroPiece( "hero_text", row ) )
+                drawCentred( hero.name, *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+        };
+        // The selected hero's panel (FUN_00758310 / FUN_00757FE0): the statistics' icons and texts, morale and
+        // luck with their icons, the Bio button, and the skill grid - one row per primary skill in the order
+        // the hero has them (at most five), its skills in id order across (at most four).
+        const auto drawHeroPanel = [&]( const KingdomOverviewHero & hero ) {
+            for ( const char * name : { "background", "skill_frame", "melee", "hit_points", "spell_points", "experience", "speed", "move" } )
+                blitViewPiece( heroView, name, panelPiece( name ) );
+            const auto write = [&]( const char * name, const std::string & text ) {
+                if ( const auto box = panelPiece( name ) )
+                    drawCentred( text, *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            };
+            write( "damage_text", hero.damage );
+            write( "health_text", hero.health );
+            write( "spell_points_text", hero.spellPoints );
+            write( "experience_text", hero.experience );
+            write( "speed_text", hero.speed );
+            write( "movement_text", hero.movement );
+            write( "morale_text", std::to_string( hero.morale ) );
+            write( "luck_text", std::to_string( hero.luck ) );
+            if ( overview.moraleIcon ) {
+                blitAt( overview.moraleIcon( true, hero.morale ), panelPiece( "morale" ) );
+                blitAt( overview.moraleIcon( false, hero.luck ), panelPiece( "luck" ) );
+            }
+            drawLook( "bio", panelPiece( "bio_released" ), false );
+            // The grid: skill_1..4 give the columns, skill_1's and skill_row_2..5's tops the rows.
+            const std::optional<engine4heroes::Rect> first = panelPiece( "skill_1" );
+            if ( !first || !overview.skillIcon )
+                return;
+            std::array<int32_t, 9> rowOf;
+            rowOf.fill( -1 );
+            std::array<int32_t, 5> used{};
+            int32_t rows = 0;
+            for ( const auto & [skill, mastery] : hero.skills ) {
+                const int32_t tree = skill < 9 ? skill : ( skill - 9 ) / 3;
+                if ( tree < 0 || tree >= 9 )
+                    continue;
+                if ( rowOf[static_cast<size_t>( tree )] < 0 ) {
+                    if ( rows == 5 )
+                        continue;
+                    rowOf[static_cast<size_t>( tree )] = rows++;
+                }
+                const int32_t r = rowOf[static_cast<size_t>( tree )];
+                const int32_t column = used[static_cast<size_t>( r )]++;
+                if ( column >= 4 )
+                    continue;
+                const std::optional<engine4heroes::Rect> columnBox = panelPiece( "skill_" + std::to_string( column + 1 ) );
+                const std::optional<engine4heroes::Rect> rowBox = r == 0 ? first : panelPiece( "skill_row_" + std::to_string( r + 1 ) );
+                if ( columnBox && rowBox )
+                    blitAt( overview.skillIcon( skill, mastery ), engine4heroes::Rect{ columnBox->x, rowBox->y, columnBox->width, columnBox->height } );
+            }
+        };
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            if ( const auto area = areaOf( "title" ) )
+                drawCentred( Town::stringsText( "kingdom_overview_title.misc" ), *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            for ( size_t m = 0; m < keys.size(); ++m ) {
+                // "%s/%s" with day.text (FUN_00752180), and what the kingdom has under it.
+                // On one line: "32,000/day" is wider than Gold_earned and would wrap after "da".
+                if ( const auto box = areaOf( std::string( keys[m] ) + "_earned" ) ) {
+                    const engine4heroes::Text label{ withCommas( overview.earned[m] ) + "/" + perDay, { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
+                    label.draw( box->x + ( box->width - label.width() ) / 2, box->y + ( box->height - label.height() ) / 2, display );
+                }
+                if ( const auto box = areaOf( std::string( keys[m] ) + "_owned" ) )
+                    drawCentred( withCommas( overview.owned[m] ), *box, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            }
+            if ( shown == Shown::Towns )
+                for ( size_t row = 0; row < rowsShown() && offset + row < overview.towns.size(); ++row )
+                    drawTown( overview.towns[offset + row], row );
+            else if ( shown == Shown::Armies )
+                for ( size_t row = 0; row < rowsShown() && offset + row < overview.armies.size(); ++row )
+                    drawArmy( overview.armies[offset + row], row, offset + row == selectedArmy );
+            else {
+                for ( size_t row = 0; row < rowsShown() && offset + row < overview.heroes.size(); ++row )
+                    drawHero( overview.heroes[offset + row], row, offset + row == selectedHero );
+                if ( selectedHero < overview.heroes.size() )
+                    drawHeroPanel( overview.heroes[selectedHero] );
+            }
+            if ( maximumOffset() > 0 )
+                if ( const auto bar = areaOf( "scrollbar" ) )
+                    drawTownListScrollbar( display, *bar, offset, maximumOffset(), &events );
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return {};
+        const auto buttonArea = [&view]( const Button & b ) {
+            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        };
+        const engine4heroes::Rect listArea = viewsArea ? *viewsArea : engine4heroes::Rect{ viewOrigin.x, viewOrigin.y, 711, 457 };
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        bool thumbDragged = false;
+        KingdomOverviewChoice chosen;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) || events.MouseClickRight() )
+                break;
+            const Button * close = view.layout.button( "ok_button" );
+            if ( close != nullptr && clickSound( events, buttonArea( *close ) ) )
+                break;
+            bool changed = false;
+            // The view buttons (FUN_0075A440 / FUN_0075A480): the other view goes, this one shows from its top.
+            for ( const auto & [name, to] :
+                  { std::pair<const char *, Shown>{ "town_list", Shown::Towns }, { "army_list", Shown::Armies }, { "hero_list", Shown::Heroes } } )
+                if ( const Button * b = view.layout.button( name ); b != nullptr && clickSound( events, buttonArea( *b ) ) ) {
+                    shown = to;
+                    offset = 0;
+                    thumbDragged = false;
+                    changed = true;
+                }
+            if ( shown == Shown::Towns ) {
+                for ( size_t row = 0; row < rowsShown() && offset + row < overview.towns.size(); ++row )
+                    if ( const std::optional<engine4heroes::Rect> box = pictureArea( row ); box && clickSound( events, *box ) )
+                        chosen.town = static_cast<int32_t>( offset + row );
+            }
+            else if ( shown == Shown::Heroes ) {
+                // A click on a hero's portrait shows it in the panel (FUN_0075AB10); the window stays open.
+                for ( size_t row = 0; row < rowsShown() && offset + row < overview.heroes.size(); ++row )
+                    if ( const auto box = heroPiece( "portrait_released", row ); box && clickSound( events, *box ) && selectedHero != offset + row ) {
+                        selectedHero = offset + row;
+                        changed = true;
+                    }
+                // Bio: the hero's biography (table.heroes).
+                if ( const auto box = panelPiece( "bio_released" ); box && selectedHero < overview.heroes.size() && clickSound( events, *box ) ) {
+                    const KingdomOverviewHero & hero = overview.heroes[selectedHero];
+                    Game::showAdventureMessage( hero.name, hero.biography, {} );
+                    redraw();
+                }
+            }
+            else {
+                // A click on an army's leader (FUN_0075A8B0, bound to its portrait button).
+                for ( size_t row = 0; row < rowsShown() && offset + row < overview.armies.size(); ++row )
+                    if ( const std::optional<engine4heroes::Rect> box = armyPiece( "army_leader", row ); box && clickSound( events, *box ) ) {
+                        selectedArmy = offset + row;
+                        chosen.army = static_cast<int32_t>( offset + row );
+                    }
+            }
+            if ( chosen.town >= 0 || chosen.army >= 0 )
+                break;
+            if ( maximumOffset() > 0 ) {
+                const size_t maximum = maximumOffset();
+                const std::optional<engine4heroes::Rect> bar = areaOf( "scrollbar" );
+                size_t next = offset;
+                if ( bar ) {
+                    // The thumb drags (the list follows it along the track) and a click beside it moves a
+                    // page; track and thumb as drawTownListScrollbar lays them out (Up 50, Down 56, Thumb 27).
+                    const int32_t trackTop = bar->y + 50, trackBottom = bar->y + bar->height - 56;
+                    const int32_t travel = std::max( 1, trackBottom - trackTop - 27 );
+                    const int32_t thumbY = trackTop + static_cast<int32_t>( std::min( offset, maximum ) * static_cast<size_t>( travel ) / maximum );
+                    const engine4heroes::Rect track{ bar->x, trackTop, bar->width, trackBottom - trackTop };
+                    const engine4heroes::Rect thumb{ bar->x, thumbY, bar->width, 27 };
+                    const engine4heroes::Point pointer = events.getMouseCursorPos();
+                    if ( !events.isMouseLeftButtonPressed() ) {
+                        if ( thumbDragged )
+                            events.MouseClickLeft(); // letting go of the thumb is not a click on the track
+                        thumbDragged = false;
+                    }
+                    else if ( !thumbDragged && events.isMouseLeftButtonPressedInArea( thumb ) )
+                        thumbDragged = true;
+                    if ( thumbDragged ) {
+                        const int32_t along = std::clamp( pointer.y - trackTop - 13, 0, travel );
+                        next = ( static_cast<size_t>( along ) * maximum + static_cast<size_t>( travel ) / 2 ) / static_cast<size_t>( travel );
+                    }
+                    else if ( events.MouseClickLeft( track ) )
+                        next = pointer.y < thumbY ? ( offset > rowsShown() ? offset - rowsShown() : 0 ) : std::min( maximum, offset + rowsShown() );
+                }
+                int32_t step = 0;
+                if ( events.isMouseWheelUpInArea( listArea ) || ( bar && clickSound( events, { bar->x, bar->y, bar->width, 50 } ) ) )
+                    step = -1;
+                else if ( events.isMouseWheelDownInArea( listArea ) || ( bar && clickSound( events, { bar->x, bar->y + bar->height - 56, bar->width, 56 } ) ) )
+                    step = 1;
+                next = static_cast<size_t>( std::clamp<int64_t>( static_cast<int64_t>( next ) + step, 0, static_cast<int64_t>( maximum ) ) );
+                if ( next != offset ) {
+                    offset = next;
+                    changed = true;
+                }
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const Button & b : view.layout.buttons )
+                if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
+                    hover = buttonArea( b );
+            if ( shown == Shown::Heroes ) {
+                std::vector<std::optional<engine4heroes::Rect>> looks{ panelPiece( "bio_released" ) };
+                for ( size_t row = 0; row < rowsShown() && offset + row < overview.heroes.size(); ++row )
+                    looks.push_back( heroPiece( "portrait_released", row ) );
+                for ( const std::optional<engine4heroes::Rect> & box : looks )
+                    if ( box && events.isMouseCursorPosInArea( *box ) )
+                        hover = *box;
+            }
+            if ( maximumOffset() > 0 )
+                if ( const std::optional<engine4heroes::Rect> bar = areaOf( "scrollbar" ) )
+                    for ( const engine4heroes::Rect & arrow : { engine4heroes::Rect{ bar->x, bar->y, bar->width, 50 }, engine4heroes::Rect{ bar->x, bar->y + bar->height - 56, bar->width, 56 } } )
+                        if ( events.isMouseCursorPosInArea( arrow ) )
+                            hover = arrow;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return chosen;
+    }
+
+    int32_t showSpellBook( const SpellBookView & book )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        DialogView view;
+        if ( !prepareDialog( view, "", "spell_book", display.width(), display.height() ) )
+            return -1;
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        const auto pieceOf = [&view]( const std::string & name ) { return findPiece( view.layout.pieces, name ); };
+        // What the window draws itself: the pages' frames and the spell slot's template (drawn per spell), the
+        // Information buttons (one per spell), and the markers.
+        const auto own = []( const std::string & name ) {
+            return name == "spell_name_background" || name == "spell_name_2_background" || name == "name_background" || name == "cost_background"
+                   || name == "header_background";
+        };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
+                               view.layout.art.end() );
+        const Button * informationLook = nullptr;
+        for ( const Button & b : view.layout.buttons )
+            if ( b.name == "information" )
+                informationLook = &b;
+        const Button information = informationLook != nullptr ? *informationLook : Button{};
+        view.layout.buttons.erase( std::remove_if( view.layout.buttons.begin(), view.layout.buttons.end(), []( const Button & b ) { return b.name == "information" || b.name == "index_button"; } ),
+                                   view.layout.buttons.end() );
+
+        // The bookmarks (FUN_0086AF50): the eight categories (FUN_0086AC70's order: damage, curse, blessings,
+        // summoning, all, adventure, combat, items, by FUN_00864C30's flags) and the five schools.
+        struct Filter
+        {
+            const char * button;
+            const char * item; // table.interface "spellbook" row: the page title
+            std::function<bool( const Game::Spells::Info & )> keep;
+        };
+        const std::vector<Filter> filters{
+            { "damage", "damage", []( const Game::Spells::Info & s ) { return s.damage; } },
+            { "curse", "curse", []( const Game::Spells::Info & s ) { return s.curse; } },
+            { "blessings", "blessings", []( const Game::Spells::Info & s ) { return s.blessing; } },
+            { "summoning", "summoning", []( const Game::Spells::Info & s ) { return s.summoning; } },
+            { "all", "all", []( const Game::Spells::Info & ) { return true; } },
+            { "adventure", "adventure", []( const Game::Spells::Info & s ) { return s.adventure; } },
+            { "combat", "combat", []( const Game::Spells::Info & s ) { return s.combat; } },
+            { "items", "item", []( const Game::Spells::Info & ) { return false; } }, // 🟡 the artifacts' spells: none yet
+            { "life", "life", []( const Game::Spells::Info & s ) { return s.school == 0; } },
+            { "order", "order", []( const Game::Spells::Info & s ) { return s.school == 1; } },
+            { "death", "death", []( const Game::Spells::Info & s ) { return s.school == 2; } },
+            { "chaos", "chaos", []( const Game::Spells::Info & s ) { return s.school == 3; } },
+            { "nature", "nature", []( const Game::Spells::Info & s ) { return s.school == 4; } },
+        };
+        size_t filter = 5; // mode 2 (the adventure map) opens on the Adventure Spells (FUN_00868980)
+        // The spells shown: the filter's, by level then name (FUN_0086A270).
+        std::vector<const SpellBookSpell *> shown;
+        const auto refill = [&]() {
+            shown.clear();
+            for ( const SpellBookSpell & spell : book.spells )
+                if ( filters[filter].keep( Game::Spells::info( spell.spell ) ) )
+                    shown.push_back( &spell );
+            std::stable_sort( shown.begin(), shown.end(), []( const SpellBookSpell * a, const SpellBookSpell * b ) {
+                const Game::Spells::Info & x = Game::Spells::info( a->spell );
+                const Game::Spells::Info & y = Game::Spells::info( b->spell );
+                return x.level != y.level ? x.level < y.level : x.name < y.name;
+            } );
+        };
+        refill();
+        const auto titleOf = [&]( const char * item ) {
+            const std::string text = book.title ? book.title( item ) : std::string();
+            return text.empty() ? std::string( item ) : text;
+        };
+
+        // The spreads (FUN_0086E5F0): twelve spells, two to a row - the left page's rows at spell_1_row_1 /
+        // row_2 / row_3, the right page's at row_4..6 - each slot laid out as the first one (its icon at
+        // spell_1_row_1, the Information button, the cost, the name).
+        const Piece * slotIcon = pieceOf( "spell_1_row_1" );
+        const Piece * secondIcon = pieceOf( "spell_2_row_1" );
+        const auto slotOrigin = [&]( const size_t slot ) -> std::optional<engine4heroes::Point> {
+            if ( slotIcon == nullptr || secondIcon == nullptr )
+                return std::nullopt;
+            const size_t row = slot / 2, column = slot % 2;
+            static constexpr std::array<const char *, 6> rows{ "spell_1_row_1", "row_2", "row_3", "row_4", "row_5", "row_6" };
+            const Piece * rowPiece = pieceOf( rows[row] );
+            if ( rowPiece == nullptr )
+                return std::nullopt;
+            const int32_t x = rowPiece->sprite.x() + static_cast<int32_t>( column ) * ( secondIcon->sprite.x() - slotIcon->sprite.x() );
+            return engine4heroes::Point{ x + view.offsetX, rowPiece->sprite.y() + view.offsetY };
+        };
+        const auto inSlot = [&]( const std::string & name, const engine4heroes::Point & origin ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = pieceOf( name );
+            if ( piece == nullptr || slotIcon == nullptr )
+                return std::nullopt;
+            return engine4heroes::Rect{ origin.x + piece->sprite.x() - slotIcon->sprite.x(), origin.y + piece->sprite.y() - slotIcon->sprite.y(), piece->sprite.width(),
+                                        piece->sprite.height() };
+        };
+        size_t first = 0; // the first spell of the spread
+        int32_t detail = -1; // the Information pages: the left page's index in `shown` (even), -1 on the spreads
+
+        // The school's 52 px icons in icons.spellbook_frames' frame, and the 180 px one faded for a spell's page.
+        static constexpr std::array<const char *, 5> schoolNames{ "life", "order", "death", "chaos", "nature" };
+        static std::array<std::vector<Piece>, 5> icons52;
+        static std::array<std::vector<Piece>, 5> icons180;
+        static const std::vector<Piece> bookFrames = loadPieces( "layers.icons.spellbook_frames.h4d" );
+        const auto iconOf = [&]( const Game::Spells::Info & info, std::array<std::vector<Piece>, 5> & sets, const int32_t size ) -> const engine4heroes::Sprite * {
+            if ( info.school < 0 || info.school >= 5 )
+                return nullptr;
+            std::vector<Piece> & set = sets[static_cast<size_t>( info.school )];
+            if ( set.empty() )
+                set = loadPieces( Game::Spells::iconResource( info.school, size ) );
+            for ( const std::string & name : { lowerCase( info.name ), lowerCase( info.shortName ), lowerCase( info.keyword ) } )
+                if ( const Piece * piece = findPiece( set, name ); piece != nullptr && !piece->sprite.empty() )
+                    return &piece->sprite;
+            return nullptr;
+        };
+        const auto drawIcon = [&]( const Game::Spells::Info & info, const engine4heroes::Rect & at ) {
+            const Piece * marker = findPiece( bookFrames, "spell_icon" );
+            const Piece * frame = info.school >= 0 && info.school < 5 ? findPiece( bookFrames, schoolNames[static_cast<size_t>( info.school )] ) : nullptr;
+            if ( frame == nullptr )
+                frame = findPiece( bookFrames, "generic" );
+            if ( frame != nullptr )
+                engine4heroes::Blit( frame->sprite, display, at.x - ( marker != nullptr ? marker->sprite.x() : 7 ), at.y - ( marker != nullptr ? marker->sprite.y() : 6 ) );
+            if ( const engine4heroes::Sprite * icon = iconOf( info, icons52, 52 ) )
+                engine4heroes::Blit( *icon, display, at.x + ( at.width - icon->width() ) / 2, at.y + ( at.height - icon->height() ) / 2 );
+        };
+        const std::vector<Piece> castLooks = loadPieces( "layers.button.spellbook.cast_spell.h4d" );
+        const std::vector<Piece> indexLooks = loadPieces( "layers.button.spellbook.index.h4d" );
+        const auto drawLooks = [&]( const std::vector<Piece> & looks, const engine4heroes::Rect & at ) {
+            const bool held = events.isMouseLeftButtonPressedAndHeldInArea( at );
+            const Piece * look = findPiece( looks, held ? "pressed" : events.isMouseCursorPosInArea( at ) ? "highlighted" : "released" );
+            if ( look == nullptr )
+                look = findPiece( looks, "released" );
+            if ( look != nullptr )
+                engine4heroes::Blit( look->sprite, display, at.x + ( at.width - look->sprite.width() ) / 2, at.y + ( at.height - look->sprite.height() ) / 2 );
+        };
+        // The page frames: Spell_Name_Background (left) and Spell_Name_2_Background (right), the second's
+        // pieces being the first's moved across by the difference of the two.
+        const Piece * leftPage = pieceOf( "spell_name_background" );
+        const Piece * rightPage = pieceOf( "spell_name_2_background" );
+        const int32_t pageShift = leftPage != nullptr && rightPage != nullptr ? rightPage->sprite.x() - leftPage->sprite.x() : 333;
+        const auto onPage = [&]( const char * name, const int32_t page ) -> std::optional<engine4heroes::Rect> {
+            std::optional<engine4heroes::Rect> box = areaOf( name );
+            if ( box && page == 1 )
+                box->x += pageShift;
+            return box;
+        };
+        const std::vector<Piece> typeArt = loadPieces( "layers.icons.spells.type.h4d" );
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto drawSpread = [&]() {
+            // The category's banner (icons.spells.type, named as the bookmark) at header_icon, 5 px down (FUN_00868980).
+            if ( const auto box = areaOf( "header_icon" ) ) {
+                if ( const Piece * banner = findPiece( typeArt, filters[filter].button ) )
+                    engine4heroes::Blit( banner->sprite, display, box->x + ( box->width - banner->sprite.width() ) / 2, box->y + 5 );
+            }
+            for ( size_t slot = 0; slot < 12 && first + slot < shown.size(); ++slot ) {
+                const std::optional<engine4heroes::Point> origin = slotOrigin( slot );
+                if ( !origin )
+                    continue;
+                const SpellBookSpell & spell = *shown[first + slot];
+                const Game::Spells::Info & info = Game::Spells::info( spell.spell );
+                for ( const char * name : { "name_background", "cost_background" } )
+                    if ( const Piece * piece = pieceOf( name ) )
+                        if ( const auto at = inSlot( name, *origin ) )
+                            engine4heroes::Blit( piece->sprite, display, at->x, at->y );
+                if ( const auto at = inSlot( "spell_1_row_1", *origin ) )
+                    drawIcon( info, *at );
+                if ( information.released != nullptr )
+                    if ( const auto at = inSlot( "information_released", *origin ) ) {
+                        const engine4heroes::Sprite * look = events.isMouseLeftButtonPressedAndHeldInArea( *at ) && information.pressed != nullptr ? information.pressed
+                                                             : events.isMouseCursorPosInArea( *at ) && information.highlighted != nullptr       ? information.highlighted
+                                                                                                                                                : information.released;
+                        engine4heroes::Blit( *look, display, at->x, at->y );
+                    }
+                if ( const auto at = inSlot( "cost", *origin ) )
+                    drawCentred( std::to_string( spell.cost ), *at, engine4heroes::FontSize::SMALL, spell.castable ? engine4heroes::FontColor::GRAY : engine4heroes::FontColor::GRAY,
+                                 display );
+                if ( const auto at = inSlot( "name", *origin ) )
+                    drawCentred( spell.line.empty() ? info.name : spell.line, *at, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            }
+        };
+        // A spell's page (FUN_00870BA0): the page frame, the name on its title, the 180 px icon faded under the
+        // description (the help text and, when there is room, the flavour text), and Cast for a castable spell.
+        const auto drawSpellPage = [&]( const SpellBookSpell & spell, const int32_t page ) {
+            const Game::Spells::Info & info = Game::Spells::info( spell.spell );
+            if ( const Piece * frame = page == 0 ? leftPage : rightPage )
+                engine4heroes::Blit( frame->sprite, display, frame->sprite.x() + view.offsetX, frame->sprite.y() + view.offsetY );
+            if ( const auto box = onPage( "spell_name", page ) )
+                drawCentred( info.name, *box, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            if ( const auto box = onPage( "icon_silhouette", page ) )
+                if ( const engine4heroes::Sprite * icon = iconOf( info, icons180, 180 ) ) {
+                    engine4heroes::Sprite faded = *icon;
+                    uint32_t * pixel = faded.image();
+                    for ( size_t i = 0; i < static_cast<size_t>( faded.width() ) * static_cast<size_t>( faded.height() ); ++i )
+                        pixel[i] = ( pixel[i] & 0x00FFFFFFu ) | ( ( ( pixel[i] >> 24 ) * 4 / 16 ) << 24 );
+                    engine4heroes::Blit( faded, display, box->x + ( box->width - faded.width() ) / 2, box->y + ( box->height - faded.height() ) / 2 );
+                }
+            if ( const auto box = onPage( "spell_details", page ) )
+                drawIcon( info, *box );
+            if ( const auto box = onPage( "description_text", page ) ) {
+                std::string text = info.helpText;
+                const engine4heroes::Text withFlavour{ text + "\n\n" + info.flavorText, { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY } };
+                if ( !info.flavorText.empty() && withFlavour.height( box->width ) <= box->height )
+                    text += "\n\n" + info.flavorText;
+                const engine4heroes::Text body{ text, { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY } };
+                body.draw( box->x, box->y, box->width, display );
+            }
+            if ( spell.castable )
+                if ( const auto box = onPage( "cast_spell_detail", page ) )
+                    drawLooks( castLooks, *box );
+        };
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            if ( detail < 0 )
+                drawSpread();
+            else {
+                drawSpellPage( *shown[static_cast<size_t>( detail )], 0 );
+                if ( static_cast<size_t>( detail ) + 1 < shown.size() )
+                    drawSpellPage( *shown[static_cast<size_t>( detail ) + 1], 1 );
+                // Return to Index (button.spellbook.index), on the spell pages only.
+                if ( const auto box = areaOf( "index_button" ) )
+                    drawLooks( indexLooks, *box );
+            }
+            // The spell points (FUN_0086C1B0): current / maximum in Points_Frame.
+            if ( const auto box = areaOf( "points" ) )
+                drawCentred( std::to_string( book.spellPoints ) + "/" + std::to_string( book.maxSpellPoints ), *box, engine4heroes::FontSize::SMALL,
+                             engine4heroes::FontColor::GRAY, display );
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return -1;
+        const auto buttonArea = [&view]( const Button & b ) {
+            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        };
+        int32_t chosen = -1;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
+                break;
+            const Button * done = view.layout.button( "done" );
+            if ( done != nullptr && clickSound( events, buttonArea( *done ) ) )
+                break;
+            bool changed = false;
+            // A bookmark shows its spells from the first spread (FUN_00869E30).
+            for ( size_t f = 0; f < filters.size(); ++f )
+                if ( const Button * b = view.layout.button( filters[f].button ); b != nullptr && clickSound( events, buttonArea( *b ) ) ) {
+                    filter = f;
+                    refill();
+                    first = 0;
+                    detail = -1;
+                    changed = true;
+                }
+            // The page corners: a spread back or on, or on the Information pages the two spells before / after.
+            const Button * back = view.layout.button( "back" );
+            const Button * forward = view.layout.button( "forward" );
+            if ( back != nullptr && clickSound( events, buttonArea( *back ) ) ) {
+                if ( detail >= 2 )
+                    detail -= 2;
+                else if ( detail < 0 && first >= 12 )
+                    first -= 12;
+                changed = true;
+            }
+            if ( forward != nullptr && clickSound( events, buttonArea( *forward ) ) ) {
+                if ( detail >= 0 && static_cast<size_t>( detail ) + 2 < shown.size() )
+                    detail += 2;
+                else if ( detail < 0 && first + 12 < shown.size() )
+                    first += 12;
+                changed = true;
+            }
+            // Return to Index: back to the spreads, at the spread of the spell shown.
+            if ( const auto index = areaOf( "index_button" ); index && detail >= 0 && clickSound( events, *index ) ) {
+                first = static_cast<size_t>( detail ) / 12 * 12;
+                detail = -1;
+                changed = true;
+            }
+            if ( detail < 0 ) {
+                for ( size_t slot = 0; slot < 12 && first + slot < shown.size(); ++slot ) {
+                    const std::optional<engine4heroes::Point> origin = slotOrigin( slot );
+                    if ( !origin )
+                        continue;
+                    // Information: the spell's page and the next one (FUN_0086F7B0, pairs from an even index).
+                    if ( const auto at = inSlot( "information_released", *origin ); at && clickSound( events, *at ) ) {
+                        detail = static_cast<int32_t>( ( first + slot ) / 2 * 2 );
+                        changed = true;
+                        break;
+                    }
+                    // The icon of a castable spell casts it (LAB_0086AC40: the window closes with it).
+                    if ( const auto at = inSlot( "spell_1_row_1", *origin ); at && shown[first + slot]->castable && clickSound( events, *at ) ) {
+                        chosen = shown[first + slot]->spell;
+                        break;
+                    }
+                }
+            }
+            else {
+                for ( int32_t page = 0; page < 2; ++page ) {
+                    const size_t index = static_cast<size_t>( detail + page );
+                    if ( index < shown.size() && shown[index]->castable )
+                        if ( const auto box = onPage( "cast_spell_detail", page ); box && clickSound( events, *box ) )
+                            chosen = shown[index]->spell;
+                }
+            }
+            if ( chosen >= 0 )
+                break;
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const Button & b : view.layout.buttons )
+                if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
+                    hover = buttonArea( b );
+            for ( size_t slot = 0; detail < 0 && slot < 12 && first + slot < shown.size(); ++slot )
+                if ( const std::optional<engine4heroes::Point> origin = slotOrigin( slot ) )
+                    if ( const auto at = inSlot( "information_released", *origin ); at && events.isMouseCursorPosInArea( *at ) )
+                        hover = *at;
+            for ( int32_t page = 0; detail >= 0 && page < 2; ++page )
+                if ( const auto box = onPage( "cast_spell_detail", page ); box && events.isMouseCursorPosInArea( *box ) )
+                    hover = *box;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return chosen;
+    }
+
+    void showScenarioInformation( const ScenarioInformation & info )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        DialogView view;
+        if ( !prepareDialog( view, "", "scenario_information", display.width(), display.height() ) )
+            return;
+        // Every layer but the background marks where FUN_00817A20 puts a text, an icon or the button.
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return view.layout.pieces[i].name != "background"; } ),
+                               view.layout.art.end() );
+        view.layout.buttons.clear();
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        // The colours' flags with the team number over them (FUN_00818D20: "flag_%d" per player of the game,
+        // the colour's image from the table at 0x0098EBB8 and "team_%d" for player +0x2B8 + 1), and the
+        // difficulty icons (the names at 0x00987820: easy .. impossible).
+        static const std::vector<Piece> flags = loadPieces( "layers.icons.flags.55.h4d" );
+        static const std::vector<Piece> difficulties = loadPieces( "layers.icons.difficulty_60.h4d" );
+        static const std::vector<Piece> buttonArt = loadPieces( "layers.button.large.h4d" );
+        static constexpr std::array<const char *, 6> colorNames{ "red", "blue", "green", "orange", "purple", "teal" };
+        static constexpr std::array<const char *, 5> difficultyNames{ "easy", "normal", "hard", "expert", "impossible" };
+        const auto difficultyName = []( const int32_t difficulty ) { return difficultyNames[static_cast<size_t>( std::clamp( difficulty, 0, 4 ) )]; };
+        const auto blitPiece = [&]( const Piece * piece, const engine4heroes::Rect & area ) {
+            if ( piece != nullptr && !piece->sprite.empty() )
+                engine4heroes::Blit( piece->sprite, display, area.x + piece->sprite.x(), area.y + piece->sprite.y() );
+        };
+        // Text from the top-left of `box`, wrapped to its width, paragraphs at '\n', cut at its bottom.
+        const auto drawLeftWrapped = [&]( const std::string & text, const engine4heroes::FontSize size, const engine4heroes::Rect & box ) {
+            const engine4heroes::FontType font{ size, engine4heroes::FontColor::GRAY };
+            const int32_t lineHeight = engine4heroes::getFontHeight( size );
+            int32_t y = box.y;
+            const auto emit = [&]( const std::string & line ) {
+                if ( y + lineHeight <= box.y + box.height && !line.empty() )
+                    engine4heroes::Text{ line, font }.draw( box.x, y, display );
+                y += lineHeight;
+            };
+            std::istringstream paragraphs( text );
+            std::string paragraph;
+            while ( std::getline( paragraphs, paragraph ) ) {
+                std::istringstream words( paragraph );
+                std::string word, line;
+                while ( words >> word ) {
+                    const std::string candidate = line.empty() ? word : line + " " + word;
+                    if ( !line.empty() && engine4heroes::Text{ candidate, font }.width() > box.width ) {
+                        emit( line );
+                        line = word;
+                    }
+                    else
+                        line = candidate;
+                }
+                emit( line );
+            }
+        };
+        // The texts FUN_00818B20 writes (strings.text "scene_info_*"); Okay is the button's caption.
+        const std::array<std::pair<const char *, std::string>, 8> labels{ { { "map_name", info.name },
+                                                                          { "map_description_title", Town::stringsText( "scene_info_description_title.misc" ) },
+                                                                          { "victory_title", Town::stringsText( "scene_info_victory_title.misc" ) },
+                                                                          { "loss_title", Town::stringsText( "scene_info_loss_title.misc" ) },
+                                                                          { "difficulty", Town::stringsText( "scene_info_difficulty.misc" ) },
+                                                                          { "player_difficulty_text", Town::stringsText( "scene_info_player_difficulty.misc" ) },
+                                                                          { "map_difficulty_text", Town::stringsText( "scene_info_map_difficulty.misc" ) },
+                                                                          { "teams", Town::stringsText( "scene_info_teams.misc" ) } } };
+        const std::string okay = Town::stringsText( "scene_info_back.misc" ).empty() ? std::string( "Okay" ) : Town::stringsText( "scene_info_back.misc" );
+        const std::optional<engine4heroes::Rect> backMarker = areaOf( "back" );
+        const Piece * released = findPiece( buttonArt, "released" );
+        const std::optional<engine4heroes::Rect> backArea
+            = backMarker && released != nullptr
+                  ? std::optional<engine4heroes::Rect>( engine4heroes::Rect{ backMarker->x + ( backMarker->width - released->sprite.width() ) / 2,
+                                                                             backMarker->y + ( backMarker->height - released->sprite.height() ) / 2, released->sprite.width(),
+                                                                             released->sprite.height() } )
+                  : backMarker;
+        // The flags' places: the n-th player of the game at flag_<n>.
+        std::vector<std::pair<engine4heroes::Rect, size_t>> flagAreas;
+        for ( size_t i = 0; i < info.players.size() && i < 6; ++i )
+            if ( const auto area = areaOf( "flag_" + std::to_string( i + 1 ) ) )
+                flagAreas.emplace_back( *area, i );
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            for ( const auto & [name, text] : labels )
+                if ( const auto area = areaOf( name ) )
+                    drawCentred( text, *area, std::string( name ) == "map_name" ? engine4heroes::FontSize::LARGE : engine4heroes::FontSize::NORMAL,
+                                 engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "map_description" ) )
+                drawLeftWrapped( info.description, engine4heroes::FontSize::SMALL, { area->x + 6, area->y + 5, area->width - 12, area->height - 10 } );
+            if ( const auto area = areaOf( "victory_condition" ) )
+                drawLeftWrapped( info.victory, engine4heroes::FontSize::SMALL, { area->x + 6, area->y + 5, area->width - 12, area->height - 10 } );
+            if ( const auto area = areaOf( "loss_condition" ) )
+                drawLeftWrapped( info.loss, engine4heroes::FontSize::SMALL, { area->x + 6, area->y + 5, area->width - 12, area->height - 10 } );
+            if ( const auto area = areaOf( "map_difficulty" ) )
+                blitPiece( findPiece( difficulties, difficultyName( info.mapDifficulty ) ), *area );
+            if ( const auto area = areaOf( "player_difficulty" ) )
+                blitPiece( findPiece( difficulties, difficultyName( info.playerDifficulty ) ), *area );
+            for ( const auto & [area, i] : flagAreas ) {
+                const auto & [color, team] = info.players[i];
+                if ( color >= 0 && color < 6 )
+                    blitPiece( findPiece( flags, colorNames[static_cast<size_t>( color )] ), area );
+                if ( team >= 0 && team < 6 )
+                    blitPiece( findPiece( flags, "team_" + std::to_string( team + 1 ) ), area );
+            }
+            if ( backArea ) {
+                const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( *backArea );
+                const Piece * look = findPiece( buttonArt, pressed ? "pressed" : "released" );
+                const Piece * caption = findPiece( buttonArt, pressed ? "pressed_text" : "released_text" );
+                if ( look != nullptr )
+                    engine4heroes::Blit( look->sprite, display, backArea->x, backArea->y );
+                if ( caption != nullptr )
+                    drawCentred( okay, { backArea->x + caption->sprite.x(), backArea->y + caption->sprite.y(), caption->sprite.width(), caption->sprite.height() },
+                                 engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            }
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return;
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER )
+                 || ( backArea && clickSound( events, *backArea ) ) )
+                break;
+            // Right-click help (FUN_0074BE10): the difficulties "shared/difficulty_<name>", each flag
+            // "scenario_information/team_id", the button "scenario_information/close".
+            if ( events.isMouseRightButtonPressed() ) {
+                const engine4heroes::Point mouse = events.getMouseCursorPos();
+                std::string text;
+                engine4heroes::Rect at{ 0, 0, 0, 0 };
+                const auto offer = [&]( const std::optional<engine4heroes::Rect> & area, const std::string & window, const std::string & item ) {
+                    if ( text.empty() && area && ( *area & mouse ) ) {
+                        text = Game::interfaceRightClickText( window, item );
+                        at = *area;
+                    }
+                };
+                offer( areaOf( "map_difficulty" ), "shared", std::string( "difficulty_" ) + difficultyName( info.mapDifficulty ) );
+                offer( areaOf( "player_difficulty" ), "shared", std::string( "difficulty_" ) + difficultyName( info.playerDifficulty ) );
+                for ( const auto & flag : flagAreas )
+                    offer( flag.first, "scenario_information", "team_id" );
+                offer( backArea, "scenario_information", "close" );
+                if ( !text.empty() ) {
+                    showRightClickHelp( text, at.x + at.width / 2, at.y + at.height );
+                    redraw();
+                }
+                continue;
+            }
+            const bool held = backArea && events.isMouseLeftButtonPressedAndHeldInArea( *backArea );
+            if ( held != lastHeld ) {
                 lastHeld = held;
                 redraw();
             }

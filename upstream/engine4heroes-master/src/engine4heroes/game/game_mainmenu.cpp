@@ -45,7 +45,7 @@
 #include "game_adventuremap.h"
 #include "game_assets.h"
 #include "game_mainmenu_ui.h"
-#include "game_townscreen.h"
+#include "game_town.h"
 #include "h4d_file.h"
 #include "image.h"
 #include "image_tool.h"
@@ -1232,30 +1232,6 @@ namespace
     {
         const engine4heroes::Text text{ value, { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
         text.draw( x, y, output );
-    }
-
-    // Temporary developer shortcuts: one plain button per faction in the main menu's top left
-    // corner, each opening that faction's town screen directly. They are not part of the original
-    // UI and exist only while the town screen is being built.
-    constexpr int32_t townTestButtonWidth{ 104 };
-    constexpr int32_t townTestButtonHeight{ 22 };
-    constexpr int32_t townTestButtonGap{ 4 };
-
-    engine4heroes::Rect townTestButtonArea( const size_t index, const int32_t /*screenWidth*/ )
-    {
-        return { 8, 8 + static_cast<int32_t>( index ) * ( townTestButtonHeight + townTestButtonGap ), townTestButtonWidth, townTestButtonHeight };
-    }
-
-    void drawTownTestButtons( engine4heroes::Image & output, const int32_t screenWidth, const int32_t hovered )
-    {
-        for ( size_t i = 0; i < Game::townFactions.size(); ++i ) {
-            const engine4heroes::Rect area = townTestButtonArea( i, screenWidth );
-            const uint32_t fill = ( static_cast<int32_t>( i ) == hovered ) ? 0xFF6B5A38u : 0xFF2A2218u;
-            engine4heroes::Fill( output, area.x, area.y, area.width, area.height, fill );
-            engine4heroes::Fill( output, area.x, area.y, area.width, 1, 0xFF9A8A62u );
-            const engine4heroes::Text text{ Game::townName( Game::townFactions[i] ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
-            text.draw( area.x, area.y + 4, area.width, output );
-        }
     }
 
     void drawCheckbox( const bool checked, const bool hovered, const int32_t x, const int32_t y, engine4heroes::Image & output,
@@ -3616,8 +3592,6 @@ namespace Game
         multiplayerButton.draw();
         quitButton.draw();
 
-        drawTownTestButtons( display, display.width(), -1 );
-
         display.render();
 
         AudioManager::PlayMusicAsync( AudioId::MAIN_MENU, Music::PlaybackMode::REWIND_AND_PLAY_INFINITE );
@@ -3635,32 +3609,6 @@ namespace Game
             optionsButton.drawOnState( eventHandler.isMouseLeftButtonPressedAndHeldInArea( optionsButton.area() ) );
             multiplayerButton.drawOnState( eventHandler.isMouseLeftButtonPressedAndHeldInArea( multiplayerButton.area() ) );
             quitButton.drawOnState( eventHandler.isMouseLeftButtonPressedAndHeldInArea( quitButton.area() ) );
-
-            {
-                // The temporary town-screen shortcuts, redrawn every frame so hovering shows.
-                int32_t hoveredTown = -1;
-                for ( size_t i = 0; i < Game::townFactions.size(); ++i ) {
-                    if ( eventHandler.isMouseCursorPosInArea( townTestButtonArea( i, display.width() ) ) )
-                        hoveredTown = static_cast<int32_t>( i );
-                }
-                drawTownTestButtons( display, display.width(), hoveredTown );
-
-                if ( hoveredTown >= 0 && eventHandler.MouseClickLeft( townTestButtonArea( static_cast<size_t>( hoveredTown ), display.width() ) ) ) {
-                    AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
-                    const AudioManager::MusicRestorer restoreMusic;
-                    Game::showTownScreen( Game::townFactions[static_cast<size_t>( hoveredTown )] );
-
-                    engine4heroes::Copy( background, display );
-                    newGameButton.draw();
-                    loadGameButton.draw();
-                    optionsButton.draw();
-                    multiplayerButton.draw();
-                    quitButton.draw();
-                    drawTownTestButtons( display, display.width(), -1 );
-                    display.render();
-                    continue;
-                }
-            }
 
             if ( eventHandler.MouseClickLeft( newGameButton.area() ) ) {
                 AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
@@ -3703,5 +3651,20 @@ namespace Game
                     return;
             }
         }
+    }
+}
+
+namespace Game
+{
+    ScenarioTexts scenarioTexts( const std::string & h4cPath )
+    {
+        const ScenarioInfo info = readScenarioInfo( std::filesystem::path( h4cPath ) );
+        ScenarioTexts texts;
+        texts.name = info.title;
+        texts.description = info.description;
+        texts.difficulty = info.difficulty <= 4 ? info.difficulty : 1;
+        texts.victory = !info.victoryCondition.empty() ? info.victoryCondition : Town::stringsText( "default_victory_condition" );
+        texts.loss = !info.lossCondition.empty() ? info.lossCondition : Town::stringsText( "default_loss_condition" );
+        return texts;
     }
 }

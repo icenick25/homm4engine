@@ -728,6 +728,63 @@ namespace
         return path;
     }
 
+    // The cheapest cost from any of `starts` to every place of the level (index (row * size + col) * 2 +
+    // plane; max when unreached): findPath's steps and costs in one flood, without its tie-break on turns
+    // (which only orders equally cheap paths). For caravans, whose days need only the cost: one flood per
+    // origin instead of one findPath per pair of entrances (each 60-900 ms on a large map, 2026-10-03).
+    std::vector<int64_t> floodCosts( const H4Map::MapData & map, const int32_t level, const std::vector<TileCoord> & starts,
+                                     const std::unordered_set<TileCoord, TileCoordHash> & objectBlocked )
+    {
+        constexpr std::array<std::pair<int32_t, int32_t>, 8> directions{
+            { { -1, -1 }, { -1, 0 }, { -1, 1 }, { 0, -1 }, { 0, 1 }, { 1, -1 }, { 1, 0 }, { 1, 1 } } };
+        const bool bridges = static_cast<size_t>( level ) < bridgeGrids.size() && !bridgeGrids[static_cast<size_t>( level )].empty();
+        const int32_t size = map.levels[static_cast<size_t>( level )].size();
+        const auto placeOf = [size]( const TileCoord & tile ) {
+            return ( static_cast<size_t>( tile.row ) * static_cast<size_t>( size ) + static_cast<size_t>( tile.col ) ) * 2 + tile.plane;
+        };
+        std::vector<int64_t> cost( static_cast<size_t>( size ) * static_cast<size_t>( size ) * 2, std::numeric_limits<int64_t>::max() );
+        using Item = std::pair<int64_t, size_t>;
+        std::priority_queue<Item, std::vector<Item>, std::greater<Item>> open;
+        for ( const TileCoord & start : starts )
+            if ( start.row >= 0 && start.col >= 0 && start.row < size && start.col < size && cost[placeOf( start )] != 0 ) {
+                cost[placeOf( start )] = 0;
+                open.emplace( 0, placeOf( start ) );
+            }
+        while ( !open.empty() ) {
+            const auto [currentCost, place] = open.top();
+            open.pop();
+            if ( currentCost != cost[place] )
+                continue;
+            const TileCoord current{ static_cast<int32_t>( place / 2 / static_cast<size_t>( size ) ), static_cast<int32_t>( place / 2 % static_cast<size_t>( size ) ),
+                                     static_cast<uint8_t>( place % 2 ) };
+            if ( current.plane == 0 && boardableShips.count( current ) != 0 )
+                continue;
+            for ( const auto & [dRow, dCol] : directions ) {
+                TileCoord to{ current.row + dRow, current.col + dCol, current.plane };
+                if ( to.row < 0 || to.col < 0 || to.row >= size || to.col >= size )
+                    continue;
+                if ( bridges ) {
+                    if ( bridgeTransition( map, level, current, dRow, dCol ) )
+                        to.plane = current.plane == 0 ? 1 : 0;
+                    if ( bridgeEdgeBlocked( map, level, current, dRow, dCol ) )
+                        continue;
+                }
+                if ( !isPassable( map, level, to.row, to.col, objectBlocked, to.plane ) )
+                    continue;
+                if ( dRow != 0 && dCol != 0 && current.plane == 0 && to.plane == 0
+                     && ( objectBlocked.count( TileCoord{ current.row + dRow, current.col } ) != 0
+                          || objectBlocked.count( TileCoord{ current.row, current.col + dCol } ) != 0 ) )
+                    continue;
+                const int64_t nextCost = currentCost + stepCost( map, level, current, to );
+                if ( nextCost >= cost[placeOf( to )] )
+                    continue;
+                cost[placeOf( to )] = nextCost;
+                open.emplace( nextCost, placeOf( to ) );
+            }
+        }
+        return cost;
+    }
+
     // What findPath() would charge for walking `path` from `start`: its steps, then one unit per
     // change of direction. Picks the cheapest of several ways into an object, one per entrance.
     int64_t pathCost( const H4Map::MapData & map, const int32_t level, const TileCoord & start, const std::vector<TileCoord> & path )
@@ -1866,6 +1923,11 @@ namespace
         // Days since the scenario began: 0 is Month 1, Week 1, Day 1 (the day scroll,
         // heroes4.exe FUN_00658A10). End Turn moves it on.
         int32_t day{ 0 };
+        // What the setup screen chose, for the Scenario Information window: the player difficulty
+        // (game +0x64C, 0 easy .. 4 impossible) and each colour's team (player +0x2B8; -1 for a colour
+        // not in the game, one team per colour without a setup).
+        int32_t playerDifficulty{ 1 };
+        std::array<int32_t, 6> teamOfColor{ -1, -1, -1, -1, -1, -1 };
         // The played hero of each colour (the engine plays one hero per player): what the map's
         // objects have given it, in heroes4.exe's t_hero fields (ADVENTURE_MAP.md 45).
         struct HeroState
@@ -1961,9 +2023,15 @@ namespace
             };
             std::vector<TimedBonus> movementBonuses;
             // Pathfinder lodges: terrain type -> days left of crossing it at the plain cost.
+            // Adventure spells cast on the army for the rest of the day (the spell effect ids given through
+            // vtable +0xE4 for 1 day, FUN_00508DC0 / FUN_00506190; the new day ends them): 0x6C Pathfinding,
+            // 0x84 Endurance.
+            std::set<int32_t> dayEffects;
             std::map<int32_t, int32_t> terrainEase;
             uint32_t terrainEaseMask() const
             {
+                if ( dayEffects.count( 0x6C ) != 0 )
+                    return ~0u; // Pathfinding: no terrain costs more than a plain
                 uint32_t mask = 0;
                 for ( const auto & [terrain, days] : terrainEase )
                     if ( days > 0 )
@@ -2066,6 +2134,27 @@ namespace
         std::optional<size_t> activeArmy;
         std::map<size_t, HeroState> parkedArmies;
         std::optional<size_t> requestedArmy;
+        // Caravans on their way (heroes4.exe t_caravan; TOWN_SCREEN.md 9, TOWN_UI_PLAN.md B10): creatures
+        // bought at one of the player's adventure-map dwellings (`origin`, a map.objects index) going to a
+        // town with a caravan (`town`, a map.objects index), `daysLeft` days from it. Deliberate
+        // difference (user decision, 2026-10-03): dwellings are the only origins. ❓ Not saved yet (the
+        // save files hold only the seed and the hero's place).
+        struct Caravan
+        {
+            uint8_t player{};
+            size_t origin{};
+            size_t town{};
+            int32_t creature{ -1 };
+            int32_t count{ 0 };
+            int32_t daysLeft{ 1 };
+            // Arrived but found no room (the garrison full, no army to join at the gate, the gate
+            // taken): waiting outside the town; it joins as soon as there is room (each new day), or is
+            // redirected (user decision, 2026-10-03: no Manage Arrivals).
+            bool camped{ false };
+            // The whole journey's days (for a redirect: the days already travelled are totalDays - daysLeft).
+            int32_t totalDays{ 1 };
+        };
+        std::vector<Caravan> caravans;
         // A town picked in a town screen's town list while the screen had to be rebuilt (its
         // map.objects index): the rebuilt screen opens it.
         std::optional<size_t> reopenTown;
@@ -3088,6 +3177,31 @@ namespace Game
         return true;
     }
 
+    engine4heroes::Image expandSurface( const TerrainRaster::Surface & surface );
+
+    // A mine's production a day by material (the table at 0x0098CBB8, FUN_0079C6E0).
+    constexpr std::array<int32_t, H4Map::MATERIAL_COUNT> mineProduction{ 1000, 2, 2, 1, 1, 1, 1 };
+
+    // A kingdom's income a day (FUN_007E10F0, the Kingdom Overview's "/day" figures): its mines' production
+    // and its towns' gold (FUN_0089A2B0). 🟡 Not here: what its armies' and garrisons' members produce
+    // (vtable +0x60 - estates, artifacts), which the engine does not pay yet either.
+    std::array<int32_t, H4Map::MATERIAL_COUNT> dailyIncome( const H4Map::MapData & map, const size_t player )
+    {
+        std::array<int32_t, H4Map::MATERIAL_COUNT> income{};
+        for ( const H4Map::PlacedObject & object : map.objects ) {
+            if ( object.level < 0 || object.owner != player )
+                continue;
+            if ( object.townReady )
+                income[H4Map::MATERIAL_GOLD] += Game::Town::goldIncome( object );
+            else if ( object.majorType == "mine" ) {
+                const H4Map::MaterialSite site = H4Map::mineSite( object.name );
+                if ( site.material >= 0 )
+                    income[static_cast<size_t>( site.material )] += mineProduction[static_cast<size_t>( site.material )];
+            }
+        }
+        return income;
+    }
+
     // Returns true when an army left a Sanctuary (the screen has to show it again).
     bool startNewDay( H4Map::MapData & map, Kingdom & kingdom, const std::optional<std::array<int32_t, 3>> & played = std::nullopt )
     {
@@ -3111,6 +3225,7 @@ namespace Game
             state.lighthouse = ownsLighthouse( player );
             state.movement = state.dailyMovement();
             state.restMovement = -1; // the other pool starts the day full
+            state.dayEffects.clear();
             state.manaRestoredPercent = 0;
             state.regainSpellPoints();
         };
@@ -3120,7 +3235,11 @@ namespace Game
             newDay( kingdom.parked[index], index < map.heroes.size() ? map.heroes[index].player : 6 );
         for ( auto & [index, army] : kingdom.parkedArmies )
             newDay( army, index < map.armies.size() ? map.armies[index].player : 6 );
-        static constexpr std::array<int32_t, H4Map::MATERIAL_COUNT> perDay{ 1000, 2, 2, 1, 1, 1, 1 };
+        // Caravans on the road come a day closer; the screen settles those that have arrived (daysLeft 0)
+        // once the day has begun (settleCaravans: it needs the towns' gates).
+        for ( Kingdom::Caravan & caravan : kingdom.caravans )
+            if ( !caravan.camped && caravan.daysLeft > 0 )
+                --caravan.daysLeft;
         // Owned map dwellings add to their creature's weekly growth in the owner's towns (engine addition).
         Game::Town::refreshExternalDwellingGrowth( map );
         for ( H4Map::PlacedObject & object : map.objects ) {
@@ -3159,7 +3278,7 @@ namespace Game
             if ( object.majorType == "mine" ) {
                 const H4Map::MaterialSite site = H4Map::mineSite( object.name );
                 if ( owned && site.material >= 0 )
-                    kingdom.materials[object.owner][static_cast<size_t>( site.material )] += perDay[static_cast<size_t>( site.material )];
+                    kingdom.materials[object.owner][static_cast<size_t>( site.material )] += mineProduction[static_cast<size_t>( site.material )];
                 continue;
             }
             if ( object.majorType == "tavern" ) {
@@ -3246,8 +3365,8 @@ namespace Game
                 follow( *kingdom.activeArmy, kingdom.heroes[map.armies[*kingdom.activeArmy].player] );
         }
         H4Map::Hero armyStandIn;
-        // The army's strongest stack's creature leads it: its actor and portrait (🟡 the original's
-        // choice is not traced).
+        // The army's leader (heroes4.exe FUN_0063FF00, SKILLS.md 6i) leads it: its actor and
+        // portrait - the same one it is drawn as while parked.
         int32_t armyLeader = -1;
         if ( playingArmy ) {
             const H4Map::ArmyStack & stack = map.armies[*kingdom.activeArmy];
@@ -3256,14 +3375,7 @@ namespace Game
             armyStandIn.level = stack.level;
             armyStandIn.player = stack.player;
             armyStandIn.mainClass = 255;
-            int64_t best = -1;
-            for ( const auto & [creature, count] : stack.creatures ) {
-                const int64_t value = static_cast<int64_t>( count ) * AdvActor::creatureStrength( creature );
-                if ( value > best ) {
-                    best = value;
-                    armyLeader = creature;
-                }
-            }
+            armyLeader = AdvActor::leaderCreature( stack.creatures, stack.slots );
         }
         // No army played (Kingdom::noArmy): the stand-in only gives the screen a player and a
         // place, and `idle` keeps it off the map - it is not drawn, walks nowhere and has no army.
@@ -3963,15 +4075,6 @@ namespace Game
             state.armyFilled = true;
         };
         // The hero leading an army: `preferred` when it is in it, else the first hero.
-        const auto heroIn = []( const Game::TownArmy & army, const int32_t preferred ) {
-            for ( const Game::TownArmySlot & slot : army )
-                if ( slot.hero && slot.heroIndex == preferred && preferred >= 0 )
-                    return preferred;
-            for ( const Game::TownArmySlot & slot : army )
-                if ( slot.hero )
-                    return slot.heroIndex;
-            return -1;
-        };
         const auto anyStack = []( const Game::TownArmy & army ) {
             return std::any_of( army.begin(), army.end(), []( const Game::TownArmySlot & slot ) { return !slot.empty(); } );
         };
@@ -4326,6 +4429,353 @@ namespace Game
                 kingdom.parked.resize( map.heroes.size() );
             return &kingdom.parked[static_cast<size_t>( index )];
         };
+        // The days a caravan takes from map.objects[from] (a dwelling, or a town it waits at) to the town
+        // map.objects[to] (TOWN_UI_PLAN.md B10; heroes4.exe FUN_0068DEE0): the cheapest path between their
+        // entrances at a land army's costs - no ship, no hero's terrain ease, armies do not block it - then
+        // (cost + 2999) / 3000, at least 1. Deliberate difference (user decision, 2026-10-03): never blocked -
+        // without a path (another level, cut off, or a level not shown, whose gates are not known) the
+        // straight distance counts.
+        std::map<size_t, std::vector<int64_t>> caravanFloods;
+        // Create Caravan's place pictures (a terrain and object render each), by object and owner: the list is
+        // built again after each purchase, and drawing them all each time was a visible pause (2026-10-03).
+        std::map<std::pair<size_t, uint8_t>, engine4heroes::Sprite> caravanPictures;
+        const auto caravanRouteDays = [&]( const size_t from, const size_t to ) {
+            const H4Map::PlacedObject & origin = map.objects[from];
+            const H4Map::PlacedObject & destination = map.objects[to];
+            const auto entrances = [&]( const size_t objectIndex ) {
+                std::vector<TileCoord> tiles;
+                for ( const Visitable & visitable : visitables )
+                    if ( visitable.object == objectIndex )
+                        for ( const auto & [outside, cell] : visitable.gates )
+                            tiles.push_back( outside );
+                return tiles;
+            };
+            int64_t best = -1;
+            if ( origin.level == destination.level ) {
+                // One flood per origin, kept while this screen lasts (the objects that block do not move;
+                // armies never count for caravans).
+                auto flood = caravanFloods.find( from );
+                if ( flood == caravanFloods.end() ) {
+                    const bool wasSea = seaMode;
+                    const uint32_t wasEased = easedTerrainMask;
+                    seaMode = false;
+                    easedTerrainMask = 0;
+                    flood = caravanFloods.emplace( from, floodCosts( map, origin.level, entrances( from ), objectBlocked ) ).first;
+                    seaMode = wasSea;
+                    easedTerrainMask = wasEased;
+                }
+                const int32_t size = map.levels[static_cast<size_t>( origin.level )].size();
+                for ( const TileCoord & goal : entrances( to ) )
+                    for ( const size_t plane : { size_t{ 0 }, size_t{ 1 } } ) {
+                        const size_t place = ( static_cast<size_t>( goal.row ) * static_cast<size_t>( size ) + static_cast<size_t>( goal.col ) ) * 2 + plane;
+                        if ( place < flood->second.size() && flood->second[place] != std::numeric_limits<int64_t>::max() && ( best < 0 || flood->second[place] < best ) )
+                            best = flood->second[place];
+                    }
+            }
+            if ( best < 0 )
+                best = static_cast<int64_t>( std::max( std::abs( origin.row - destination.row ), std::abs( origin.col - destination.col ) ) ) * 100;
+            return std::max<int32_t>( 1, static_cast<int32_t>( ( best + 2999 ) / 3000 ) );
+        };
+        // The player's towns a caravan can go to: theirs, on the map, with a caravan building.
+        const auto caravanTowns = [&]( const uint8_t player ) {
+            std::vector<size_t> found;
+            for ( size_t i = 0; i < map.objects.size(); ++i ) {
+                const H4Map::PlacedObject & object = map.objects[i];
+                if ( object.level >= 0 && object.townReady && object.owner == player && ( object.townBuilt & Game::Town::bit( Game::Town::CARAVAN ) ) != 0 )
+                    found.push_back( i );
+            }
+            return found;
+        };
+        // Sends a caravan to another town: on the road it keeps the days it has travelled (the new route's
+        // days less those, at least 1); waiting outside a town it sets off from there.
+        const auto redirectCaravan = [&]( Kingdom::Caravan & caravan, const size_t town ) {
+            int32_t left = 1;
+            if ( caravan.camped ) {
+                left = caravanRouteDays( caravan.town, town );
+                caravan.totalDays = left;
+                caravan.camped = false;
+            }
+            else {
+                const int32_t travelled = std::max( 0, caravan.totalDays - caravan.daysLeft );
+                const int32_t total = caravanRouteDays( caravan.origin, town );
+                left = std::max( 1, total - travelled );
+                caravan.totalDays = travelled + left;
+            }
+            caravan.town = town;
+            caravan.daysLeft = left;
+            return left;
+        };
+        // Caravans that have arrived (daysLeft 0; TOWN_UI_PLAN.md B10c, TOWN_SCREEN.md 9). heroes4.exe
+        // (FUN_004B1010 -> FUN_004AF740): the troops go into the garrison when it has room; else they join
+        // the owner's army at the town's gate when it has room (caravan.arrived_occupied_*), or form a new
+        // army on a free gate tile (caravan.arrived_full_dropped_*); else they camp outside the town until
+        // Manage Arrivals (caravan.arrived_full_*). The day's arrivals of each kind make one text - %Count
+        // caravans, %town_list - and the texts are shown together. A caravan whose town is no longer its
+        // owner's waits (❓ the enemy cases come with B10f). Returns true when an army on the map changed.
+        const auto settleCaravans = [&]() -> bool {
+            using ArmySlots = std::array<Kingdom::HeroState::ArmySlot, 7>;
+            // Into a row of slots: onto a stack of the same creature, else into an empty slot.
+            const auto joinSlots = []( ArmySlots & slots, const int32_t creature, const int32_t count ) {
+                for ( Kingdom::HeroState::ArmySlot & slot : slots )
+                    if ( !slot.hero && !slot.empty() && slot.creature == creature ) {
+                        slot.count += count;
+                        return true;
+                    }
+                for ( Kingdom::HeroState::ArmySlot & slot : slots )
+                    if ( slot.empty() ) {
+                        slot = {};
+                        slot.creature = creature;
+                        slot.count = count;
+                        return true;
+                    }
+                return false;
+            };
+            const auto townNameOf = [&]( const size_t object ) {
+                for ( const Town & listed : towns )
+                    if ( listed.object == object && !listed.name.empty() )
+                        return listed.name;
+                return std::string( "the town" );
+            };
+            struct Kind
+            {
+                int32_t count{ 0 };
+                std::vector<std::string> towns;
+            };
+            Kind joined, dropped, camped;
+            const auto note = [&]( Kind & kind, const Kingdom::Caravan & caravan ) {
+                if ( caravan.player != heroPlayer )
+                    return;
+                ++kind.count;
+                const std::string name = townNameOf( caravan.town );
+                if ( std::find( kind.towns.begin(), kind.towns.end(), name ) == kind.towns.end() )
+                    kind.towns.push_back( name );
+            };
+            bool mapChanged = false;
+            // A caravan whose town is no longer its owner's goes to the owner's town with a caravan it reaches
+            // soonest; with none, its creatures are lost once its arrival day comes (user decision, 2026-10-03).
+            std::string notices;
+            // The day's lost caravans make one text (user wording, 2026-10-03), the same creature counted once.
+            std::vector<std::pair<int32_t, int32_t>> lostTroops;
+            int32_t lostCaravans = 0;
+            for ( Kingdom::Caravan & caravan : kingdom.caravans ) {
+                if ( caravan.count <= 0 || caravan.town >= map.objects.size() )
+                    continue;
+                const H4Map::PlacedObject & town = map.objects[caravan.town];
+                if ( town.level >= 0 && town.owner == caravan.player )
+                    continue;
+                const std::string lost = townNameOf( caravan.town );
+                std::optional<size_t> best;
+                int32_t bestDays = 0;
+                for ( const size_t other : caravanTowns( caravan.player ) ) {
+                    if ( other == caravan.town )
+                        continue;
+                    Kingdom::Caravan trial = caravan;
+                    const int32_t days = redirectCaravan( trial, other );
+                    if ( !best || days < bestDays ) {
+                        best = other;
+                        bestDays = days;
+                    }
+                }
+                if ( best ) {
+                    redirectCaravan( caravan, *best );
+                    if ( caravan.player == heroPlayer )
+                        notices += ( notices.empty() ? "" : "\n\n" ) + std::string( "The caravan bound for " ) + lost + " has been redirected to " + townNameOf( *best ) + ". It will arrive in "
+                                   + std::to_string( bestDays ) + ( bestDays == 1 ? " day." : " days." );
+                }
+                else if ( caravan.camped || caravan.daysLeft <= 0 ) {
+                    if ( caravan.player == heroPlayer ) {
+                        ++lostCaravans;
+                        const auto same = std::find_if( lostTroops.begin(), lostTroops.end(), [&caravan]( const auto & troop ) { return troop.first == caravan.creature; } );
+                        if ( same != lostTroops.end() )
+                            same->second += caravan.count;
+                        else
+                            lostTroops.emplace_back( caravan.creature, caravan.count );
+                    }
+                    caravan.count = 0;
+                }
+            }
+            if ( lostCaravans > 0 ) {
+                std::string troops;
+                for ( size_t i = 0; i < lostTroops.size(); ++i )
+                    troops += ( i == 0 ? "" : i + 1 == lostTroops.size() ? " and " : ", " ) + std::to_string( lostTroops[i].second ) + " "
+                              + creatureName( lostTroops[i].first, lostTroops[i].second != 1 );
+                const bool many = lostCaravans > 1;
+                const bool plural = lostTroops.size() > 1 || lostTroops.front().second != 1;
+                notices += ( notices.empty() ? "" : "\n\n" ) + std::string( "With no town left to shelter " ) + ( many ? "them" : "it" ) + ", your caravan"
+                           + ( many ? "s" : "" ) + " broke apart on the road. The " + troops + ( plural ? " have" : " has" ) + " scattered into the wilds and will not return.";
+            }
+            // Under H4_TEST_LOST_CARAVANS the box is drawn over the map and saved (materials-dialog-preview.png).
+            if ( !notices.empty() )
+                Game::showInformationMessage( notices, std::getenv( "H4_TEST_LOST_CARAVANS" ) != nullptr );
+            for ( Kingdom::Caravan & caravan : kingdom.caravans ) {
+                if ( caravan.count <= 0 || caravan.daysLeft > 0 || caravan.town >= map.objects.size() )
+                    continue;
+                // A caravan already waiting tries again each day, without a new message.
+                const bool waiting = caravan.camped;
+                H4Map::PlacedObject & town = map.objects[caravan.town];
+                const std::string where = townNameOf( caravan.town );
+                if ( town.level < 0 || town.owner != caravan.player )
+                    continue;
+                // The garrison.
+                bool settled = false;
+                for ( auto & slot : town.townGarrison )
+                    if ( slot.first == caravan.creature ) {
+                        slot.second += caravan.count;
+                        settled = true;
+                        break;
+                    }
+                for ( auto & slot : town.townGarrison )
+                    if ( !settled && slot.first == -1 ) {
+                        slot = { caravan.creature, caravan.count };
+                        settled = true;
+                    }
+                if ( settled ) {
+                    std::cout << "Caravan: " << caravan.count << " " << creatureName( caravan.creature, caravan.count != 1 ) << " joined the garrison of " << where << std::endl;
+                    caravan.count = 0;
+                    continue;
+                }
+                // The gate: the owner's army there, or a free gate tile (only for a town on the level shown,
+                // where the gates are known).
+                std::vector<TileCoord> gates;
+                for ( const Visitable & visitable : visitables )
+                    if ( visitable.object == caravan.town )
+                        for ( const auto & [outside, cell] : visitable.gates )
+                            gates.push_back( outside );
+                bool joinedArmy = false;
+                bool anyFree = false;
+                TileCoord freeGate{};
+                for ( const TileCoord & gate : gates ) {
+                    bool taken = false;
+                    // The played army.
+                    if ( !idle && heroLevel == town.level && heroRow == gate.row && heroCol == gate.col ) {
+                        taken = true;
+                        if ( heroPlayer == caravan.player && joinSlots( army, caravan.creature, caravan.count ) )
+                            joinedArmy = true;
+                    }
+                    // A parked hero's army.
+                    for ( size_t i = 0; i < map.heroes.size() && !taken; ++i ) {
+                        const H4Map::Hero & hero = map.heroes[i];
+                        if ( hero.level != town.level || hero.row != gate.row || hero.col != gate.col || ( heroPlayed && i == kingdom.activeHero ) )
+                            continue;
+                        taken = true;
+                        if ( hero.player == caravan.player && i < kingdom.parked.size() && kingdom.parked[i].armyFilled
+                             && joinSlots( kingdom.parked[i].army, caravan.creature, caravan.count ) )
+                            joinedArmy = true;
+                    }
+                    // An army without a hero.
+                    for ( size_t i = 0; i < map.armies.size() && !taken; ++i ) {
+                        H4Map::ArmyStack & stack = map.armies[i];
+                        if ( stack.hasHero || stack.creatures.empty() || stack.level != town.level || stack.row != gate.row || stack.col != gate.col
+                             || ( playingArmy && i == *kingdom.activeArmy ) )
+                            continue;
+                        taken = true;
+                        if ( stack.player != caravan.player )
+                            continue;
+                        Kingdom::HeroState & state = kingdom.parkedArmies[i];
+                        if ( !state.armyFilled ) {
+                            state.army = {};
+                            for ( size_t s = 0; s < stack.creatures.size(); ++s ) {
+                                const size_t at = s < stack.slots.size() ? stack.slots[s] : s;
+                                if ( at < state.army.size() ) {
+                                    state.army[at].creature = stack.creatures[s].first;
+                                    state.army[at].count = stack.creatures[s].second;
+                                }
+                            }
+                            state.armyFilled = true;
+                        }
+                        if ( joinSlots( state.army, caravan.creature, caravan.count ) ) {
+                            joinedArmy = true;
+                            syncArmyRecord( stack, state.army );
+                        }
+                    }
+                    if ( joinedArmy )
+                        break;
+                    if ( !taken && !anyFree && !occupied.count( gate ) ) {
+                        anyFree = true;
+                        freeGate = gate;
+                    }
+                }
+                if ( joinedArmy ) {
+                    std::cout << "Caravan: " << caravan.count << " " << creatureName( caravan.creature, caravan.count != 1 ) << " joined the army at the gate of " << where << std::endl;
+                    if ( !waiting )
+                        note( joined, caravan );
+                    caravan.count = 0;
+                    mapChanged = true;
+                    continue;
+                }
+                if ( anyFree && caravan.player == heroPlayer ) {
+                    Game::TownArmy troops{};
+                    troops[0] = { false, caravan.creature, caravan.count, -1 };
+                    addHeroless( troops, freeGate.row, freeGate.col, town.level, dailyLandMovement );
+                    occupied.insert( freeGate );
+                    std::cout << "Caravan: " << caravan.count << " " << creatureName( caravan.creature, caravan.count != 1 ) << " formed an army at the gate of " << where << std::endl;
+                    if ( !waiting )
+                        note( dropped, caravan );
+                    caravan.count = 0;
+                    mapChanged = true;
+                    continue;
+                }
+                caravan.camped = true;
+                std::cout << "Caravan: " << caravan.count << " " << creatureName( caravan.creature, caravan.count != 1 ) << " camped outside " << where << std::endl;
+                if ( !waiting )
+                    note( camped, caravan );
+            }
+            kingdom.caravans.erase( std::remove_if( kingdom.caravans.begin(), kingdom.caravans.end(), []( const Kingdom::Caravan & caravan ) { return caravan.count <= 0; } ),
+                                    kingdom.caravans.end() );
+            // The day's message: one text per kind, singular / one town / several towns.
+            const auto townList = []( const std::vector<std::string> & names ) {
+                std::string list;
+                for ( size_t i = 0; i < names.size(); ++i )
+                    list += ( i == 0 ? "" : i + 1 == names.size() ? " and " : ", " ) + names[i];
+                return list;
+            };
+            std::string message;
+            for ( const auto & [kind, key] : { std::pair<const Kind *, const char *>{ &joined, "caravan.arrived_occupied" },
+                                               { &dropped, "caravan.arrived_full_dropped" },
+                                               { &camped, "caravan.arrived_full" } } ) {
+                if ( kind->count == 0 )
+                    continue;
+                const std::string suffix = kind->count == 1 ? "_singular" : kind->towns.size() == 1 ? "_plural_1_town" : "_plural_multiple_towns";
+                std::string text = Game::Town::stringsText( std::string( key ) + suffix );
+                for ( const auto & [token, value] : { std::pair<const char *, std::string>{ "%town_list", townList( kind->towns ) }, { "%Count", std::to_string( kind->count ) } } )
+                    for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
+                        text.replace( at, std::string( token ).size(), value );
+                message += ( message.empty() ? "" : "\n\n" ) + text;
+            }
+            if ( !message.empty() )
+                Game::showInformationMessage( message );
+            return mapChanged;
+        };
+        // View Caravans' list (TOWN_UI_PLAN.md B10d): the caravans heading for map.objects[*town] (any owner),
+        // or with no town every caravan of the player's. Origins are dwellings, named as their visit does.
+        const auto caravanEntries = [&]( const std::optional<size_t> town ) {
+            std::vector<Game::CaravanEntry> entries;
+            for ( const Kingdom::Caravan & caravan : kingdom.caravans ) {
+                if ( caravan.count <= 0 || ( town ? caravan.town != *town : caravan.player != heroPlayer ) )
+                    continue;
+                Game::CaravanEntry entry;
+                if ( caravan.origin < map.objects.size() ) {
+                    const H4Map::PlacedObject & origin = map.objects[caravan.origin];
+                    entry.origin = adventureObjectText( "creature_dwelling", origin.minorType, "name" );
+                    if ( entry.origin.empty() || origin.minorType.empty() ) {
+                        entry.origin = origin.name.substr( origin.name.find( '.' ) + 1 );
+                        for ( size_t i = 0; i < entry.origin.size(); ++i )
+                            if ( i == 0 || entry.origin[i - 1] == ' ' )
+                                entry.origin[i] = static_cast<char>( std::toupper( static_cast<unsigned char>( entry.origin[i] ) ) );
+                    }
+                }
+                if ( caravan.town < map.objects.size() )
+                    entry.destination = map.objects[caravan.town].townName;
+                entry.creature = caravan.creature;
+                entry.count = caravan.count;
+                entry.daysLeft = caravan.daysLeft;
+                entry.camped = caravan.camped;
+                entry.player = caravan.player;
+                entry.own = caravan.player == heroPlayer;
+                entries.push_back( std::move( entry ) );
+            }
+            return entries;
+        };
         std::map<int32_t, engine4heroes::Sprite> slotHeroPortraits;
         const auto slotHeroPortrait = [&]( const ArmySlotInfo & slot ) -> const engine4heroes::Sprite * {
             const int32_t index = slotHero( slot );
@@ -4438,20 +4888,8 @@ namespace Game
         std::vector<engine4heroes::Sprite> ringPortraits;
         for ( const size_t index : ownHeroes )
             ringPortraits.push_back( heroPlayed && index == kingdom.activeHero ? heroPortrait : scaledSprite( heroPortrait52( heroKeyword( map.heroes[index], map.gameSeed ) ), ringScale ) );
-        // An army without a hero is shown by its strongest stack's creature (🟡 the original's
-        // choice of leader is not traced), at the ring's portrait place as a hero's 52 px portrait.
-        const auto strongestCreature = []( const std::vector<std::pair<uint16_t, uint16_t>> & creatures ) {
-            int32_t leader = -1;
-            int64_t best = -1;
-            for ( const auto & [creature, count] : creatures ) {
-                const int64_t value = static_cast<int64_t>( count ) * AdvActor::creatureStrength( creature );
-                if ( value > best ) {
-                    best = value;
-                    leader = creature;
-                }
-            }
-            return leader;
-        };
+        // An army without a hero is shown by its leader (heroes4.exe FUN_0063FF00, SKILLS.md 6i; the
+        // ring's FUN_00541830 asks it too), at the ring's portrait place as a hero's 52 px portrait.
         std::map<int32_t, engine4heroes::Sprite> armyRingIcons;
         const auto armyRingIcon = [&armyRingIcons, ringScale]( const int32_t creature ) -> const engine4heroes::Sprite & {
             auto found = armyRingIcons.find( creature );
@@ -4485,7 +4923,7 @@ namespace Game
                 strength += static_cast<int64_t>( count ) * AdvActor::creatureStrength( creature );
             ownArmies.push_back( i );
             ownArmyStrength.push_back( static_cast<int32_t>( std::min<int64_t>( strength, std::numeric_limits<int32_t>::max() ) ) );
-            ringPortraits.push_back( armyRingIcon( strongestCreature( stack.creatures ) ) );
+            ringPortraits.push_back( armyRingIcon( AdvActor::leaderCreature( stack.creatures, stack.slots ) ) );
         }
         // Everything in the list: ownHeroes, then ownArmies.
         const size_t listCount = ownHeroes.size() + ownArmies.size();
@@ -4585,7 +5023,7 @@ namespace Game
                             if ( !slot.empty() && !slot.hero )
                                 live.emplace_back( static_cast<uint16_t>( slot.creature ), static_cast<uint16_t>( slot.count ) );
                         if ( !live.empty() )
-                            ringPortraits[k] = armyRingIcon( strongestCreature( live ) );
+                            ringPortraits[k] = armyRingIcon( AdvActor::leaderCreature( live ) ); // live is in slot order
                     }
                     if ( !ringPortraits[k].empty() )
                         engine4heroes::Blit( ringPortraits[k], display, ring.x + ringArt.portrait.x, ring.y + ringArt.portrait.y );
@@ -8159,7 +8597,8 @@ namespace Game
                 std::cout << title << where << ": the marketplace at factor 2" << std::endl;
                 visitDialogSound = AudioId::DIALOGUE_MARKETPLACE;
                 visitDialog = [&kingdom, &drawMaterials, title, player]() {
-                    Game::showMarketplaceDialog( title, "", kingdom.materials[player], 2 );
+                    // Its text is trading_post.misc (static 0x00A97F48, FUN_00474110).
+                    Game::showMarketplaceDialog( title, Game::Town::stringsText( "trading_post.misc" ), kingdom.materials[player], 2 );
                     drawMaterials( true );
                 };
                 return true;
@@ -10619,21 +11058,17 @@ namespace Game
             goIdle(); // the player's last army: nothing is left to play (🟡 defeat is not modelled)
             return true;
         };
-        // A played army without a hero walks as its strongest creature (armyLeader, taken when the
-        // screen was built): true when its slots now have another one, so the screen must be
-        // rebuilt (-6) to draw and list it by that one.
+        // A played army without a hero walks as its leader (armyLeader, taken when the screen was
+        // built): true when its slots now have another one, so the screen must be rebuilt (-6) to
+        // draw and list it by that one.
         const auto playedLeaderChanged = [&]() {
             if ( !playingArmy )
                 return false;
-            int32_t leader = -1;
-            int64_t best = -1;
-            for ( const ArmySlotInfo & slot : army ) {
-                const int64_t value = slot.empty() || slot.hero ? -1 : static_cast<int64_t>( slot.count ) * AdvActor::creatureStrength( slot.creature );
-                if ( value > best ) {
-                    best = value;
-                    leader = slot.creature;
-                }
-            }
+            std::vector<std::pair<uint16_t, uint16_t>> live; // in slot order
+            for ( const ArmySlotInfo & slot : army )
+                if ( !slot.empty() && !slot.hero )
+                    live.emplace_back( static_cast<uint16_t>( slot.creature ), static_cast<uint16_t>( slot.count ) );
+            const int32_t leader = AdvActor::leaderCreature( live );
             return leader >= 0 && leader != armyLeader;
         };
         // One of the two rows the army screen leaves behind: its slots, the tile its army stands on,
@@ -10654,8 +11089,8 @@ namespace Game
             int32_t restMovement{ -1 };
         };
         // Turns the two rows into armies on the map (a split, or two armies meeting). A row with
-        // heroes is led by its old hero if that one is still in it, else by the played hero, else
-        // by its first hero; the leader stands on the row's tile and holds the slots, the other
+        // heroes is led by its highest-level hero, of equal ones the earliest slot (heroes4.exe
+        // FUN_0063FF00, SKILLS.md 6i); the leader stands on the row's tile and holds the slots, the other
         // heroes ride along off the map. A row of creatures only is an army without a hero (its old
         // record, or a new one). An empty row's army leaves the map. A row that changed moves as
         // far as the slower of the two armies still can (🟡 heroes4.exe gives each creature its
@@ -10732,11 +11167,18 @@ namespace Game
                     state.restMovement = restMovement;
                 };
                 const bool anyStack = std::any_of( row.slots.begin(), row.slots.end(), []( const ArmySlotInfo & slot ) { return !slot.empty(); } );
-                const auto has = [&]( const std::optional<size_t> which ) {
-                    return which.has_value() && std::find( heroes[r].begin(), heroes[r].end(), *which ) != heroes[r].end();
-                };
                 if ( !heroes[r].empty() ) {
-                    leader[r] = has( row.hero ) ? *row.hero : has( playedHero ) ? *playedHero : heroes[r].front();
+                    // The highest-level hero leads, of equal ones the earliest slot (heroes4.exe
+                    // FUN_0063FF00, SKILLS.md 6i) - not the one played. heroes[r] is in slot order and
+                    // every state is in kingdom.parked by now.
+                    int32_t bestLevel = -1;
+                    for ( const size_t hero : heroes[r] ) {
+                        const int32_t level = levelOfExperience( std::max( kingdom.parked[hero].experience, experienceForLevel( map.heroes[hero].startLevel ) ) );
+                        if ( level > bestLevel ) {
+                            bestLevel = level;
+                            leader[r] = hero;
+                        }
+                    }
                     placeHero( *leader[r], row.tile.row, row.tile.col, heroLevel );
                     Kingdom::HeroState & state = kingdom.parked[*leader[r]];
                     state.army = row.slots;
@@ -11497,26 +11939,63 @@ namespace Game
                     return;
                 const int32_t fee = 2000; // 0x0083FD92
                 int32_t & gold = kingdom.materials[heroPlayer][H4Map::MATERIAL_GOLD];
+                // FUN_0083D7F0 copies only the heroes of the two armies into arrays of its own, each added
+                // to the first free slot (FUN_0063FAA0(hero, -1)): the rings show heroes, packed left.
+                // User decision (2026-10-03), unlike heroes4.exe (which gives the gate's heroes a second
+                // row whenever there are any, even under an empty garrison row): every hero in one row -
+                // the garrison's, then the gate's - and a second row only when they are more than 7.
+                std::vector<Game::TownArmySlot> allHeroes;
+                for ( const Game::TownArmy * army : { &garrison, gate } )
+                    for ( size_t i = 0; army != nullptr && i < army->size(); ++i )
+                        if ( ( *army )[i].hero )
+                            allHeroes.push_back( ( *army )[i] );
+                const bool splitRows = allHeroes.size() > 7;
+                Game::TownArmy garrisonHeroes{};
+                Game::TownArmy gateHeroes{};
+                {
+                    size_t up = 0, down = 0;
+                    for ( const Game::TownArmy * army : { &garrison, gate } )
+                        for ( size_t i = 0; army != nullptr && i < army->size(); ++i )
+                            if ( ( *army )[i].hero ) {
+                                if ( splitRows && army == gate )
+                                    gateHeroes[down++] = ( *army )[i];
+                                else if ( up < garrisonHeroes.size() )
+                                    garrisonHeroes[up++] = ( *army )[i];
+                            }
+                }
+                const bool gateHasHero = gateHeroes[0].hero;
                 Game::TeacherHeroes rows;
-                rows.upper = &garrison;
-                rows.lower = gate;
+                rows.upper = &garrisonHeroes;
+                rows.lower = gateHasHero ? &gateHeroes : nullptr;
                 rows.portrait = context.heroPortrait;
                 // The student starts as the first hero of the garrison, else of the army at the gate.
-                for ( int32_t r = 0; r < 2 && rows.slot < 0; ++r ) {
-                    const Game::TownArmy * army = r == 0 ? &garrison : gate;
-                    for ( size_t i = 0; army != nullptr && i < army->size() && rows.slot < 0; ++i )
-                        if ( ( *army )[i].hero ) {
-                            rows.row = r;
-                            rows.slot = static_cast<int32_t>( i );
-                        }
+                if ( garrisonHeroes[0].hero ) {
+                    rows.row = 0;
+                    rows.slot = 0;
+                }
+                else if ( gateHasHero ) {
+                    rows.row = 1;
+                    rows.slot = 0;
                 }
                 const auto studentIndex = [&]() -> int32_t {
-                    const Game::TownArmy * army = rows.row == 0 ? &garrison : rows.row == 1 ? gate : nullptr;
+                    const Game::TownArmy * army = rows.row == 0 ? &garrisonHeroes : rows.row == 1 && gateHasHero ? &gateHeroes : nullptr;
                     if ( army == nullptr || rows.slot < 0 || !( *army )[static_cast<size_t>( rows.slot )].hero )
                         return -1;
                     return ( *army )[static_cast<size_t>( rows.slot )].heroIndex;
                 };
-                const auto heroText = [&]( std::string text, const std::vector<std::pair<std::string, std::string>> & tokens ) {
+                // The texts' tokens, then the student's name and pronouns (FUN_0083FA40 ends with
+                // FUN_0073ABE0(text, student): %hero_name, %He, %his ...).
+                const auto heroText = [&]( std::string text, std::vector<std::pair<std::string, std::string>> tokens ) {
+                    const int32_t student = studentIndex();
+                    if ( student >= 0 && static_cast<size_t>( student ) < map.heroes.size() ) {
+                        const H4Map::Hero & hero = map.heroes[static_cast<size_t>( student )];
+                        const bool female = hero.gender == 0; // H4HeroGender: 0 female, 1 male
+                        const std::string name = heroDisplayName( hero, map.gameSeed );
+                        for ( const auto & pair : std::vector<std::pair<std::string, std::string>>{
+                                  { "%hero_name", name }, { "%Hero_name", name }, { "%himself", female ? "herself" : "himself" }, { "%him", female ? "her" : "him" },
+                                  { "%His", female ? "Her" : "His" }, { "%his", female ? "her" : "his" }, { "%He", female ? "She" : "He" }, { "%he", female ? "she" : "he" } } )
+                            tokens.push_back( pair );
+                    }
                     for ( const auto & [token, value] : tokens )
                         for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
                             text.replace( at, token.size(), value );
@@ -11560,6 +12039,13 @@ namespace Game
                     return heroText( objectTextFor( "school", "", "university_legal_skill" ), names );
                 };
                 const std::string intro = Game::Town::stringsText( seminary ? "intro_seminary.dialog" : "intro_university.dialog" );
+                // The gold under the pile (FUN_0083FA40, +0x134): the fee for a course the student can
+                // take now (legal or alternate skill), else 0 - and then Learn is disabled.
+                rows.feeOf = [&]( const int32_t index ) {
+                    int32_t teaches = -1;
+                    status( courses[static_cast<size_t>( index )], teaches );
+                    return teaches >= 0 ? fee : 0;
+                };
                 while ( true ) {
                     std::vector<Game::TeacherOffer> offers;
                     for ( const int32_t course : courses )
@@ -11948,6 +12434,224 @@ namespace Game
                 }
                 context.townListMap = std::move( smallMap );
             }
+            // Create Caravan (TOWN_UI_PLAN.md B10b; deliberate differences, user decision 2026-10-03): the
+            // player's adventure-map dwellings are the only origins, and no route is ever blocked - the
+            // days come from the route's length alone. heroes4.exe FUN_0068DEE0: the cheapest reached cell
+            // of the destination, days = (cost + 2999) / 3000, at least 1 (TOWN_SCREEN.md 9).
+            {
+                const auto dwellingName = []( const H4Map::PlacedObject & object ) {
+                    std::string name = adventureObjectText( "creature_dwelling", object.minorType, "name" );
+                    if ( name.empty() || object.minorType.empty() ) {
+                        name = object.name.substr( object.name.find( '.' ) + 1 );
+                        for ( size_t i = 0; i < name.size(); ++i )
+                            if ( i == 0 || name[i - 1] == ' ' )
+                                name[i] = static_cast<char>( std::toupper( static_cast<unsigned char>( name[i] ) ) );
+                    }
+                    return name;
+                };
+                const auto caravanDays = [&]( const size_t originIndex ) { return caravanRouteDays( originIndex, town.object ); };
+                // A place's picture (the original's location frame, FUN_0044C460): the map around the
+                // object's footprint centre - terrain and objects as the adventure view draws them - at
+                // half size, 139x62 (the layout's location_N_picture). 🟡 The original's scale is read from
+                // a screenshot.
+                const auto renderPlacePicture = [&]( const size_t objectIndex ) {
+                    const H4Map::PlacedObject & object = map.objects[objectIndex];
+                    if ( object.level < 0 || object.level >= static_cast<int32_t>( map.levels.size() ) )
+                        return engine4heroes::Sprite();
+                    constexpr int32_t pictureWidth = 139 * 2;
+                    constexpr int32_t pictureHeight = 62 * 2;
+                    TerrainRenderer::Camera view = TerrainRenderer::defaultCamera( map.dimension );
+                    // Centred on the object's art: the union of its images around the anchor's top vertex,
+                    // where the renderer puts it (ObjectRenderer: tileTopX/Y of the anchor).
+                    int32_t centreX = TerrainRenderer::tileTopX( view, map.dimension, object.row, object.col );
+                    int32_t centreY = TerrainRenderer::tileTopY( view, map.dimension, object.row, object.col );
+                    if ( const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) ) ) {
+                        centreX += ( model->boundsLeft + model->boundsRight ) / 2;
+                        centreY += ( model->boundsTop + model->boundsBottom ) / 2;
+                    }
+                    view.viewLeft = centreX - pictureWidth / 2;
+                    view.viewTop = centreY - pictureHeight / 2;
+                    TerrainRaster::Surface surface;
+                    surface.resize( pictureWidth, pictureHeight );
+                    TerrainRenderer::render( surface, map, terrainPatches, object.level, view );
+                    ObjectRenderer::render( surface, map, object.level, view, 0 );
+                    return scaledSprite( engine4heroes::Sprite( expandSurface( surface ) ), 0.5 );
+                };
+                const auto placePicture = [&]( const size_t objectIndex ) {
+                    const std::pair<size_t, uint8_t> key{ objectIndex, map.objects[objectIndex].owner };
+                    auto cached = caravanPictures.find( key );
+                    if ( cached == caravanPictures.end() )
+                        cached = caravanPictures.emplace( key, renderPlacePicture( objectIndex ) ).first;
+                    return cached->second;
+                };
+                // Its mini-map (FUN_0044BC40's "mini_mini_map"): the adventure panel's mini-map around its
+                // spot, 60x65 (location_N_map), the spot marked in yellow. Only for the level shown.
+                const auto placeMap = [&]( const size_t objectIndex ) {
+                    const H4Map::PlacedObject & object = map.objects[objectIndex];
+                    constexpr int32_t mapWidth = 60;
+                    constexpr int32_t mapHeight = 65;
+                    if ( minimapTerrain.empty() || object.level != viewLevel )
+                        return engine4heroes::Sprite();
+                    const engine4heroes::Point at = tileOnMinimap( object.row + 1, object.col + 1 );
+                    const int32_t cx = at.x - minimapBox.x;
+                    const int32_t cy = at.y - minimapBox.y;
+                    engine4heroes::Image cut( mapWidth, mapHeight );
+                    cut.fill( 0xFF000000u );
+                    // The window stays on the mini-map: near its edge it slides inward rather than showing black
+                    // beyond it (user report, 2026-10-03), and the spot is marked where the place really is.
+                    const int32_t left = minimapTerrain.width() > mapWidth ? std::clamp( cx - mapWidth / 2, 0, minimapTerrain.width() - mapWidth ) : cx - mapWidth / 2;
+                    const int32_t top = minimapTerrain.height() > mapHeight ? std::clamp( cy - mapHeight / 2, 0, minimapTerrain.height() - mapHeight ) : cy - mapHeight / 2;
+                    const int32_t fromX = std::max( 0, left );
+                    const int32_t fromY = std::max( 0, top );
+                    const int32_t toX = std::min( minimapTerrain.width(), left + mapWidth );
+                    const int32_t toY = std::min( minimapTerrain.height(), top + mapHeight );
+                    if ( toX > fromX && toY > fromY )
+                        engine4heroes::Blit( minimapTerrain, fromX, fromY, cut, fromX - left, fromY - top, toX - fromX, toY - fromY );
+                    engine4heroes::Fill( cut, cx - left - 1, cy - top - 1, 3, 3, 0xFFFFE000u );
+                    return engine4heroes::Sprite( std::move( cut ) );
+                };
+                context.caravansToTown = [&]() { return caravanEntries( town.object ); };
+                // Redirect (TOWN_UI_PLAN.md B10f; deliberate difference, user decision 2026-10-03 - it replaces
+                // Manage Arrivals): View Caravans in pick mode (one ring and an arrow per caravan) for one of the
+                // player's caravans heading for this town, then the portal destination picker (showTeleporterDialog)
+                // for another of the player's towns with a caravan (marked, with the days from where the caravan is now).
+                context.redirectCaravans = [&]() {
+                    const auto nameOfTown = [&]( const size_t object ) {
+                        for ( const Town & listed : towns )
+                            if ( listed.object == object && !listed.name.empty() )
+                                return listed.name;
+                        return std::string( "the town" );
+                    };
+                    // The map fills the dialog's 58x63 window (scaled to cover it, the overflow cut evenly) - fitted
+                    // inside it, it left black bands above and below (user report, 2026-10-03).
+                    engine4heroes::Sprite smallMap;
+                    double mapScale = 0;
+                    engine4heroes::Point mapCut{ 0, 0 };
+                    if ( !minimapTerrain.empty() && minimapBox.width > 0 && minimapBox.height > 0 ) {
+                        mapScale = std::max( 58.0 / minimapTerrain.width(), 63.0 / minimapTerrain.height() );
+                        const engine4heroes::Sprite covering = scaledSprite( engine4heroes::Sprite( minimapTerrain ), mapScale );
+                        const int32_t width = std::min( 58, covering.width() );
+                        const int32_t height = std::min( 63, covering.height() );
+                        mapCut = { ( covering.width() - width ) / 2, ( covering.height() - height ) / 2 };
+                        engine4heroes::Image window( width, height );
+                        engine4heroes::Copy( covering, mapCut.x, mapCut.y, window, 0, 0, width, height );
+                        smallMap = engine4heroes::Sprite( std::move( window ) );
+                    }
+                    const auto markerOf = [&]( const size_t object ) -> engine4heroes::Point {
+                        const H4Map::PlacedObject & placed = map.objects[object];
+                        if ( smallMap.empty() || placed.level != viewLevel )
+                            return { -1, -1 };
+                        const engine4heroes::Point at = tileOnMinimap( placed.row + 1, placed.col + 1 );
+                        return { static_cast<int32_t>( ( at.x - minimapBox.x ) * minimapTerrain.width() / minimapBox.width * mapScale ) - mapCut.x,
+                                 static_cast<int32_t>( ( at.y - minimapBox.y ) * minimapTerrain.height() / minimapBox.height * mapScale ) - mapCut.y };
+                    };
+                    const auto daysText = []( const int32_t days ) { return std::to_string( days ) + ( days == 1 ? " day" : " days" ); };
+                    const std::string title = "Redirect Caravan";
+                    // The caravans heading here as View Caravans lists them, the player's own kept (indices into
+                    // kingdom.caravans alongside).
+                    const std::vector<Game::CaravanEntry> all = caravanEntries( town.object );
+                    std::vector<Game::CaravanEntry> caravans;
+                    std::vector<size_t> mine;
+                    size_t listed = 0;
+                    for ( size_t i = 0; i < kingdom.caravans.size(); ++i ) {
+                        const Kingdom::Caravan & caravan = kingdom.caravans[i];
+                        if ( caravan.town != town.object || caravan.count <= 0 )
+                            continue;
+                        if ( caravan.player == heroPlayer && listed < all.size() ) {
+                            caravans.push_back( all[listed] );
+                            mine.push_back( i );
+                        }
+                        ++listed;
+                    }
+                    std::string none = Game::Town::stringsText( "caravan_view.no_caravans_town" );
+                    if ( const size_t at = none.find( "%town" ); at != std::string::npos )
+                        none.replace( at, 5, town.name );
+                    // Cancel in the town picker goes back to the caravans (user request, 2026-10-03).
+                    for ( ;; ) {
+                        const int32_t pickedCaravan = Game::showCaravanView( "Redirect Caravans for " + town.name + ".", none, caravans, true );
+                        if ( pickedCaravan < 0 )
+                            return;
+                        Kingdom::Caravan & caravan = kingdom.caravans[mine[static_cast<size_t>( pickedCaravan )]];
+                        const std::string troops = std::to_string( caravan.count ) + " " + creatureName( caravan.creature, caravan.count != 1 );
+                        std::vector<size_t> targets;
+                        std::vector<Game::TeleportDestination> places;
+                        for ( const size_t other : caravanTowns( heroPlayer ) ) {
+                            if ( other == town.object )
+                                continue;
+                            Kingdom::Caravan trial = caravan;
+                            Game::TeleportDestination entry;
+                            entry.name = nameOfTown( other ) + ": " + daysText( redirectCaravan( trial, other ) );
+                            entry.marker = markerOf( other );
+                            places.push_back( entry );
+                            targets.push_back( other );
+                        }
+                        if ( targets.empty() ) {
+                            Game::showInformationMessage( "None of your other towns has a caravan station to take the " + troops + "." );
+                            return;
+                        }
+                        const int32_t pickedTown = Game::showTeleporterDialog( title, "Choose the town the " + troops + " should go to instead.", places, smallMap, true );
+                        if ( pickedTown < 0 )
+                            continue;
+                        const size_t target = targets[static_cast<size_t>( pickedTown )];
+                        const int32_t days = redirectCaravan( caravan, target );
+                        std::cout << "Caravan: " << troops << " redirected from " << town.name << " to " << nameOfTown( target ) << ", " << days << " days" << std::endl;
+                        Game::showInformationMessage( "The caravan has turned onto a new road and will arrive at " + nameOfTown( target ) + " in " + daysText( days ) + "." );
+                        return;
+                    }
+                };
+                context.caravanTarget = [&, placePicture, placeMap]() {
+                    Game::CaravanSource target;
+                    target.name = town.name;
+                    target.picture = placePicture( town.object );
+                    target.map = placeMap( town.object );
+                    return target;
+                };
+                const auto sourceObjects = std::make_shared<std::vector<size_t>>();
+                context.caravanSources = [&, dwellingName, caravanDays, sourceObjects, placePicture, placeMap]() {
+                    std::vector<Game::CaravanSource> sources;
+                    sourceObjects->clear();
+                    for ( size_t i = 0; i < map.objects.size(); ++i ) {
+                        const H4Map::PlacedObject & object = map.objects[i];
+                        if ( object.level < 0 || object.majorType != "creature_dwelling" || object.owner != heroPlayer )
+                            continue;
+                        const int32_t creature = H4Map::dwellingCreature( object );
+                        if ( creature < 0 )
+                            continue;
+                        Game::CaravanSource source;
+                        source.name = dwellingName( object );
+                        source.creature = creature;
+                        source.ready = std::max( 0, object.dwellingPopulation ) / 14;
+                        source.days = caravanDays( i );
+                        source.picture = placePicture( i );
+                        source.map = placeMap( i );
+                        if ( !context.townListMap.empty() && minimapBox.width > 0 && minimapBox.height > 0 && object.level == viewLevel ) {
+                            const engine4heroes::Point at = tileOnMinimap( object.row + 1, object.col + 1 );
+                            source.mapMarker = { ( at.x - minimapBox.x ) * context.townListMap.width() / minimapBox.width,
+                                                 ( at.y - minimapBox.y ) * context.townListMap.height() / minimapBox.height };
+                        }
+                        sources.push_back( std::move( source ) );
+                        sourceObjects->push_back( i );
+                    }
+                    return sources;
+                };
+                context.sendCaravan = [&, caravanDays, dwellingName, sourceObjects]( const size_t index, const int32_t count ) {
+                    if ( index >= sourceObjects->size() || count <= 0 )
+                        return;
+                    H4Map::PlacedObject & dwelling = map.objects[( *sourceObjects )[index]];
+                    Kingdom::Caravan caravan;
+                    caravan.player = static_cast<uint8_t>( heroPlayer );
+                    caravan.origin = ( *sourceObjects )[index];
+                    caravan.town = town.object;
+                    caravan.creature = H4Map::dwellingCreature( dwelling );
+                    caravan.count = count;
+                    caravan.daysLeft = caravanDays( ( *sourceObjects )[index] );
+                    caravan.totalDays = caravan.daysLeft;
+                    dwelling.dwellingPopulation = std::max( 0, dwelling.dwellingPopulation - count * 14 );
+                    kingdom.caravans.push_back( caravan );
+                    std::cout << "Caravan: " << count << " " << creatureName( caravan.creature, count != 1 ) << " from the " << dwellingName( dwelling ) << " to "
+                              << town.name << " in " << caravan.daysLeft << ( caravan.daysLeft == 1 ? " day" : " days" ) << std::endl;
+                };
+            }
             const std::string modelBefore = map.objects[town.object].name;
             Game::Town::refreshExternalDwellingGrowth( map ); // the growth popup and castle window show the bonus
             const int32_t picked = Game::showTownScreen( town.faction, town.terrain, town.name, context );
@@ -11965,7 +12669,26 @@ namespace Game
                 savedViewCenter = viewCenter;
                 return -6;
             };
-            const int32_t heroNow = heroIn( visitors, visitorHero );
+            // The hero who leads the visitors now: the highest-level one, of equal ones the earliest
+            // slot (heroes4.exe FUN_0063FF00, SKILLS.md 6i) - not the one played. -1 without a hero.
+            const int32_t heroNow = [&]() {
+                int32_t leader = -1;
+                int32_t bestLevel = -1;
+                for ( const Game::TownArmySlot & slot : visitors ) {
+                    if ( !slot.hero )
+                        continue;
+                    const Kingdom::HeroState * state = heroStateOf( slot.heroIndex );
+                    const int32_t start = slot.heroIndex >= 0 && static_cast<size_t>( slot.heroIndex ) < map.heroes.size()
+                                              ? experienceForLevel( map.heroes[static_cast<size_t>( slot.heroIndex )].startLevel )
+                                              : 0;
+                    const int32_t level = levelOfExperience( std::max( state != nullptr ? state->experience : 0, start ) );
+                    if ( level > bestLevel ) {
+                        bestLevel = level;
+                        leader = slot.heroIndex;
+                    }
+                }
+                return leader;
+            }();
             // Another army at the gate than the played one: its new slots go back to it, and the map
             // is rebuilt to draw it as it is now; the played army stays the played one.
             if ( otherHero || otherArmy ) {
@@ -12035,7 +12758,7 @@ namespace Game
             }
             if ( heroNow == playedHero && anyStack( visitors ) ) {
                 fromTownArmy( visitors, *visiting ); // the same army, rearranged
-                // An army without a hero walks as its strongest creature: a new one there redraws
+                // An army without a hero walks as its leader: a new one there redraws
                 // the map (the rebuilt screen takes its record and actor from the slots).
                 if ( playedLeaderChanged() ) {
                     savedViewCenter = viewCenter;
@@ -12126,7 +12849,48 @@ namespace Game
         uint32_t lastTownClickMs = 0;
         constexpr uint32_t doubleClickMs = 500;
 
+        // H4_TEST_LOST_CARAVANS=<keyword>:<count>,...: for tests only - the played player gets those caravans,
+        // arrived at a town not theirs, and they are settled at once (the lost-caravan message on the map).
+        const auto testStart = std::chrono::steady_clock::now();
+        const auto testLostCaravans = [&]() {
+            const char * spec = std::getenv( "H4_TEST_LOST_CARAVANS" );
+            if ( spec == nullptr || idle || heroPlayer >= 6 || std::chrono::steady_clock::now() - testStart < std::chrono::seconds( 2 ) )
+                return;
+            static bool done = false;
+            const auto foreign = std::find_if( map.objects.begin(), map.objects.end(), [&]( const H4Map::PlacedObject & object ) { return object.owner != heroPlayer; } );
+            if ( !done && foreign != map.objects.end() ) {
+                done = true;
+                std::string rest = spec;
+                while ( !rest.empty() ) {
+                    const size_t comma = rest.find( ',' );
+                    const std::string item = rest.substr( 0, comma );
+                    rest = comma == std::string::npos ? std::string() : rest.substr( comma + 1 );
+                    const size_t colon = item.find( ':' );
+                    if ( colon == std::string::npos )
+                        continue;
+                    std::string keyword = item.substr( 0, colon );
+                    std::transform( keyword.begin(), keyword.end(), keyword.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    for ( int32_t id = 0; id < 256; ++id ) {
+                        std::string known = AdvActor::creatureKeyword( id );
+                        std::transform( known.begin(), known.end(), known.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                        if ( known != keyword )
+                            continue;
+                        Kingdom::Caravan caravan;
+                        caravan.player = static_cast<uint8_t>( heroPlayer );
+                        caravan.town = static_cast<size_t>( foreign - map.objects.begin() );
+                        caravan.creature = id;
+                        caravan.count = std::atoi( item.c_str() + colon + 1 );
+                        caravan.daysLeft = 0;
+                        caravan.totalDays = 1;
+                        kingdom.caravans.push_back( caravan );
+                        break;
+                    }
+                }
+                settleCaravans();
+            }
+        };
         while ( events.HandleEvents( true, true ) ) {
+            testLostCaravans();
             // A town picked in a town screen's list just before this screen was rebuilt.
             if ( kingdom.reopenTown ) {
                 const size_t object = *kingdom.reopenTown;
@@ -12601,6 +13365,11 @@ namespace Game
                 }
                 const bool evicted = startNewDay( map, kingdom, idle ? std::nullopt : std::optional<std::array<int32_t, 3>>( { heroRow, heroCol, heroLevel } ) );
                 easedTerrainMask = !playingArmy && heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].terrainEaseMask() : 0;
+                // The caravans that arrive with the new day (an army formed or joined at a gate redraws the map).
+                if ( settleCaravans() ) {
+                    savedViewCenter = viewCenter;
+                    return -6;
+                }
                 if ( evicted ) {
                     // An army put out of a Sanctuary stands on the map again: the screen is rebuilt
                     // with it drawn, blocking and in the army list.
@@ -12634,12 +13403,407 @@ namespace Game
             for ( size_t i = 0; i < menuButtons.size(); ++i ) {
                 if ( !menuButtons[i].disabled && events.MouseClickLeft( menuButtons[i].hit ) ) {
                     menuClick = true;
+                    // The two scroll menus first: the Game Menu's Kingdom Overview row (game_menu/kingdom_overview)
+                    // opens the same window as the panel's Kingdom Overview button.
+                    const int32_t selection = i < 2 ? showAdventureSubmenu( i == 0, updateMenuBackground ) : -1;
+                    const size_t action = i == 1 && selection == 1 ? 6 : i;
                     if ( i == 2 ) {
                         savedViewCenter = viewCenter;
                         return viewLevel == 0 ? 1 : 0;
                     }
+                    if ( i == 3 ) {
+                        // Cast Spell (heroes4.exe FUN_004AC930): the selected army's caster opens its spell book
+                        // (t_spellbook_window, mode 2) and the spell picked in it goes to the adventure cast
+                        // dispatch FUN_00508FD0, which spends its cost (FUN_005058B0) once it takes effect. The
+                        // engine plays one hero per army: the caster is the played hero. An army without one
+                        // has no book.
+                        if ( idle || playingArmy || heroPlayer >= kingdom.heroes.size() || kingdom.activeHero >= map.heroes.size() )
+                            break;
+                        Kingdom::HeroState & caster = kingdom.heroes[heroPlayer];
+                        const H4Map::Hero & casterHero = map.heroes[kingdom.activeHero];
+                        const int32_t casterLevel = levelOfExperience( std::max( caster.experience, experienceForLevel( casterHero.startLevel ) ) );
+                        // The adventure spells FUN_00508FD0 carries out here so far: 0x4C Mana (FUN_00506EE0),
+                        // 0x6C Pathfinding (FUN_00508DC0), 0x84 Endurance (FUN_00506190), 0xB5 Town Gate (FUN_005085E0). ❓ Not
+                        // yet: the heals (8, 0x38, 0x83, 0x8B; 0x1E, 0x58), the potion-like boosts (0x31, 0x39, 0x46,
+                        // 0x67, 0x74, 0x92, 0x99), Mire 0x65, Summon Ship 0x9E and Visions 0xB7.
+                        const auto castsHere = []( const int32_t spell ) { return spell == 0x4C || spell == 0x6C || spell == 0x84 || spell == 0xB5; };
+                        Game::SpellBookView book;
+                        book.spellPoints = caster.currentSpellPoints();
+                        book.maxSpellPoints = caster.maxSpellPoints();
+                        book.title = []( const std::string & item ) { return interfaceHelp( "spellbook", item ).first; };
+                        for ( const int32_t spell : caster.spells ) {
+                            const Game::Spells::Info & info = Game::Spells::info( spell );
+                            if ( info.level <= 0 )
+                                continue;
+                            const int32_t percent
+                                = Game::Spells::powerPercent( spell, masteryOf( caster.skills, Game::Spells::powerSkill( info.school ) ), masteryOf( caster.skills, 32 ) );
+                            const int32_t power = Game::Spells::power( spell, casterLevel, percent );
+                            Game::SpellBookSpell entry;
+                            entry.spell = spell;
+                            entry.cost = info.cost;
+                            entry.line = fillText( info.spellBookText, { { "Spell_Name", info.name },
+                                                                         { "Spell_name", info.name },
+                                                                         { "spell_name", info.name },
+                                                                         { "creatures", std::to_string( power ) + ( power == 1 ? " creature" : " creatures" ) },
+                                                                         { "power", std::to_string( power ) } } );
+                            entry.castable = info.adventure && castsHere( spell ) && info.cost <= book.spellPoints;
+                            book.spells.push_back( std::move( entry ) );
+                        }
+                        Cursor::Get().SetThemes( Cursor::POINTER, true );
+                        const int32_t spell = Game::showSpellBook( book );
+                        hoveredMenuButton = -1;
+                        pressedMenuButton = -1;
+                        shownCursor = -2;
+                        if ( spell >= 0 ) {
+                            const Game::Spells::Info & info = Game::Spells::info( spell );
+                            const auto refuse = [&info]( const char * key ) {
+                                Game::showInformationMessage( fillText( Game::Town::stringsText( key ), { { "Spell_name", info.name }, { "spell_name", info.name } } ) );
+                            };
+                            bool cast = false;
+                            if ( spell == 0x4C ) {
+                                // Mana: the hero gains the spell's power at level 0 and 100% (FUN_00865200(0x4C, 0,
+                                // 100): 25) over its current points, with no cap. 🟡 With several heroes in the army
+                                // the original lets the player pick one; here it is the caster.
+                                caster.spellPointsLeft = caster.currentSpellPoints() + Game::Spells::power( spell, 0, 100 );
+                                cast = true;
+                            }
+                            else if ( spell == 0x6C || spell == 0x84 ) {
+                                // Pathfinding: the army crosses every terrain at a plain's cost for the day. Endurance:
+                                // each member gains 300 movement (the float at 0x00979E20). Either is cast once a day:
+                                // "no_spell_targets" when the army has it already.
+                                if ( !caster.dayEffects.insert( spell ).second )
+                                    refuse( "no_spell_targets.misc" );
+                                else {
+                                    if ( spell == 0x84 )
+                                        caster.movement += 300;
+                                    cast = true;
+                                }
+                            }
+                            else if ( spell == 0xB5 ) {
+                                // Town Gate (FUN_005085E0 -> FUN_007E4410): the nearest of the player's towns whose
+                                // gate the army can stand at - distance dx² + dy² + 65536 per level apart - takes
+                                // the army in (FUN_004F98C0); none: "no_town". The original first skips towns that
+                                // fail a test of its own (callback LAB_007E43C0, then "town_blocked_by_enemy" if
+                                // only those were left). 🟡 Here: the towns of the level on screen (`visitables`
+                                // holds only those), the test is not in, the town is not entered on arrival, and an army aboard a
+                                // ship is refused (the engine cannot leave its ship behind this way).
+                                std::optional<TileCoord> gate;
+                                int64_t nearest = 0;
+                                if ( viewLevel == heroLevel ) {
+                                    for ( const Visitable & visitable : visitables ) {
+                                        if ( visitable.town < 0 || towns[static_cast<size_t>( visitable.town )].owner != heroPlayer )
+                                            continue;
+                                        for ( const auto & [outside, inside] : visitable.gates ) {
+                                            const bool here = outside.row == heroRow && outside.col == heroCol;
+                                            if ( !here && occupied.count( outside ) != 0 )
+                                                continue;
+                                            if ( std::any_of( map.ships.begin(), map.ships.end(), [&]( const H4Map::Ship & ship ) {
+                                                     return ship.level == heroLevel && ship.row == outside.row && ship.col == outside.col;
+                                                 } ) )
+                                                continue;
+                                            const int64_t dr = outside.row - heroRow, dc = outside.col - heroCol;
+                                            if ( !gate || dr * dr + dc * dc < nearest ) {
+                                                gate = outside;
+                                                nearest = dr * dr + dc * dc;
+                                            }
+                                        }
+                                    }
+                                }
+                                if ( !gate || caster.aboard() )
+                                    refuse( "no_town.spells" );
+                                else {
+                                    caster.spellPointsLeft = caster.currentSpellPoints() - info.cost;
+                                    std::cout << heroDisplayName( casterHero, map.gameSeed ) << " casts " << info.name << " to " << gate->row << "," << gate->col << std::endl;
+                                    AudioManager::PlaySound( AudioId::MISCELLANEOUS_TELEPORT_OUT );
+                                    placeHero( kingdom.activeHero, gate->row, gate->col, heroLevel );
+                                    heroRow = gate->row;
+                                    heroCol = gate->col;
+                                    savedViewCenter.reset();
+                                    AudioManager::PlaySound( AudioId::MISCELLANEOUS_TELEPORT_IN );
+                                    Cursor::Get().SetThemes( Cursor::POINTER, true );
+                                    return heroLevel;
+                                }
+                            }
+                            if ( cast ) {
+                                caster.spellPointsLeft = caster.currentSpellPoints() - info.cost;
+                                std::cout << heroDisplayName( casterHero, map.gameSeed ) << " casts " << info.name << " (spell points " << caster.currentSpellPoints()
+                                          << " / " << caster.maxSpellPoints() << ")" << std::endl;
+                                easedTerrainMask = caster.terrainEaseMask();
+                                // The route on screen is worked out again: its costs and how far today reaches changed.
+                                if ( !shownPath.empty() && shownDestination.row >= 0 ) {
+                                    const std::vector<TileCoord> path = planPath( shownDestination );
+                                    shownPath.assign( path.begin(), path.end() );
+                                    if ( shownPath.empty() )
+                                        shownDestination = TileCoord{ -1, -1 };
+                                }
+                                buildArrowScene( shownPath );
+                            }
+                        }
+                        drawFrame();
+                        drawArmyList( false );
+                        drawArmyInfo( false );
+                        drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                        redraw();
+                        sceneChanged = true;
+                        break;
+                    }
+                    if ( i == 4 ) {
+                        // Move Army (heroes4.exe FUN_004A9D10 -> FUN_004B41E0, the move command): the selected
+                        // army sets off along the route shown for it, as a second click on its destination does.
+                        // Without a route it does nothing.
+                        if ( !idle && viewLevel == heroLevel && !shownPath.empty() && pendingPath.empty() ) {
+                            pendingPath = shownPath;
+                            shownPath.clear();
+                            shownDestination = TileCoord{ -1, -1 };
+                            hoverTile = TileCoord{ -1, -1 };
+                            hoverPath.clear();
+                            buildArrowScene( pendingPath );
+                        }
+                        break;
+                    }
+                    if ( action == 6 ) {
+                        // The Kingdom Overview (t_kingdom_overview_window, FUN_00752180): the player's towns as the
+                        // town list has them, the day's income and what the kingdom owns. A town picked in it opens.
+                        Game::KingdomOverview overview;
+                        engine4heroes::Sprite smallMap;
+                        if ( !minimapTerrain.empty() && minimapBox.width > 0 && minimapBox.height > 0 )
+                            smallMap = scaledSprite( engine4heroes::Sprite( minimapTerrain ),
+                                                     std::min( 48.0 / minimapTerrain.width(), 48.0 / minimapTerrain.height() ) );
+                        for ( const size_t choice : townSelectionChoices ) {
+                            const Town & listed = towns[choice];
+                            const H4Map::PlacedObject & object = map.objects[listed.object];
+                            Game::KingdomOverviewTown entry;
+                            entry.entry = { &object, listed.faction, listed.terrain };
+                            if ( !smallMap.empty() ) {
+                                const engine4heroes::Point at = tileOnMinimap( listed.row, listed.col );
+                                entry.entry.mapMarker = { ( at.x - minimapBox.x ) * smallMap.width() / minimapBox.width,
+                                                          ( at.y - minimapBox.y ) * smallMap.height() / minimapBox.height };
+                            }
+                            for ( size_t s = 0; s < entry.garrison.size(); ++s ) {
+                                const auto & [creature, count] = object.townGarrison[s];
+                                if ( creature == H4Map::PlacedObject::TOWN_GARRISON_HERO && count >= 0 )
+                                    entry.garrison[s] = { true, -1, 0, count, {} };
+                                else if ( creature >= 0 && count > 0 )
+                                    entry.garrison[s] = { false, creature, count, -1, {} };
+                            }
+                            entry.gold = Game::Town::goldIncome( object );
+                            // FUN_00758DB0: the dwellings built, 0x0C..0x13 in order.
+                            for ( const int32_t building : Game::Town::builtDwellings( object ) )
+                                if ( const Game::Town::CreatureInfo * creature = Game::Town::buildingCreatureInfo( object, building ) )
+                                    entry.forHire.emplace_back( creature->id, Game::Town::available( object, building ) );
+                            // DELIBERATE improvement (user request, 2026-10-04): the creature portal's creature in the
+                            // sixth ring, as the town panel has it (FUN_008B7620). heroes4.exe's overview leaves the
+                            // portal out (only buildings 0x0C..0x13).
+                            if ( ( object.townBuilt & Game::Town::bit( Game::Town::CREATURE_PORTAL ) ) != 0 )
+                                if ( const Game::Town::CreatureInfo * creature = Game::Town::buildingCreatureInfo( object, Game::Town::CREATURE_PORTAL ) ) {
+                                    entry.forHire.resize( std::max<size_t>( entry.forHire.size(), 5 ), { -1, -1 } );
+                                    entry.forHire.insert( entry.forHire.begin() + 5, { creature->id, Game::Town::available( object, Game::Town::CREATURE_PORTAL ) } );
+                                }
+                            overview.towns.push_back( std::move( entry ) );
+                        }
+                        // The Army List: the panel's list (its heroes, then its armies without one), each with its
+                        // slots as they stand - the played army's live, the others' parked, else their map record.
+                        if ( !minimapTerrain.empty() && minimapBox.width > 0 && minimapBox.height > 0 )
+                            overview.armyMap = scaledSprite( engine4heroes::Sprite( minimapTerrain ),
+                                                             std::min( 56.0 / minimapTerrain.width(), 56.0 / minimapTerrain.height() ) );
+                        const int active = activeRing();
+                        const auto toSlots = []( const std::array<ArmySlotInfo, 7> & from ) {
+                            Game::TownArmy slots{};
+                            for ( size_t s = 0; s < slots.size(); ++s ) {
+                                if ( from[s].hero )
+                                    slots[s] = { true, -1, 0, from[s].heroIndex, {} };
+                                else if ( !from[s].empty() )
+                                    slots[s] = { false, from[s].creature, from[s].count, -1, {} };
+                            }
+                            return slots;
+                        };
+                        for ( size_t k = 0; k < listCount; ++k ) {
+                            Game::KingdomOverviewArmy entry;
+                            const bool played = static_cast<int>( k ) == active;
+                            int32_t row = 0, col = 0, level = -1;
+                            if ( k < ownHeroes.size() ) {
+                                const size_t index = ownHeroes[k];
+                                const H4Map::Hero & hero = map.heroes[index];
+                                entry.hero = static_cast<int32_t>( index );
+                                if ( played )
+                                    entry.slots = toSlots( army );
+                                else {
+                                    Kingdom::HeroState state = index < kingdom.parked.size() ? kingdom.parked[index] : Kingdom::HeroState{};
+                                    fillArmy( state, &hero, nullptr );
+                                    entry.slots = toSlots( state.army );
+                                    for ( Game::TownArmySlot & slot : entry.slots )
+                                        if ( slot.hero && slot.heroIndex < 0 )
+                                            slot.heroIndex = static_cast<int32_t>( index );
+                                }
+                                entry.movement = played ? ringMovement() : ( index < kingdom.parked.size() ? kingdom.parked[index].movement : 0 );
+                                entry.strength = played ? armyStrength() : parkedStrength( index );
+                                row = played ? heroRow : hero.row;
+                                col = played ? heroCol : hero.col;
+                                level = played ? heroLevel : hero.level;
+                            }
+                            else {
+                                const size_t a = k - ownHeroes.size();
+                                const H4Map::ArmyStack & stack = map.armies[ownArmies[a]];
+                                if ( played )
+                                    entry.slots = toSlots( army );
+                                else {
+                                    const auto parked = kingdom.parkedArmies.find( ownArmies[a] );
+                                    Kingdom::HeroState state = parked != kingdom.parkedArmies.end() ? parked->second : Kingdom::HeroState{};
+                                    fillArmy( state, nullptr, &stack );
+                                    entry.slots = toSlots( state.army );
+                                }
+                                std::vector<std::pair<uint16_t, uint16_t>> stacks;
+                                for ( const Game::TownArmySlot & slot : entry.slots )
+                                    if ( !slot.empty() && !slot.hero )
+                                        stacks.emplace_back( static_cast<uint16_t>( slot.creature ), static_cast<uint16_t>( slot.count ) );
+                                entry.leaderCreature = stacks.empty() ? AdvActor::leaderCreature( stack.creatures, stack.slots ) : AdvActor::leaderCreature( stacks );
+                                const auto parked = kingdom.parkedArmies.find( ownArmies[a] );
+                                entry.movement = played ? ringMovement() : parked != kingdom.parkedArmies.end() ? parked->second.movement : dailyLandMovement;
+                                entry.strength = played ? armyStrength() : ownArmyStrength[a];
+                                row = played ? heroRow : stack.row;
+                                col = played ? heroCol : stack.col;
+                                level = played ? heroLevel : stack.level;
+                            }
+                            // Its place on the map of the level shown (the other level's armies have none).
+                            if ( !overview.armyMap.empty() && level == viewLevel ) {
+                                const engine4heroes::Point at = tileOnMinimap( row, col );
+                                entry.mapMarker = { ( at.x - minimapBox.x ) * overview.armyMap.width() / minimapBox.width,
+                                                    ( at.y - minimapBox.y ) * overview.armyMap.height() / minimapBox.height };
+                            }
+                            overview.armies.push_back( std::move( entry ) );
+                        }
+                        // The Hero List: the panel's heroes, then those in the player's town garrisons, then those
+                        // riding along in an army. The panel's texts as the army screen works them out.
+                        {
+                            std::vector<size_t> listed( ownHeroes.begin(), ownHeroes.end() );
+                            const auto add = [&]( const int32_t index ) {
+                                if ( index >= 0 && static_cast<size_t>( index ) < map.heroes.size() && map.heroes[static_cast<size_t>( index )].player == heroPlayer
+                                     && std::find( listed.begin(), listed.end(), static_cast<size_t>( index ) ) == listed.end() )
+                                    listed.push_back( static_cast<size_t>( index ) );
+                            };
+                            for ( const size_t choice : townSelectionChoices )
+                                for ( const auto & [creature, count] : map.objects[towns[choice].object].townGarrison )
+                                    if ( creature == H4Map::PlacedObject::TOWN_GARRISON_HERO )
+                                        add( count );
+                            for ( const Game::KingdomOverviewArmy & entry : overview.armies )
+                                for ( const Game::TownArmySlot & slot : entry.slots )
+                                    if ( slot.hero )
+                                        add( slot.heroIndex );
+                            for ( const size_t index : listed ) {
+                                const H4Map::Hero & hero = map.heroes[index];
+                                const Kingdom::HeroState * state = heroStateOf( static_cast<int32_t>( index ) );
+                                Game::KingdomOverviewHero entry;
+                                entry.hero = static_cast<int32_t>( index );
+                                entry.name = heroDisplayName( hero, map.gameSeed );
+                                entry.skills = state != nullptr && state->skillsSet ? state->skills : startingSkills( hero );
+                                std::sort( entry.skills.begin(), entry.skills.end() );
+                                const int32_t experience = state != nullptr ? std::max( state->experience, experienceForLevel( hero.startLevel ) ) : experienceForLevel( hero.startLevel );
+                                const int32_t level = levelOfExperience( experience );
+                                entry.damage = std::to_string( 16 + ( 16 * level - 16 ) / 10 ) + "-" + std::to_string( 24 + ( 24 * level - 24 ) / 10 );
+                                entry.health = std::to_string( ( 100 * ( ( 100 * level - 100 ) / 10 + 100 ) ) / 100 );
+                                Kingdom::HeroState shown = state != nullptr ? *state : Kingdom::HeroState{};
+                                shown.skills = entry.skills;
+                                entry.spellPoints = std::to_string( shown.currentSpellPoints() );
+                                entry.experience = formatMaterial( experience );
+                                entry.speed = std::to_string( std::max( 1, 6 + ( state != nullptr ? state->speed : 0 ) ) );
+                                // FUN_00758310: movement "left (day's)" in hundreds, only for a hero with an army on the map.
+                                if ( hero.level >= 0 && state != nullptr )
+                                    entry.movement = std::to_string( state->movement / 100 ) + "\n(" + std::to_string( state->dailyMovement() / 100 ) + ")";
+                                // Morale and luck: the hero's slot in its army ("until the next battle" bonuses).
+                                if ( state != nullptr )
+                                    for ( const ArmySlotInfo & slot : state->army )
+                                        if ( slot.hero && ( slot.heroIndex == static_cast<int32_t>( index ) || slot.heroIndex < 0 ) ) {
+                                            entry.morale = std::clamp( slot.bonusTotal( 1 ), -10, 10 );
+                                            entry.luck = std::clamp( slot.bonusTotal( 0 ), -10, 10 );
+                                            break;
+                                        }
+                                const auto biography = heroTable().biographies.find( heroKeyword( hero, map.gameSeed ) );
+                                if ( biography != heroTable().biographies.end() )
+                                    entry.biography = biography->second;
+                                overview.heroes.push_back( std::move( entry ) );
+                            }
+                        }
+                        std::map<std::pair<int32_t, int32_t>, engine4heroes::Sprite> overviewSkillIcons;
+                        overview.skillIcon = [&]( const int32_t skill, const int32_t mastery ) -> const engine4heroes::Sprite * {
+                            auto found = overviewSkillIcons.find( { skill, mastery } );
+                            if ( found == overviewSkillIcons.end() )
+                                found = overviewSkillIcons.emplace( std::make_pair( skill, mastery ), skillIconSprite( skill, mastery, 52 ) ).first;
+                            return found->second.empty() ? nullptr : &found->second;
+                        };
+                        overview.moraleIcon = [&]( const bool morale, const int32_t value ) -> const engine4heroes::Sprite * {
+                            const auto found = moraleIcons.find( std::to_string( value ) + ( morale ? " morale" : " luck" ) );
+                            return found != moraleIcons.end() ? &found->second : nullptr;
+                        };
+                        overview.townListMap = std::move( smallMap );
+                        overview.earned = dailyIncome( map, heroPlayer );
+                        overview.owned = kingdom.materials[heroPlayer < kingdom.materials.size() ? heroPlayer : 0];
+                        std::map<int32_t, engine4heroes::Sprite> portraits;
+                        overview.heroPortrait = [&]( const int32_t index ) -> const engine4heroes::Sprite * {
+                            if ( index < 0 || static_cast<size_t>( index ) >= map.heroes.size() )
+                                return nullptr;
+                            auto found = portraits.find( index );
+                            if ( found == portraits.end() )
+                                found = portraits.emplace( index, heroPortrait52( heroKeyword( map.heroes[static_cast<size_t>( index )], map.gameSeed ) ) ).first;
+                            return &found->second;
+                        };
+                        Cursor::Get().SetThemes( Cursor::POINTER, true );
+                        const Game::KingdomOverviewChoice choice = Game::showKingdomOverview( overview );
+                        const int32_t picked = choice.town;
+                        hoveredMenuButton = -1;
+                        pressedMenuButton = -1;
+                        shownCursor = -2;
+                        // An army picked in it (heroes4.exe FUN_0075A8B0 moves the view to it): another one than
+                        // the played becomes the played one, as a click on its ring in the panel does; the played
+                        // one is selected and the view glides to it. One in a Sanctuary is left where it is.
+                        if ( choice.army >= 0 && static_cast<size_t>( choice.army ) < listCount ) {
+                            const size_t k = static_cast<size_t>( choice.army );
+                            const bool sheltered = k < ownHeroes.size() ? sanctuaryOfHero.count( ownHeroes[k] ) != 0
+                                                                        : sanctuaryOfArmy.count( ownArmies[k - ownHeroes.size()] ) != 0;
+                            if ( static_cast<int>( k ) != active && !sheltered ) {
+                                if ( k < ownHeroes.size() )
+                                    kingdom.requestedHero = ownHeroes[k];
+                                else
+                                    kingdom.requestedArmy = ownArmies[k - ownHeroes.size()];
+                                savedViewCenter = viewCenter; // the view glides on from here
+                                return -7;
+                            }
+                            if ( static_cast<int>( k ) == active && viewLevel != heroLevel ) {
+                                savedViewCenter = tileTopPixel( heroRow, heroCol );
+                                return heroLevel;
+                            }
+                            if ( static_cast<int>( k ) == active ) {
+                                selectedTown = -1;
+                                const engine4heroes::Point before = viewCenter;
+                                viewCenter = tileTopPixel( heroRow, heroCol );
+                                clampView();
+                                cameraGlide = { true, static_cast<double>( before.x ), static_cast<double>( before.y ), viewCenter, std::chrono::steady_clock::now() };
+                                viewCenter = before;
+                            }
+                        }
+                        // A town picked in it is selected in the panel's list (scrolled into view) and the view
+                        // glides to it, as a first click on the list does.
+                        if ( picked >= 0 && static_cast<size_t>( picked ) < townSelectionChoices.size() ) {
+                            const Town & town = towns[townSelectionChoices[static_cast<size_t>( picked )]];
+                            selectedTown = picked;
+                            if ( static_cast<size_t>( picked ) < townListOffset )
+                                townListOffset = static_cast<size_t>( picked );
+                            else if ( townListVisible > 0 && static_cast<size_t>( picked ) >= townListOffset + townListVisible )
+                                townListOffset = std::min( townListMaximumOffset, static_cast<size_t>( picked ) + 1 - townListVisible );
+                            const engine4heroes::Point before = viewCenter;
+                            viewCenter = tileTopPixel( town.row, town.col );
+                            clampView();
+                            cameraGlide = { true, static_cast<double>( before.x ), static_cast<double>( before.y ), viewCenter, std::chrono::steady_clock::now() };
+                            viewCenter = before;
+                        }
+                        drawFrame();
+                        drawArmyList( false );
+                        drawArmyInfo( false );
+                        drawTownSelections( false );
+                        drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                        redraw();
+                        break;
+                    }
                     if ( i < 2 ) {
-                        const int32_t selection = showAdventureSubmenu( i == 0, updateMenuBackground );
                         if ( i == 0 && selection == 0 )
                             return -4; // return to the existing New Scenario dialog
                         if ( i == 0 && selection == 2 )
@@ -12673,6 +13837,28 @@ namespace Game
                             return -2; // unwind to the main menu
                         if ( i == 0 && selection == 7 && Game::confirmQuitFromAdventureMap( updateMenuBackground ) )
                             return -3; // unwind every menu and terminate the application
+                        // Scenario Information (FUN_004B8EA0's window, t_scenario_info_window FUN_00817A20): the
+                        // map's texts and difficulty, the player difficulty, and every player's flag with
+                        // its team, in colour order (the game's player list, +0x640).
+                        if ( i == 1 && selection == 0 ) {
+                            const Game::ScenarioTexts texts = Game::scenarioTexts( h4cPath.string() );
+                            Game::ScenarioInformation information;
+                            information.name = texts.name;
+                            information.description = texts.description;
+                            information.victory = texts.victory;
+                            information.loss = texts.loss;
+                            information.mapDifficulty = texts.difficulty;
+                            information.playerDifficulty = kingdom.playerDifficulty;
+                            for ( int32_t color = 0; color < 6; ++color )
+                                if ( kingdom.teamOfColor[static_cast<size_t>( color )] >= 0 )
+                                    information.players.emplace_back( color, kingdom.teamOfColor[static_cast<size_t>( color )] );
+                            Game::showScenarioInformation( information );
+                        }
+                        // View Caravans (view_caravans.hot_keys): all the player's caravans
+                        // (caravan_view.title_global, or no_caravans_global).
+                        if ( i == 1 && selection == 9 )
+                            Game::showCaravanView( Game::Town::stringsText( "caravan_view.title_global" ), Game::Town::stringsText( "caravan_view.no_caravans_global" ),
+                                                   caravanEntries( std::nullopt ) );
                         hoveredMenuButton = -1;
                         pressedMenuButton = -1;
                         // The whole screen: the scroll menu and the dialogs it opens (load, save,
@@ -13178,7 +14364,13 @@ namespace Game
                     continue;
                 const bool human = setup != nullptr ? isHuman( player.color ) : player.color == startingHero.player;
                 kingdom.materials[player.color] = startingMaterials[human ? 0 : 1][static_cast<size_t>( difficulty )];
+                kingdom.teamOfColor[player.color] = static_cast<int32_t>( std::count_if( kingdom.teamOfColor.begin(), kingdom.teamOfColor.end(), []( const int32_t t ) { return t >= 0; } ) );
+                if ( setup != nullptr )
+                    for ( const PlayerSetup & row : setup->players )
+                        if ( row.color == player.color )
+                            kingdom.teamOfColor[player.color] = row.team;
             }
+            kingdom.playerDifficulty = difficulty;
             // Diagnostic capture "moved:<row>,<col>:<view>": enter the screen with the hero already on
             // that one-based tile - the state this screen is rebuilt in after the settings dialog
             // or a level change once the hero has walked - then capture <view> as usual.
@@ -13713,6 +14905,13 @@ namespace Game
         map.fill( 0xFF3A6B2Au );
         setObjectDialogPreview( "teleporter-dialog-preview.png" );
         showTeleporterDialog( "Portal", "Stepping through the Portal, you feel your body magically drawn to a far off place.", destinations, engine4heroes::Sprite( map ) );
+        // Redirect (B10f): the caravan, then the town.
+        setObjectDialogPreview( "redirect-caravan-dialog-preview.png" );
+        showCaravanView( "Redirect Caravans for Exeter.", "", { { "Pikeman Barracks", "Exeter", 49, 12, 3, false, 0, true }, { "Dragon Cave", "Exeter", 6, 2, 0, false, 0, true },
+                                                                 { "Graveyard", "Exeter", 53, 20, 0, true, 0, true } }, true );
+        setObjectDialogPreview( "redirect-town-dialog-preview.png" );
+        showTeleporterDialog( "Redirect Caravan", "Choose the town the 12 pikemen should go to instead.", { { "Radiant: 2 days", { 30, 20 } }, { "Providence: 5 days", { 8, 44 } } },
+                              engine4heroes::Sprite( map ), true );
         const auto offersOf = []( const std::vector<int32_t> & skills, const int32_t size ) {
             std::vector<TeacherOffer> offers;
             for ( const int32_t skill : skills )
@@ -13732,7 +14931,108 @@ namespace Game
         showTeacherDialog( "altars", "Altar of Combat", adventureObjectText( "teacher", "trainer", "Initial" ), altar, "" );
         std::array<int32_t, H4Map::MATERIAL_COUNT> owned{ 12500, 20, 15, 4, 6, 3, 9 };
         setObjectDialogPreview( "marketplace-dialog-preview.png" );
-        showMarketplaceDialog( "Trading Post", "", owned, 2 );
+        showMarketplaceDialog( "Trading Post", Town::stringsText( "trading_post.misc" ), owned, 2 );
+        setObjectDialogPreview( "caravan-hub-dialog-preview.png" );
+        showCaravanHub( "order" );
+        {
+            TownContext caravanContext;
+            caravanContext.materials = &owned;
+            caravanContext.caravanSources = []() {
+                return std::vector<CaravanSource>{ { "Griffin Tower", 52, 5, 2 }, { "Imp Cache", 33, 0, 1 }, { "Hovel", 47, 22, 3 }, { "Thatched Hut", 18, 14, 4 },
+                                                   { "Crypt", 63, 8, 6 } };
+            };
+            setObjectDialogPreview( "caravan-create-dialog-preview.png" );
+            showCaravanCreate( "order", "Providence", caravanContext );
+            setObjectDialogPreview( "caravan-view-dialog-preview.png" );
+            showCaravanView( "View Caravans", "", { { "Griffin Tower", "Providence", 52, 5, 2, false, 0, true }, { "Hovel", "Providence", 47, 22, 0, true, 0, true },
+                                                    { "", "Providence", 63, 8, 0, false, 1, false }, { "Crypt", "Providence", 63, 8, 6, false, 0, true } } );
+            setObjectDialogPreview( "caravan-view-one-dialog-preview.png" );
+            showCaravanView( "View Caravans for Radiant.", "", { { "Squire's Guild", "Radiant", 18, 21, 2, false, 1, true } } );
+        }
+        setObjectDialogPreview( "town-marketplace-dialog-preview.png" );
+        showMarketplaceDialog( Town::stringsText( "market_place.misc" ), Town::stringsText( "market_place_intro.misc" ), owned, 3 );
+        {
+            KingdomOverview overview;
+            const auto idOf = []( const char * keyword ) {
+                const Town::CreatureInfo * info = Town::creatureInfo( keyword );
+                return info != nullptr ? info->id : -1;
+            };
+            const std::array<std::pair<const char *, const char *>, 4> sample{ { { "life", "grass" }, { "order", "snow" }, { "death", "dirt" }, { "nature", "swamp" } } };
+            for ( size_t i = 0; i < sample.size(); ++i ) {
+                KingdomOverviewTown town;
+                town.entry.faction = sample[i].first;
+                town.entry.terrain = sample[i].second;
+                town.gold = i == 0 ? 1000 : 500;
+                town.garrison[0] = { false, idOf( "squire" ), 14, -1, {} };
+                town.garrison[2] = { false, idOf( "crossbowman" ), 9, -1, {} };
+                town.forHire = { { idOf( "squire" ), 10 }, { idOf( "crossbowman" ), 7 }, { idOf( "pikeman" ), 4 } };
+                if ( i == 1 )
+                    town.forHire = { { idOf( "squire" ), 10 }, { idOf( "crossbowman" ), 7 }, { idOf( "pikeman" ), 4 }, { -1, -1 }, { -1, -1 }, { idOf( "pikeman" ), 3 } };
+                overview.towns.push_back( town );
+            }
+            for ( size_t i = 0; i < 6; ++i ) {
+                KingdomOverviewArmy army;
+                army.leaderCreature = idOf( i % 2 == 0 ? "squire" : "pikeman" );
+                army.slots[0] = { false, army.leaderCreature, 12 + static_cast<int32_t>( i ), -1, {} };
+                army.slots[3] = { false, idOf( "crossbowman" ), 5, -1, {} };
+                army.movement = 1500 - static_cast<int32_t>( i ) * 250;
+                army.strength = 400 * static_cast<int32_t>( i + 1 );
+                army.mapMarker = { 10 + static_cast<int32_t>( i ) * 7, 20 };
+                overview.armies.push_back( army );
+            }
+            for ( size_t i = 0; i < 6; ++i ) {
+                KingdomOverviewHero hero;
+                hero.name = i == 0 ? "Sample Knight" : "Hero " + std::to_string( i + 1 );
+                // Tactics with Offense, Combat (toughness) with Melee, Nobility with Estates; then Life.
+                hero.skills = { { 0, 2 }, { 1, 1 }, { 3, 0 }, { 4, 3 }, { 9, 1 }, { 10, 0 }, { 12, 2 }, { 18, 0 }, { 21, 1 } };
+                hero.damage = "17-26";
+                hero.health = "110";
+                hero.spellPoints = "20";
+                hero.experience = "1,250";
+                hero.speed = "6";
+                hero.movement = "15\n(15)";
+                hero.biography = "A sample biography.";
+                overview.heroes.push_back( hero );
+            }
+            overview.skillIcon = []( const int32_t skill, const int32_t mastery ) -> const engine4heroes::Sprite * {
+                static std::map<std::pair<int32_t, int32_t>, engine4heroes::Sprite> icons;
+                auto found = icons.find( { skill, mastery } );
+                if ( found == icons.end() )
+                    found = icons.emplace( std::make_pair( skill, mastery ), skillIconSprite( skill, mastery, 52 ) ).first;
+                return &found->second;
+            };
+            overview.earned = { 32000, 4, 4, 1, 0, 0, 1 };
+            overview.owned = owned;
+            setObjectDialogPreview( "kingdom-overview-preview.png" );
+            showKingdomOverview( overview );
+        }
+        {
+            // The spell book on the adventure map: Mana, Pathfinding, Endurance and Town Gate castable.
+            SpellBookView book;
+            book.spellPoints = 14;
+            book.maxSpellPoints = 20;
+            book.title = []( const std::string & item ) { return interfaceHelp( "spellbook", item ).first; };
+            for ( const int32_t spell : { 0x4C, 0x6C, 0x84, 0xB5, 0x37 } ) {
+                const Spells::Info & info = Spells::info( spell );
+                book.spells.push_back( { spell, info.cost, fillText( info.spellBookText, { { "Spell_Name", info.name }, { "Spell_name", info.name }, { "power", "25" } } ),
+                                         spell != 0x37 } );
+            }
+            setObjectDialogPreview( "spell-book-preview.png" );
+            showSpellBook( book );
+        }
+        {
+            // Scenario Information: a map's texts, four players on two teams.
+            ScenarioInformation information;
+            information.name = "A Sample Scenario";
+            information.description = "Two kingdoms share a valley. Their old alliance is fraying, and the creatures of the hills grow bolder every week.";
+            information.victory = Town::stringsText( "default_victory_condition" );
+            information.loss = Town::stringsText( "default_loss_condition" );
+            information.mapDifficulty = 2;
+            information.playerDifficulty = 1;
+            information.players = { { 0, 0 }, { 1, 1 }, { 2, 0 }, { 5, 1 } };
+            setObjectDialogPreview( "scenario-information-preview.png" );
+            showScenarioInformation( information );
+        }
         TownArmy army{};
         army[0] = { true, -1, 0, 0 };
         army[1] = { false, 0, 12, -1 };
@@ -13783,11 +15083,22 @@ namespace Game
             setObjectDialogPreview( "mana-vortex-two-rows-dialog-preview.png" );
             showManaVortexDialog( "Mana Vortex", Town::stringsText( "mana_vortex.initial.town" ), heroes, &heroes, [&]( int32_t ) { return &face52; }, gain, row, slot );
         }
-        // The town's University over two army rows.
-        TeacherHeroes rows{ &army, &army, [&]( int32_t ) { return &face52; }, 0, 0 };
-        setObjectDialogPreview( "town-university-dialog-preview.png" );
-        showTeacherDialog( "magic_university", "University", "Welcome to the University.  You can learn skills here.", offersOf( { 15, 18, 20, 27 }, 82 ), "2000", {},
-                           &rows );
+        // The town's University with no hero in town (as the user's heroes4.exe screenshot), then over
+        // two rows of heroes with a course the first can learn.
+        {
+            const TownArmy none{};
+            TeacherHeroes rows{ &none, nullptr, [&]( int32_t ) { return &face52; }, -1, -1, []( int32_t ) { return 0; } };
+            setObjectDialogPreview( "town-university-dialog-preview.png" );
+            showTeacherDialog( "magic_university", "University", "", offersOf( { 15, 18, 20, 27 }, 82 ), "2000",
+                               []( int32_t ) { return objectTextFor( "school", "", "university_no_heroes" ); }, &rows );
+            TownArmy heroes{};
+            heroes[0] = army[0];
+            heroes[1] = army[0];
+            TeacherHeroes two{ &heroes, &heroes, [&]( int32_t ) { return &face52; }, 0, 0, []( int32_t offer ) { return offer == 0 ? 2000 : 0; } };
+            setObjectDialogPreview( "town-university-heroes-dialog-preview.png" );
+            showTeacherDialog( "magic_university", "University", "", offersOf( { 15, 18, 20, 27 }, 82 ), "2000",
+                               []( int32_t ) { return objectTextFor( "school", "", "university_legal_skill" ); }, &two );
+        }
         uint32_t lcg = 12345;
         setObjectDialogPreview( "tavern-dialog-preview.png" );
         runHireHeroDialog( adventureObjectText( "tavern", "", "name" ), hireHeroClasses( -1, {}, 0 ), 2500, lcg );

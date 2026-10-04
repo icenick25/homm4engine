@@ -256,7 +256,8 @@ namespace ObjectRenderer
                     ++scene.skipped;
                     continue;
                 }
-                resource = AdvActor::creatureResource( army.creatures.front().first );
+                // The army's leader (heroes4.exe FUN_0063FF00, SKILLS.md 6i), as when it is played.
+                resource = AdvActor::creatureResource( AdvActor::leaderCreature( army.creatures, army.slots ) );
             }
             // Facing: SE or SW, rolled at placement (heroes4.exe FUN_005243A0, heroes included;
             // ADVENTURE_MAP.md 43q).

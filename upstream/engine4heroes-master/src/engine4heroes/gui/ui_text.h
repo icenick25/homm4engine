@@ -49,6 +49,8 @@ namespace engine4heroes
         // These are special fonts designed only for buttons. Use WHITE font color for Good Interface and GRAY for Evil Interface.
         BUTTON_RELEASED,
         BUTTON_PRESSED,
+        // The script face (font.script.16): the mage guild's flavor text (heroes4.exe screenshots, 2026-10-03).
+        SCRIPT,
     };
 
     enum class FontColor : uint8_t

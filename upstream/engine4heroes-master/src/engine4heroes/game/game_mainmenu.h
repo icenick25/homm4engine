@@ -108,6 +108,18 @@ namespace Game
     // An interface element's right-click text from table.interface.h4d (window, item; e.g.
     // "material_display", "gold"); empty when the table has no such row.
     std::string interfaceRightClickText( const std::string & window, const std::string & item );
+    // A map file's texts for the Scenario Information window (the h4c header readScenarioInfo reads): its
+    // name, description, map difficulty (0 easy .. 4 impossible) and victory / loss texts - the map's own,
+    // else strings.text's default_victory_condition / default_loss_condition.
+    struct ScenarioTexts
+    {
+        std::string name;
+        std::string description;
+        std::string victory;
+        std::string loss;
+        int32_t difficulty{ 1 };
+    };
+    ScenarioTexts scenarioTexts( const std::string & h4cPath );
     // The split dialog (heroes4.exe FUN_00872EF0, layers.dialog.split_creatures): a slider shares
     // sourceCount + destCount creatures between the two stacks, each keeping at least one. Its
     // bottom centre goes at the anchor (the cursor). Returns the right (destination) stack's count,

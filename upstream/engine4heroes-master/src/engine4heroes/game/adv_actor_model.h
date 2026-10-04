@@ -156,6 +156,13 @@ namespace AdvActor
     // which are not creatures of the shipped game.
     int32_t creatureStrength( int32_t creatureId );
 
+    // The creature that leads an army without a hero, as heroes4.exe's FUN_0063FF00 picks it
+    // (SKILLS.md 6i): its map actor, ring portrait and alignment. The stack whose creature is
+    // worth the most experience apiece - the count does not matter - and of equal ones the
+    // earliest slot. `slots` (each stack's slot, in the order of `creatures`) gives that order
+    // when it is there. -1 for no stack.
+    int32_t leaderCreature( const std::vector<std::pair<uint16_t, uint16_t>> & creatures, const std::vector<uint8_t> & slots = {} );
+
     // What heroes4.exe's random-monster picker (FUN_007F3380, SKILLS.md 6g) needs besides the level
     // and value: the ids it walks (0 .. creatureIdCount - 1: the 74 creatures of the shipped game),
     // each creature's alignment from table.creatures.h4d (0 life, 1 order, 2 might, 3 nature,

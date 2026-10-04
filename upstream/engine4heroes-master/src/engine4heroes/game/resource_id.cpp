@@ -48,6 +48,7 @@ namespace
                                                                  { ImageId::FONT_PROSE_ANTIQUE_24, "font.prose_antique.24.h4d" },
                                                                  { ImageId::FONT_PROSE_ANTIQUE_26, "font.prose_antique.26.h4d" },
                                                                  { ImageId::FONT_PROSE_ANTIQUE_36, "font.prose_antique.36.h4d" },
+                                                                 { ImageId::FONT_SCRIPT_16, "font.script.16.h4d" },
                                                                  { ImageId::LAYERS_DIALOG_GENERIC, "layers.dialog.generic.h4d" },
                                                                 { ImageId::LAYERS_BUTTON_OK, "layers.button.ok.h4d" },
                                                                 { ImageId::LAYERS_BUTTON_CANCEL, "layers.button.cancel.h4d" },

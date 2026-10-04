@@ -103,12 +103,17 @@ namespace Game::Spells
                 entry.powerIncrease = std::atoi( cell( cells, 7 ).c_str() );
                 entry.powerPerLevel = std::atoi( cell( cells, 8 ).c_str() );
                 entry.summonedCreature = cell( cells, 9 );
+                entry.adventure = !cell( cells, 10 ).empty();
+                entry.blessing = !cell( cells, 11 ).empty();
+                entry.combat = !cell( cells, 12 ).empty();
+                entry.curse = !cell( cells, 13 ).empty();
                 entry.damage = !cell( cells, 14 ).empty();
                 entry.summoning = !cell( cells, 15 ).empty();
                 entry.teachable = !cell( cells, 32 ).empty();
                 entry.helpText = cell( cells, 33 );
                 entry.flavorText = cell( cells, 34 );
                 entry.guildHeroText = cell( cells, 35 );
+                entry.spellBookText = cell( cells, 36 );
                 entry.highPriority = !cell( cells, 37 ).empty();
             }
             return result;

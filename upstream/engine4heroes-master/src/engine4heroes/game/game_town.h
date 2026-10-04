@@ -225,6 +225,10 @@ namespace Game::Town
     // the growth and 100 portal points every day.
     void newDay( H4Map::PlacedObject & town, Materials * owned, bool newWeek, int32_t * goldFraction = nullptr );
 
+    // A town's gold a day (FUN_0089A2B0): 1000 with the city hall, 750 with the town hall, 500
+    // otherwise, 3000 more with the grail. The treasury's interest is not part of it.
+    int32_t goldIncome( const H4Map::PlacedObject & town );
+
     // Creatures a dwelling has ready (population / 700; FUN_008943A0) - or the creature portal (its
     // points / the creature's experience value, FUN_00899930).
     int32_t available( const H4Map::PlacedObject & town, int32_t building );

@@ -121,6 +121,37 @@ namespace Game
     // terrain change would then start with nothing to fade from).
     constexpr int townMusicCrossfadeMs = 3000;
 
+    // One of the player's adventure-map dwellings a caravan can start from (TOWN_UI_PLAN.md B10b): its
+    // name, creature (id), how many are ready, the days a caravan takes from it to the town, and its
+    // place on the town list's small map (x < 0: not on it).
+    struct CaravanSource
+    {
+        std::string name;
+        int32_t creature{ -1 };
+        int32_t ready{ 0 };
+        int32_t days{ 1 };
+        engine4heroes::Point mapMarker{ -1, -1 };
+        // The place as the original's location frame shows it: the object on its ground (FUN_0044C460)
+        // and the mini-map around it with its spot marked (FUN_0044BC40). Empty: not drawn.
+        engine4heroes::Sprite picture;
+        engine4heroes::Sprite map;
+    };
+
+    // A caravan as View Caravans lists it (TOWN_UI_PLAN.md B10d): where it comes from and goes, what it
+    // carries, the days left (0 and not camped: arrives today), whether it waits camped outside, its
+    // owner's colour (0 red .. 5 teal) and whether it is the viewer's (its origin is shown only then).
+    struct CaravanEntry
+    {
+        std::string origin;
+        std::string destination;
+        int32_t creature{ -1 };
+        int32_t count{ 0 };
+        int32_t daysLeft{ 0 };
+        bool camped{ false };
+        int32_t player{ 0 };
+        bool own{ true };
+    };
+
     struct TownContext
     {
         H4Map::PlacedObject * town{ nullptr };
@@ -186,6 +217,18 @@ namespace Game
         // The right-hand creature panel's contents for a stack (FUN_0064CC00, bound by FUN_008B0210 to the
         // garrison and visitor rows). Empty: the panel stays blank.
         std::function<ArmyInfoView( const TownArmySlot & slot )> armyInfo;
+        // Create Caravan (TOWN_UI_PLAN.md B10b): the player's map dwellings a caravan can come from to
+        // this town, and - once `count` creatures of source `index` are paid for - the caravan sent (taken
+        // from the dwelling). Empty: no dwellings.
+        std::function<std::vector<CaravanSource>()> caravanSources;
+        // The destination as the target frame shows it (its name, picture and map; the rest unused).
+        std::function<CaravanSource()> caravanTarget;
+        // View Caravans in the town: the caravans heading for it (the viewer's and others'). Empty: none.
+        std::function<std::vector<CaravanEntry>()> caravansToTown;
+        // Redirect (TOWN_UI_PLAN.md B10f, in place of Manage Arrivals): picks one of the viewer's caravans
+        // heading for this town and another of their towns with a caravan, and sends it there.
+        std::function<void()> redirectCaravans;
+        std::function<void( size_t index, int32_t count )> sendCaravan;
     };
 
     // Opens the town screen for that faction and returns when the player leaves it (the panel's
@@ -212,8 +255,9 @@ namespace Game
     // FUN_006F8690 / FUN_006F89E0, layers.dialog.teleporter): the object's name and text, three
     // destinations at a time - each the map with its place marked and its name - a slide bar
     // past three, OK and Cancel. Returns the chosen index, or -1 for Cancel.
+    // `plainSelection` (Redirect, TOWN_UI_PLAN.md B10f): the chosen name stays in the plain colour, not yellow.
     int32_t showTeleporterDialog( const std::string & title, const std::string & text, const std::vector<TeleportDestination> & destinations,
-                                  const engine4heroes::Sprite & smallMap );
+                                  const engine4heroes::Sprite & smallMap, bool plainSelection = false );
 
     // One thing a skill teacher offers: its icon and the name under it.
     struct TeacherOffer
@@ -227,9 +271,12 @@ namespace Game
     // selects it and shows `statusOf(index)` in the text box; the buy/learn/OK button returns the
     // selected offer's index (the only one when there is one), Close/Cancel/Escape -1.
     // `gold`: the fee shown by the gold icon (empty: none).
-    // `heroes` (the town's Seminary / University, FUN_0083E9F0): the army rows under the offers - the
-    // garrison (`upper`) and the army at the gate (`lower`, null: one row) - where a click on a hero
-    // makes it the student (`row`, `slot`, kept up to date for `statusOf`).
+    // `heroes` (the town's Seminary / University, FUN_0083E9F0): the rows of heroes under the offers -
+    // the garrison's (`upper`) and the gate army's (`lower`, null: one row) - where a click on a hero
+    // makes it the student (`row`, `slot`, kept up to date for `statusOf`). As heroes4.exe's
+    // FUN_0083FA40, the first offer is chosen from the start, the text is always `statusOf` (also with
+    // no student), and the gold shows `feeOf(offer)`: the fee when it can be learned, else 0, which
+    // also disables Learn.
     struct TeacherHeroes
     {
         const TownArmy * upper{ nullptr };
@@ -237,6 +284,7 @@ namespace Game
         std::function<const engine4heroes::Sprite *( int32_t heroIndex )> portrait;
         int32_t row{ -1 };
         int32_t slot{ -1 };
+        std::function<int32_t( int32_t offer )> feeOf;
     };
     int32_t showTeacherDialog( const std::string & dialog, const std::string & title, const std::string & text, const std::vector<TeacherOffer> & offers,
                                const std::string & gold, const std::function<std::string( int32_t )> & statusOf = {},
@@ -267,6 +315,123 @@ namespace Game
     // adventure screen. Trades straight out of `owned`.
     void showMarketplaceDialog( const std::string & title, const std::string & text, std::array<int32_t, H4Map::MATERIAL_COUNT> & owned, int32_t factor );
 
+    // One town of the Kingdom Overview's town list (heroes4.exe FUN_00758DB0): the list entry its
+    // picture is drawn from, the garrison's seven slots, the day's gold (FUN_0089A2B0) and, per dwelling
+    // built (0x0C..0x13 in order), its creature (id) and how many are ready.
+    struct KingdomOverviewTown
+    {
+        TownListEntry entry;
+        TownArmy garrison{};
+        int32_t gold{ 0 };
+        std::vector<std::pair<int32_t, int32_t>> forHire;
+    };
+
+    // One army of the Army List (heroes4.exe FUN_00753DB0), in the adventure panel's order: its leader -
+    // a hero (MapData::heroes index) or, without one, its leading creature (id) - its seven slots, the
+    // movement it has left today and its strength (FUN_006411D0) for the two bars, and where it is on
+    // KingdomOverview::armyMap (x < 0: not on it).
+    struct KingdomOverviewArmy
+    {
+        int32_t hero{ -1 };
+        int32_t leaderCreature{ -1 };
+        TownArmy slots{};
+        int32_t movement{ 0 };
+        int32_t strength{ 0 };
+        engine4heroes::Point mapMarker{ -1, -1 };
+    };
+
+    // One hero of the Hero List (heroes4.exe FUN_00756EC0 / FUN_00758310): its MapData::heroes index and
+    // name, its skills (skill id, mastery 0..4) in id order, the panel's texts as the army screen works
+    // them out, its morale and luck, and its biography (table.heroes).
+    struct KingdomOverviewHero
+    {
+        int32_t hero{ -1 };
+        std::string name;
+        std::vector<std::pair<int32_t, int32_t>> skills;
+        std::string damage;
+        std::string health;
+        std::string spellPoints;
+        std::string experience;
+        std::string speed;
+        std::string movement; // empty for a hero off the map (a garrison's)
+        int32_t morale{ 0 };
+        int32_t luck{ 0 };
+        std::string biography;
+    };
+
+    struct KingdomOverview
+    {
+        std::vector<KingdomOverviewTown> towns;
+        engine4heroes::Sprite townListMap; // the whole map, fitted into the town picture's map window
+        std::vector<KingdomOverviewArmy> armies;
+        engine4heroes::Sprite armyMap; // the whole map, fitted into an army row's map window
+        std::vector<KingdomOverviewHero> heroes;
+        // A skill's 52 px icon with its mastery mark, and the morale / luck icon for a value.
+        std::function<const engine4heroes::Sprite *( int32_t skill, int32_t mastery )> skillIcon;
+        std::function<const engine4heroes::Sprite *( bool morale, int32_t value )> moraleIcon;
+        std::array<int32_t, H4Map::MATERIAL_COUNT> earned{}; // a day's income per material (FUN_007E10F0)
+        std::array<int32_t, H4Map::MATERIAL_COUNT> owned{};
+        std::function<const engine4heroes::Sprite *( int32_t heroIndex )> heroPortrait;
+    };
+
+    // What was clicked in the Kingdom Overview: a town's picture or an army's leader (their indices in
+    // the overview's lists), else both -1 (closed).
+    struct KingdomOverviewChoice
+    {
+        int32_t town{ -1 };
+        int32_t army{ -1 };
+    };
+
+    // The Kingdom Overview (heroes4.exe t_kingdom_overview_window, ctor FUN_00752180, the adventure
+    // map's overview button; layers.dialog.kingdom_overview.layout): the materials earned a day and
+    // owned, the Town List view (three towns at a time, where it opens), the Army List view (five
+    // armies at a time) and the Hero List view (five heroes, the selected one's statistics and skills).
+    KingdomOverviewChoice showKingdomOverview( const KingdomOverview & overview );
+
+    // One spell in the spell book: its id, its cost for the hero (FUN_0073ADF0), the line under its name
+    // (the table's Spell Book Hero Text filled in) and whether it can be cast now.
+    struct SpellBookSpell
+    {
+        int32_t spell{ -1 };
+        int32_t cost{ 0 };
+        std::string line;
+        bool castable{ false };
+    };
+
+    // The hero's spell book (heroes4.exe t_spellbook_window, ctor FUN_00868980; layers.dialog.spell_book):
+    // its known spells, its spell points (current / maximum), and the titles of the categories (table.interface
+    // "spellbook" rows; empty: the window's own names).
+    struct SpellBookView
+    {
+        std::vector<SpellBookSpell> spells;
+        int32_t spellPoints{ 0 };
+        int32_t maxSpellPoints{ 0 };
+        std::function<std::string( const std::string & item )> title;
+    };
+
+    // Opens the spell book on the adventure map (mode 2: it opens on the Adventure Spells): twelve spells a
+    // spread, filtered by the category and school bookmarks, each spell's Information page, Done. Returns the
+    // spell picked to cast (a castable spell's icon, or Cast on its page), or -1.
+    int32_t showSpellBook( const SpellBookView & book );
+
+    // What the Scenario Information window shows (heroes4.exe t_scenario_info_window, ctor FUN_00817A20;
+    // layers.dialog.scenario_information): the map's name, description and win / loss texts, its
+    // difficulty and the player's (0 easy .. 4 impossible), and each player in the game as (colour 0-5,
+    // 0-based team).
+    struct ScenarioInformation
+    {
+        std::string name;
+        std::string description;
+        std::string victory;
+        std::string loss;
+        int32_t mapDifficulty{ 1 };
+        int32_t playerDifficulty{ 1 };
+        std::vector<std::pair<int32_t, int32_t>> players;
+    };
+
+    // The Game Menu's Scenario Information window; Okay, Escape or Enter close it.
+    void showScenarioInformation( const ScenarioInformation & info );
+
     // The adventure map's Blacksmith (heroes4.exe FUN_00435A50 -> FUN_00670D90; ADVENTURE_MAP.md 56a):
     // layers.dialog.blacksmith.layout around the blacksmith.generic shelves, `gear` on the top row
     // (4) and `potions` on the bottom (5), each with a price and a count set by clicking it or its
@@ -291,6 +456,17 @@ namespace Game
     // The creature portal's recruit dialog for a town the viewer owns (FUN_008B13B0): returns how many
     // were hired into its garrison, paid from `owned`.
     int32_t recruitFromCreaturePortal( H4Map::PlacedObject & town, std::array<int32_t, H4Map::MATERIAL_COUNT> & owned );
+
+    // The caravan hub (t_dialog_caravan_initial): 1 Create, 2 View, 3 Redirect (the original's Manage Arrivals), 0 closed.
+    int32_t showCaravanHub( const std::string & faction );
+    // Create Caravan for the town `townName` (TOWN_UI_PLAN.md B10b): the context's caravanSources and
+    // sendCaravan, paid from its materials.
+    void showCaravanCreate( const std::string & faction, const std::string & townName, const TownContext & context );
+    // View Caravans (heroes4.exe t_dialog_caravan_view, FUN_00695FA0 / FUN_006962A0): `title` over the list,
+    // three at a time with a scrollbar. With none it shows `emptyText` in the message box instead.
+    // `pick` (Redirect, TOWN_UI_PLAN.md B10f): one ring per caravan and an arrow beside it; returns the index of
+    // the caravan whose arrow was clicked, else -1 (always -1 without `pick`).
+    int32_t showCaravanView( const std::string & title, const std::string & emptyText, const std::vector<CaravanEntry> & caravans, bool pick = false );
 
     // One of the eleven base hero classes (0 Knight .. 10 Barbarian) as the hire-hero dialog offers it
     // (heroes4.exe FUN_00743F40; ADVENTURE_MAP.md 56c).

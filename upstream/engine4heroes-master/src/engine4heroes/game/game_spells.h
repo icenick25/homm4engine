@@ -40,6 +40,7 @@ namespace Game::Spells
         std::string helpText; // Help Text: a spell's page
         std::string flavorText; // Flavor Text: under the help text when it fits
         std::string guildHeroText; // Mage Guild Hero Text ("%hero_name knows %spell_name.")
+        std::string spellBookText; // Spell Book Hero Text (column 36): the line under a spell in the spell book
         int32_t level{ 0 }; // 1-5; 0 for none (creature abilities, potions)
         int32_t cost{ 0 }; // spell points
         int32_t school{ -1 }; // 0 life, 1 order, 2 death, 3 chaos, 4 nature
@@ -48,6 +49,12 @@ namespace Game::Spells
         int32_t powerIncrease{ 0 };
         int32_t powerPerLevel{ 0 };
         std::string summonedCreature; // column 9: a creature keyword
+        // The spell book's categories (FUN_00864C30 flags): Adventure (column 10, 0x1), Blessing (11, 0x200), Combat
+        // (12, 0x800), Curse (13, 0x1000).
+        bool adventure{ false };
+        bool blessing{ false };
+        bool combat{ false };
+        bool curse{ false };
         bool damage{ false }; // column 14 (flag 0x2000): Sorcery adds to its power
         bool summoning{ false }; // column 15 (flag 0x4000000): its power buys creatures
         bool teachable{ false }; // column 32 (flag 0x10000000): guilds and shrines teach it
