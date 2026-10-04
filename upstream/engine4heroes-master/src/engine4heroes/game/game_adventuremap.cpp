@@ -5699,11 +5699,15 @@ namespace Game
                                            minimapBox.height - 1 );
             return engine4heroes::Point{ minimapBox.x + px, minimapBox.y + py };
         };
-        engine4heroes::Image minimapTerrain;
-        if ( minimapBox.width > 0 ) {
+        // A level's mini-map picture: the panel's for the level on screen, View World's for either. The
+        // other level shares this one's extent (both have the map's size).
+        const auto buildMinimapTerrain = [&]( const int32_t level ) {
+            engine4heroes::Image minimapTerrain;
+            if ( minimapBox.width <= 0 )
+                return minimapTerrain;
             minimapTerrain = engine4heroes::Image( minimapBox.width, minimapBox.height );
             minimapTerrain.fill( 0xFF000000u );
-            const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( viewLevel )];
+            const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( level )];
             uint32_t * out = minimapTerrain.image();
             std::vector<uint8_t> voidPixels( static_cast<size_t>( minimapBox.width ) * minimapBox.height, 0 );
             for ( int32_t py = 0; py < minimapBox.height; ++py ) {
@@ -5731,7 +5735,7 @@ namespace Game
                     const uint8_t roadType = tile.roadCode & 3;
                     if ( roadType != 0 && !isVoid )
                         colour = minimapRoadPalette[roadType];
-                    if ( occupied.count( TileCoord{ x, y } ) != 0 ) {
+                    if ( level == viewLevel && occupied.count( TileCoord{ x, y } ) != 0 ) { // only the level on screen knows what stands where
                         const uint32_t r = ( ( colour & 0xFFu ) * 11 ) >> 4;
                         const uint32_t g = ( ( ( colour >> 8 ) & 0xFFu ) * 11 ) >> 4;
                         const uint32_t b = ( ( ( colour >> 16 ) & 0xFFu ) * 11 ) >> 4;
@@ -5792,7 +5796,9 @@ namespace Game
                     }
                 }
             }
-        }
+            return minimapTerrain;
+        };
+        const engine4heroes::Image minimapTerrain = buildMinimapTerrain( viewLevel );
 
         clampView(); // the starting view obeys the same limits
 
@@ -12889,6 +12895,148 @@ namespace Game
                 settleCaravans();
             }
         };
+        // View World (heroes4.exe t_view_world_dialog, FUN_007019C0 / FUN_00700300; the Game Menu's View World): every
+        // level drawn whole, opened on the level and the place on screen.
+        const auto openViewWorld = [&]() {
+            const int32_t levelCount = std::max( 1, static_cast<int32_t>( map.numLevels ) );
+            // The extent drawn: the map between its straight-cut edges, with the sky above it
+            // that tall objects on the top rows reach into (the pane's limits, FUN_00700260,
+            // run from y -255). The same for every level - they have the map's size.
+            const int32_t worldWidth = ( mapRight - mapLeft ) & ~1;
+            const int32_t worldHeight = ( bottomLimit - borderTop ) & ~1;
+            const auto renderWorldLevel = [&, worldWidth, worldHeight]( const int32_t level ) {
+                const auto started = std::chrono::steady_clock::now();
+                engine4heroes::Image half( worldWidth / 2, worldHeight / 2 );
+                half.fill( 0xFF000000u );
+                // A cache of its own: the screen's would keep every chunk of the level afterwards.
+                TerrainRenderer::ChunkCache levelCache( map, terrainPatches, level, origin );
+                TerrainRenderer::ChunkCache * cache = &levelCache;
+                ObjectRenderer::Scene scene;
+                std::vector<ObjectRenderer::Entry> extra;
+                if ( level == viewLevel ) {
+                    scene = baseScene; // without the path arrows
+                    extra = heroEntries();
+                }
+                else {
+                    scene = ObjectRenderer::prepare( map, level );
+                    ObjectRenderer::addArmies( scene, map, level );
+                }
+                // Full scale, a band at a time, each shrunk to half as it is done.
+                constexpr int32_t band = 256;
+                TerrainRaster::Surface strip;
+                strip.resize( worldWidth, band );
+                const uint32_t time = sceneTime( lastAnimationTime );
+                uint32_t * out = half.image();
+                for ( int32_t y = 0; y < worldHeight; y += band ) {
+                    TerrainRenderer::Camera view = origin;
+                    view.viewLeft = mapLeft;
+                    view.viewTop = borderTop + y;
+                    cache->compose( strip, view );
+                    cutMapEdges( strip, view, { 0, 0, strip.width, strip.height } );
+                    ObjectRenderer::render( strip, scene, view, time, { 0, 0, strip.width, strip.height }, extra );
+                    const int32_t rows = std::min( band, worldHeight - y );
+                    for ( int32_t sy = 0; sy + 1 < rows; sy += 2 ) {
+                        const uint16_t * upper = strip.pixels.data() + static_cast<size_t>( sy ) * strip.width;
+                        const uint16_t * lower = upper + strip.width;
+                        uint32_t * row = out + static_cast<size_t>( ( y + sy ) / 2 ) * half.width();
+                        for ( int32_t x = 0; x < half.width(); ++x ) {
+                            const uint32_t a = TerrainRaster::rgb565ToImagePixel( upper[2 * x] ), b = TerrainRaster::rgb565ToImagePixel( upper[2 * x + 1] );
+                            const uint32_t c = TerrainRaster::rgb565ToImagePixel( lower[2 * x] ), d = TerrainRaster::rgb565ToImagePixel( lower[2 * x + 1] );
+                            uint32_t mixed = 0xFF000000u;
+                            for ( const int shift : { 0, 8, 16 } )
+                                mixed |= ( ( ( ( a >> shift ) & 0xFFu ) + ( ( b >> shift ) & 0xFFu ) + ( ( c >> shift ) & 0xFFu ) + ( ( d >> shift ) & 0xFFu ) + 2 ) / 4 )
+                                         << shift;
+                            row[x] = mixed;
+                        }
+                    }
+                }
+                std::cout << "View World: level " << level << " drawn at " << half.width() << "x" << half.height() << " in "
+                          << std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - started ).count() << " ms" << std::endl;
+                return half;
+            };
+            Game::ViewWorld world;
+            world.origin = { mapLeft, borderTop };
+            world.miniMapExtent = { miniLeft, miniTop, miniRight - miniLeft, miniBottom - miniTop };
+            world.level = viewLevel;
+            world.center = viewCenter;
+            for ( int32_t level = 0; level < levelCount; ++level ) {
+                Game::ViewWorldLevel & shown = world.levels.emplace_back();
+                shown.render = [&renderWorldLevel, level]() { return renderWorldLevel( level ); };
+                shown.miniMap = level == viewLevel ? minimapTerrain : buildMinimapTerrain( level );
+                // The icons (FUN_006FF1B0): each object whose type has one (the table at 0x00976570,
+                // by type and, for the mines and piles, by material - heroes4.exe numbers its types
+                // alphabetically), standing on the middle of its footprint; and every army.
+                const H4Map::VertexGrid * vertices = level < static_cast<int32_t>( map.vertices.size() ) ? &map.vertices[static_cast<size_t>( level )] : nullptr;
+                const auto standingPoint = [&]( const int32_t x, const int32_t y, const int32_t footprintHeight, const int32_t footprintWidth ) {
+                    const int32_t height = vertices != nullptr ? vertices->height( x, y ) : 0;
+                    return engine4heroes::Point{ TerrainRenderer::tileTopX( origin, n, x, y ) + ( footprintWidth - footprintHeight ) * 16,
+                                                 TerrainRenderer::tileTopY( origin, n, x, y ) - height + ( footprintWidth + footprintHeight ) * 8 };
+                };
+                using Icon = Game::ViewWorldIcon;
+                static constexpr std::array<Icon, H4Map::MATERIAL_COUNT> mineIcons{ Icon::GOLD_MINE, Icon::SAWMILL,     Icon::ORE_MINE,      Icon::CRYSTAL_MINE,
+                                                                                    Icon::SULFUR_MINE, Icon::ALCHEMISTS_LAB, Icon::GEM_MINE };
+                static constexpr std::array<Icon, H4Map::MATERIAL_COUNT> pileIcons{ Icon::GOLD, Icon::WOOD, Icon::ORE, Icon::CRYSTAL, Icon::SULFUR, Icon::MERCURY, Icon::GEMS };
+                for ( const H4Map::PlacedObject & object : map.objects ) {
+                    if ( object.level != level )
+                        continue;
+                    const std::string & type = object.majorType;
+                    std::optional<Icon> icon;
+                    if ( type == "town" )
+                        icon = Icon::TOWN;
+                    else if ( type == "creature_dwelling" )
+                        icon = Icon::DWELLING;
+                    else if ( type == "artifact" )
+                        icon = Icon::ARTIFACT;
+                    else if ( type == "gateway" || type == "teleporter_entrance" || type == "teleporter_exit" )
+                        icon = Icon::TELEPORTER;
+                    else if ( type == "subterranean_gate" )
+                        icon = Icon::GATE;
+                    else if ( type == "material_pile" && object.material >= 0 )
+                        icon = pileIcons[static_cast<size_t>( object.material )];
+                    else if ( type == "mine" || type == "vein" || type == "abandoned_mine" ) {
+                        int32_t material = type == "vein" ? H4Map::veinSite( object.name ).material : H4Map::mineSite( object.name ).material;
+                        if ( type == "abandoned_mine" ) {
+                            // 🟡 Its material from its name (abandoned_alchemists_lab, abandoned_gem_mine, else gold).
+                            std::string name = object.name;
+                            std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                            material = name.find( "alchemist" ) != std::string::npos ? H4Map::MATERIAL_MERCURY
+                                       : name.find( "gem" ) != std::string::npos     ? H4Map::MATERIAL_GEMS
+                                                                                     : H4Map::MATERIAL_GOLD;
+                        }
+                        if ( material >= 0 )
+                            icon = mineIcons[static_cast<size_t>( material )];
+                    }
+                    if ( !icon )
+                        continue;
+                    const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
+                    const int32_t footprintHeight = model != nullptr ? model->footprintHeight : 1;
+                    const int32_t footprintWidth = model != nullptr ? model->footprintWidth : 1;
+                    shown.markers.push_back( { *icon, object.owner, standingPoint( object.row, object.col, footprintHeight, footprintWidth ) } );
+                }
+                // The armies: the played one where it stands now (its record still holds the tile it
+                // started from, which addArmies skips the same way), the others at their records.
+                for ( const H4Map::ArmyStack & stack : map.armies ) {
+                    if ( stack.level != level )
+                        continue;
+                    if ( !idle && level == heroLevel && stack.row == startingHero.row && stack.col == startingHero.col )
+                        continue;
+                    shown.markers.push_back( { Icon::ARMY, stack.player, standingPoint( stack.row - 1, stack.col - 1, 1, 1 ) } );
+                }
+                if ( !idle && level == heroLevel )
+                    shown.markers.push_back( { Icon::ARMY, static_cast<uint8_t>( heroPlayer ), standingPoint( heroRow - 1, heroCol - 1, 1, 1 ) } );
+            }
+            // 🟡 heroes4.exe's sound table has dialogue.view_world (0x1E); played here as the dialog opens.
+            AudioManager::PlaySound( AudioId::DIALOGUE_VIEW_WORLD );
+            Cursor::Get().SetThemes( Cursor::POINTER, true );
+            Game::showViewWorld( world );
+        };
+        // H4_TEST_VIEW_WORLD=<image>: for tests only - View World opens at once, its first frame is
+        // saved there (H4_VIEW_WORLD_ZOOM=0..2 and H4_VIEW_WORLD_LEVEL pick what it shows) and the game ends.
+        if ( const char * shot = std::getenv( "H4_TEST_VIEW_WORLD" ) ) {
+            Game::setObjectDialogPreview( shot );
+            openViewWorld();
+            std::_Exit( EXIT_SUCCESS ); // no teardown: a test run
+        }
         while ( events.HandleEvents( true, true ) ) {
             testLostCaravans();
             // A town picked in a town screen's list just before this screen was rebuilt.
@@ -13396,6 +13544,19 @@ namespace Game
                 std::cout << "End turn: day " << day % 7 + 1 << " of week " << day / 7 % 4 + 1 << ", month " << day / 28 + 1 << std::endl;
                 continue;
             }
+            // View World's hot key, V (strings.text "view_world.hot_keys").
+            if ( !heroWalking && !visitDialog && hourglassFrame < 0 && dayScrollState == 0 && events.isKeyPressed( engine4heroes::Key::KEY_V ) ) {
+                openViewWorld();
+                hoveredMenuButton = -1;
+                pressedMenuButton = -1;
+                shownCursor = -2;
+                drawFrame();
+                drawArmyList( false );
+                drawArmyInfo( false );
+                drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                redraw();
+                continue;
+            }
 
             // Handle panel buttons before map clicks. The level button preserves the
             // camera and hero coordinates while a fresh level view is built.
@@ -13404,9 +13565,10 @@ namespace Game
                 if ( !menuButtons[i].disabled && events.MouseClickLeft( menuButtons[i].hit ) ) {
                     menuClick = true;
                     // The two scroll menus first: the Game Menu's Kingdom Overview row (game_menu/kingdom_overview)
-                    // opens the same window as the panel's Kingdom Overview button.
+                    // opens the same window as the panel's Kingdom Overview button, its Marketplace row
+                    // (game_menu/marketplace) the panel's Marketplace.
                     const int32_t selection = i < 2 ? showAdventureSubmenu( i == 0, updateMenuBackground ) : -1;
-                    const size_t action = i == 1 && selection == 1 ? 6 : i;
+                    const size_t action = i == 1 && selection == 1 ? 6 : i == 1 && selection == 3 ? 5 : i;
                     if ( i == 2 ) {
                         savedViewCenter = viewCenter;
                         return viewLevel == 0 ? 1 : 0;
@@ -13559,6 +13721,29 @@ namespace Game
                             hoverPath.clear();
                             buildArrowScene( pendingPath );
                         }
+                        break;
+                    }
+                    if ( action == 5 ) {
+                        // Marketplace (heroes4.exe FUN_004BFF30, bound to the panel button and to the Game Menu's
+                        // Marketplace row): the town's marketplace dialog at factor 3, titled market_place.misc over
+                        // market_place_intro.misc. No Marketplace building is needed - the button is enabled whenever
+                        // a human player plays (FUN_004B59A0: player +0x88).
+                        if ( heroPlayer >= kingdom.materials.size() )
+                            break;
+                        Cursor::Get().SetThemes( Cursor::POINTER, true );
+                        AudioManager::PlaySound( AudioId::DIALOGUE_MARKETPLACE );
+                        Game::showMarketplaceDialog( Game::Town::stringsText( "market_place.misc" ), Game::Town::stringsText( "market_place_intro.misc" ),
+                                                     kingdom.materials[heroPlayer], 3 );
+                        hoveredMenuButton = -1;
+                        pressedMenuButton = -1;
+                        shownCursor = -2;
+                        drawFrame();
+                        drawArmyList( false );
+                        drawArmyInfo( false );
+                        drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                        drawMaterials( false );
+                        redraw();
+                        sceneChanged = true;
                         break;
                     }
                     if ( action == 6 ) {
@@ -13854,6 +14039,9 @@ namespace Game
                                     information.players.emplace_back( color, kingdom.teamOfColor[static_cast<size_t>( color )] );
                             Game::showScenarioInformation( information );
                         }
+                        // View World.
+                        if ( i == 1 && selection == 6 )
+                            openViewWorld();
                         // View Caravans (view_caravans.hot_keys): all the player's caravans
                         // (caravan_view.title_global, or no_caravans_global).
                         if ( i == 1 && selection == 9 )

@@ -388,6 +388,66 @@ namespace Game
     // armies at a time) and the Hero List view (five heroes, the selected one's statistics and skills).
     KingdomOverviewChoice showKingdomOverview( const KingdomOverview & overview );
 
+    // The View World legend's twenty kinds, in heroes4.exe's order (the names at 0x00987B68, each
+    // "<name>_text" in the layout and "<name>.view_world" in strings.text).
+    enum class ViewWorldIcon : int32_t
+    {
+        ALCHEMISTS_LAB,
+        ARMY,
+        ARTIFACT,
+        DWELLING,
+        CRYSTAL,
+        CRYSTAL_MINE,
+        GEM_MINE,
+        GEMS,
+        GOLD,
+        GOLD_MINE,
+        MERCURY,
+        ORE,
+        ORE_MINE,
+        SAWMILL,
+        GATE,
+        SULFUR,
+        SULFUR_MINE,
+        TELEPORTER,
+        TOWN,
+        WOOD,
+        COUNT
+    };
+
+    // One icon on the View World map: its kind, its owner (0..5, 6 nobody's; only the flagged kinds
+    // show it) and the map pixel (full scale) its bottom centre stands on.
+    struct ViewWorldMarker
+    {
+        ViewWorldIcon icon{ ViewWorldIcon::ARMY };
+        uint8_t owner{ 6 };
+        engine4heroes::Point at;
+    };
+
+    struct ViewWorldLevel
+    {
+        // The whole level drawn at half scale (zoom "4x"); its pixel (0,0) is map pixel `origin`.
+        // Called once, the first time the level is shown.
+        std::function<engine4heroes::Image()> render;
+        std::vector<ViewWorldMarker> markers;
+        engine4heroes::Image miniMap; // the panel's mini-map of the level
+    };
+
+    struct ViewWorld
+    {
+        std::vector<ViewWorldLevel> levels;
+        engine4heroes::Point origin; // map pixel of every level image's (0,0)
+        engine4heroes::Rect miniMapExtent; // the map pixels a mini-map covers
+        int32_t level{ 0 }; // the level shown first
+        engine4heroes::Point center; // the map pixel the view opens centred on
+    };
+
+    // View World (heroes4.exe t_view_world_dialog, FUN_00700300; layers.dialog.view_world): the level
+    // shrunk to 1/2, 1/4 or 1/8 (the "4x", "2x", "1x" buttons) with an icon on every town, army,
+    // dwelling, mine, pile, artifact, teleporter and tunnel, the mini-map, the legend, and the
+    // underground / surface button.
+    void showViewWorld( ViewWorld & world );
+
     // One spell in the spell book: its id, its cost for the hero (FUN_0073ADF0), the line under its name
     // (the table's Spell Book Hero Text filled in) and whether it can be cast now.
     struct SpellBookSpell

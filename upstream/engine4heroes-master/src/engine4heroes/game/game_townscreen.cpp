@@ -6659,6 +6659,327 @@ namespace Game
         return chosen;
     }
 
+    void showViewWorld( ViewWorld & world )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        if ( world.levels.empty() )
+            return;
+        DialogView view;
+        if ( !prepareDialog( view, "", "view_world", display.width(), display.height() ) )
+            return;
+        // Only the background is art; every other piece marks a place the dialog fills in.
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return view.layout.pieces[i].name != "background"; } ),
+                               view.layout.art.end() );
+        // The close button is the check mark (its help row is shared "ok", FUN_00700700), Enter its hot key.
+        for ( Button & b : view.layout.buttons )
+            if ( b.name == "close_button" )
+                b.name = "ok_button";
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+
+        // The icons (icons.view_world, FUN_006FD070). A flagged kind (t_flagged_icon_window, FUN_006FDC30)
+        // stands its icon on the owner's banner (the colours at 0x00987AF0, grey for nobody's); a simple
+        // one (t_simple_icon_window) is the icon alone (the factories, FUN_006FDE90).
+        static const std::vector<Piece> iconArt = loadPieces( "layers.icons.view_world.h4d" );
+        struct IconLook
+        {
+            bool flagged;
+            const char * icon;
+        };
+        static constexpr std::array<IconLook, static_cast<size_t>( ViewWorldIcon::COUNT )> looks{ {
+            { true, "mercury" }, { true, "army" },      { false, "artifacts" }, { true, "dwellings" },          { false, "crystal" },
+            { true, "crystal" }, { true, "gems" },      { false, "gems" },      { false, "gold" },               { true, "gold" },
+            { false, "mercury" }, { false, "ore" },     { true, "ore" },        { true, "wood" },                { false, "subterranean_gates" },
+            { false, "sulfur" }, { true, "sulfur" },    { false, "teleporters" }, { true, "town" },             { false, "wood" },
+        } };
+        static constexpr std::array<const char *, 7> banners{ "red", "blue", "green", "orange", "purple", "teal", "grey" };
+        // The icon window is the union of its images; `at` is where its bottom centre goes (FUN_006FF1B0).
+        const auto iconParts = [&]( const ViewWorldIcon kind, const uint8_t owner ) {
+            std::vector<const engine4heroes::Sprite *> parts;
+            const IconLook & look = looks[static_cast<size_t>( kind )];
+            if ( look.flagged )
+                if ( const Piece * banner = findPiece( iconArt, banners[std::min<size_t>( owner, 6 )] ) )
+                    parts.push_back( &banner->sprite );
+            if ( const Piece * icon = findPiece( iconArt, look.icon ) )
+                parts.push_back( &icon->sprite );
+            return parts;
+        };
+        const auto drawIcon = [&]( const ViewWorldIcon kind, const uint8_t owner, const engine4heroes::Rect & place, const bool bottomCentre, engine4heroes::Image & out ) {
+            const std::vector<const engine4heroes::Sprite *> parts = iconParts( kind, owner );
+            if ( parts.empty() )
+                return;
+            int32_t left = INT32_MAX, top = INT32_MAX, right = INT32_MIN, bottom = INT32_MIN;
+            for ( const engine4heroes::Sprite * part : parts ) {
+                left = std::min( left, part->x() );
+                top = std::min( top, part->y() );
+                right = std::max( right, part->x() + part->width() );
+                bottom = std::max( bottom, part->y() + part->height() );
+            }
+            const int32_t x = bottomCentre ? place.x - ( right - left ) / 2 : place.x + ( place.width - ( right - left ) ) / 2;
+            const int32_t y = bottomCentre ? place.y - ( bottom - top ) : place.y + ( place.height - ( bottom - top ) ) / 2;
+            for ( const engine4heroes::Sprite * part : parts )
+                engine4heroes::Blit( *part, out, x + part->x() - left, y + part->y() - top );
+        };
+
+        // The legend (FUN_00700990 / FUN_00700AC0): each kind's icon (grey banner) in its marker, and its
+        // "<name>.view_world" text in "<name>_text", left-aligned and centred upright.
+        static constexpr std::array<const char *, static_cast<size_t>( ViewWorldIcon::COUNT )> legendNames{
+            "alchemist's_lab", "army", "artifact", "dwelling", "crystal", "crystal_mine", "gem_mine", "gems", "gold", "gold_mine",
+            "mercury", "ore", "ore_mine", "sawmill", "gate", "sulfur", "sulfur_mine", "teleporter", "town", "wood" };
+        static constexpr std::array<const char *, static_cast<size_t>( ViewWorldIcon::COUNT )> legendIcons{
+            "alchemist's_lab", "armies", "artifacts", "dwellings", "crystal", "crystal_mine", "gem_mine", "gems", "gold", "gold_mine",
+            "mercury", "ore", "ore_mine", "sawmill", "gates", "sulfur", "sulfur_mine", "teleporters", "towns", "wood" };
+        const auto drawLegendText = [&]( const std::string & text, const engine4heroes::Rect & box ) {
+            for ( const engine4heroes::FontSize size : { engine4heroes::FontSize::NORMAL, engine4heroes::FontSize::SMALL } ) {
+                const engine4heroes::FontType font{ size, engine4heroes::FontColor::GRAY };
+                // Words onto lines no wider than the box.
+                std::vector<std::string> lines( 1 );
+                std::istringstream words( text );
+                for ( std::string word; words >> word; ) {
+                    const std::string candidate = lines.back().empty() ? word : lines.back() + " " + word;
+                    if ( !lines.back().empty() && engine4heroes::Text{ candidate, font }.width() > box.width - 6 )
+                        lines.push_back( word );
+                    else
+                        lines.back() = candidate;
+                }
+                const int32_t lineHeight = engine4heroes::getFontHeight( size );
+                const int32_t height = lineHeight * static_cast<int32_t>( lines.size() );
+                if ( height > box.height && size != engine4heroes::FontSize::SMALL )
+                    continue;
+                int32_t y = box.y + ( box.height - height ) / 2;
+                for ( const std::string & line : lines ) {
+                    engine4heroes::Text{ line, font }.draw( box.x + 3, y, display );
+                    y += lineHeight;
+                }
+                return;
+            }
+        };
+
+        // The map pane (t_map_pane): zoom 0, 1, 2 shows the level at 1/2, 1/4, 1/8 (the shifts at
+        // 0x00987B5C into the table at 0x00990C20); it opens at zoom 0 on the view's centre (FUN_00700CF0).
+        const std::optional<engine4heroes::Rect> pane = areaOf( "adventure_window" );
+        const std::optional<engine4heroes::Rect> miniBox = areaOf( "mini_map" );
+        if ( !pane )
+            return;
+        int32_t level = std::clamp( world.level, 0, static_cast<int32_t>( world.levels.size() ) - 1 );
+        int32_t zoom = 0;
+        // Preview: H4_VIEW_WORLD_ZOOM / H4_VIEW_WORLD_LEVEL open it at that zoom (0..2) / on that level.
+        if ( const char * wanted = std::getenv( "H4_VIEW_WORLD_ZOOM" ) )
+            zoom = std::clamp( std::atoi( wanted ), 0, 2 );
+        if ( const char * wanted = std::getenv( "H4_VIEW_WORLD_LEVEL" ) )
+            level = std::clamp( std::atoi( wanted ), 0, static_cast<int32_t>( world.levels.size() ) - 1 );
+        engine4heroes::Point centre = world.center;
+        std::vector<std::array<engine4heroes::Image, 3>> images( world.levels.size() );
+        const auto halve = []( const engine4heroes::Image & in ) {
+            engine4heroes::Image out( std::max( 1, in.width() / 2 ), std::max( 1, in.height() / 2 ) );
+            const uint32_t * src = in.image();
+            uint32_t * dst = out.image();
+            const int32_t stride = in.width();
+            for ( int32_t y = 0; y < out.height(); ++y )
+                for ( int32_t x = 0; x < out.width(); ++x ) {
+                    const uint32_t * p = src + static_cast<size_t>( 2 * y ) * stride + 2 * x;
+                    const uint32_t a = p[0], b = p[1], c = p[stride], d = p[stride + 1];
+                    uint32_t mixed = 0xFF000000u;
+                    for ( const int shift : { 0, 8, 16 } )
+                        mixed |= ( ( ( ( a >> shift ) & 0xFFu ) + ( ( b >> shift ) & 0xFFu ) + ( ( c >> shift ) & 0xFFu ) + ( ( d >> shift ) & 0xFFu ) + 2 ) / 4 ) << shift;
+                    dst[static_cast<size_t>( y ) * out.width() + x] = mixed;
+                }
+            return out;
+        };
+        const auto levelImage = [&]() -> const engine4heroes::Image & {
+            std::array<engine4heroes::Image, 3> & set = images[static_cast<size_t>( level )];
+            if ( set[0].empty() && world.levels[static_cast<size_t>( level )].render ) {
+                set[0] = world.levels[static_cast<size_t>( level )].render();
+                if ( !set[0].empty() ) {
+                    set[1] = halve( set[0] );
+                    set[2] = halve( set[1] );
+                }
+            }
+            return set[static_cast<size_t>( zoom )];
+        };
+        const auto scale = [&]() { return 2 << zoom; };
+        // The pane's top-left in image pixels: centred on `centre`, kept inside the image, or the image
+        // centred in the pane when it is the smaller (FUN_00700260).
+        engine4heroes::Point viewLeftTop{ 0, 0 };
+        const auto placeView = [&]() {
+            const engine4heroes::Image & image = levelImage();
+            const auto fit = [&]( const int32_t wanted, const int32_t size, const int32_t window ) {
+                return size <= window ? ( size - window ) / 2 : std::clamp( wanted - window / 2, 0, size - window );
+            };
+            viewLeftTop.x = fit( ( centre.x - world.origin.x ) / scale(), image.width(), pane->width );
+            viewLeftTop.y = fit( ( centre.y - world.origin.y ) / scale(), image.height(), pane->height );
+            centre = { world.origin.x + ( viewLeftTop.x + pane->width / 2 ) * scale(), world.origin.y + ( viewLeftTop.y + pane->height / 2 ) * scale() };
+        };
+        placeView();
+
+        // The buttons: magnify_1 / _2 / _4 (button.magnify, a radio group: "1" is zoom 2, "4" zoom 0,
+        // FUN_007014E0), and underground / surface (FUN_007010B0, greyed on a map of one level).
+        static const std::vector<Piece> magnifyArt = loadPieces( "layers.button.magnify.h4d" );
+        static const std::vector<Piece> undergroundArt = loadPieces( "layers.button.underground.h4d" );
+        static const std::vector<Piece> surfaceArt = loadPieces( "layers.button.surface.h4d" );
+        static constexpr std::array<std::pair<const char *, int32_t>, 3> magnifiers{ { { "1", 2 }, { "2", 1 }, { "4", 0 } } };
+        const bool twoLevels = world.levels.size() > 1;
+        const std::optional<engine4heroes::Rect> levelButton = areaOf( "underground" );
+        const auto drawPiece = [&]( const std::vector<Piece> & art, const std::string & name, const engine4heroes::Rect & area ) {
+            const Piece * look = findPiece( art, name );
+            if ( look == nullptr )
+                return;
+            engine4heroes::Blit( look->sprite, display, area.x + ( area.width - look->sprite.width() ) / 2, area.y + ( area.height - look->sprite.height() ) / 2 );
+        };
+        const auto stateOf = [&]( const engine4heroes::Rect & area, const bool down ) {
+            if ( down || events.isMouseLeftButtonPressedAndHeldInArea( area ) )
+                return std::string( "pressed" );
+            return std::string( events.isMouseCursorPosInArea( area ) ? "highlighted" : "released" );
+        };
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            // The map.
+            engine4heroes::Image shown( pane->width, pane->height );
+            shown.fill( 0xFF000000u );
+            const engine4heroes::Image & image = levelImage();
+            if ( !image.empty() ) {
+                const int32_t srcX = std::max( 0, viewLeftTop.x ), srcY = std::max( 0, viewLeftTop.y );
+                const int32_t dstX = std::max( 0, -viewLeftTop.x ), dstY = std::max( 0, -viewLeftTop.y );
+                const int32_t width = std::min( image.width() - srcX, pane->width - dstX ), height = std::min( image.height() - srcY, pane->height - dstY );
+                if ( width > 0 && height > 0 )
+                    engine4heroes::Blit( image, srcX, srcY, shown, dstX, dstY, width, height );
+            }
+            for ( const ViewWorldMarker & marker : world.levels[static_cast<size_t>( level )].markers ) {
+                const engine4heroes::Rect at{ ( marker.at.x - world.origin.x ) / scale() - viewLeftTop.x, ( marker.at.y - world.origin.y ) / scale() - viewLeftTop.y, 0, 0 };
+                if ( at.x < -40 || at.y < 0 || at.x > pane->width + 40 || at.y > pane->height + 40 )
+                    continue;
+                drawIcon( marker.icon, marker.owner, at, true, shown );
+            }
+            engine4heroes::Blit( shown, display, pane->x, pane->y );
+            // The mini-map, with the part the pane shows outlined (FUN_007A0F20).
+            if ( miniBox ) {
+                const engine4heroes::Image & mini = world.levels[static_cast<size_t>( level )].miniMap;
+                if ( !mini.empty() )
+                    engine4heroes::Blit( mini, display, miniBox->x, miniBox->y );
+                const engine4heroes::Rect & extent = world.miniMapExtent;
+                if ( extent.width > 0 && extent.height > 0 ) {
+                    const auto toBoxX = [&]( const int32_t mapX ) {
+                        return miniBox->x + std::clamp( ( mapX - extent.x ) * miniBox->width / extent.width, 0, miniBox->width - 1 );
+                    };
+                    const auto toBoxY = [&]( const int32_t mapY ) {
+                        return miniBox->y + std::clamp( ( mapY - extent.y ) * miniBox->height / extent.height, 0, miniBox->height - 1 );
+                    };
+                    const int32_t mapLeft = world.origin.x + viewLeftTop.x * scale(), mapTop = world.origin.y + viewLeftTop.y * scale();
+                    const int32_t left = toBoxX( mapLeft ), right = toBoxX( mapLeft + pane->width * scale() - 1 );
+                    const int32_t top = toBoxY( mapTop ), bottom = toBoxY( mapTop + pane->height * scale() - 1 );
+                    uint32_t * pixels = display.image();
+                    const int32_t stride = display.width();
+                    for ( int32_t x = left; x <= right; ++x ) {
+                        pixels[static_cast<size_t>( top ) * stride + x] = 0xFFFFFFFFu;
+                        pixels[static_cast<size_t>( bottom ) * stride + x] = 0xFFFFFFFFu;
+                    }
+                    for ( int32_t y = top; y <= bottom; ++y ) {
+                        pixels[static_cast<size_t>( y ) * stride + left] = 0xFFFFFFFFu;
+                        pixels[static_cast<size_t>( y ) * stride + right] = 0xFFFFFFFFu;
+                    }
+                }
+            }
+            // The legend.
+            for ( size_t kind = 0; kind < legendNames.size(); ++kind ) {
+                if ( const auto box = areaOf( legendIcons[kind] ) )
+                    drawIcon( static_cast<ViewWorldIcon>( kind ), 6, *box, false, display );
+                if ( const auto box = areaOf( std::string( legendNames[kind] ) + "_text" ) ) {
+                    // strings.text files them capitalised ("Alchemist's_Lab.View_World"); heroes4.exe's lookup
+                    // ignores case.
+                    std::string key = std::string( legendNames[kind] ) + ".view_world";
+                    for ( size_t c = 0; c < key.size(); ++c )
+                        if ( c == 0 || key[c - 1] == '_' || key[c - 1] == '.' )
+                            key[c] = static_cast<char>( std::toupper( static_cast<unsigned char>( key[c] ) ) );
+                    drawLegendText( Town::stringsText( key ), *box );
+                }
+            }
+            // The zoom buttons; the one in force stays down.
+            for ( const auto & [name, buttonZoom] : magnifiers )
+                if ( const auto area = areaOf( std::string( "magnify_" ) + name ) )
+                    drawPiece( magnifyArt, std::string( name ) + "_" + stateOf( *area, buttonZoom == zoom ), *area );
+            if ( levelButton ) {
+                const std::vector<Piece> & art = level == 0 ? undergroundArt : surfaceArt;
+                drawPiece( art, twoLevels ? stateOf( *levelButton, false ) : std::string( "disabled" ), *levelButton );
+            }
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return;
+
+        const auto buttonArea = [&view]( const Button & b ) {
+            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        };
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) || events.MouseClickRight() )
+                break;
+            const Button * close = view.layout.button( "ok_button" );
+            if ( close != nullptr && clickSound( events, buttonArea( *close ) ) )
+                break;
+            bool changed = false;
+            for ( const auto & [name, buttonZoom] : magnifiers ) {
+                const auto area = areaOf( std::string( "magnify_" ) + name );
+                if ( area && clickSound( events, *area ) && zoom != buttonZoom ) {
+                    zoom = buttonZoom;
+                    placeView();
+                    changed = true;
+                }
+            }
+            if ( twoLevels && levelButton && clickSound( events, *levelButton ) ) {
+                // FUN_00701800: the other level, at the same place.
+                level = level == 0 ? 1 : 0;
+                placeView();
+                changed = true;
+            }
+            // A click on the map centres it there (FUN_00701700); the mini-map follows the pointer
+            // while the button is held on it.
+            if ( events.MouseClickLeft( *pane ) ) {
+                const engine4heroes::Point & at = events.getMouseCursorPos();
+                centre = { world.origin.x + ( viewLeftTop.x + at.x - pane->x ) * scale(), world.origin.y + ( viewLeftTop.y + at.y - pane->y ) * scale() };
+                placeView();
+                changed = true;
+            }
+            if ( miniBox && world.miniMapExtent.width > 0 && events.isMouseLeftButtonPressedAndHeldInArea( *miniBox ) ) {
+                const engine4heroes::Point & at = events.getMouseCursorPos();
+                const engine4heroes::Point wanted{ world.miniMapExtent.x + ( at.x - miniBox->x ) * world.miniMapExtent.width / miniBox->width,
+                                                   world.miniMapExtent.y + ( at.y - miniBox->y ) * world.miniMapExtent.height / miniBox->height };
+                const engine4heroes::Point before = viewLeftTop;
+                centre = wanted;
+                placeView();
+                changed = changed || !( before == viewLeftTop );
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const Button & b : view.layout.buttons )
+                if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
+                    hover = buttonArea( b );
+            for ( const auto & [name, buttonZoom] : magnifiers )
+                if ( const auto area = areaOf( std::string( "magnify_" ) + name ); area && events.isMouseCursorPosInArea( *area ) )
+                    hover = *area;
+            if ( twoLevels && levelButton && events.isMouseCursorPosInArea( *levelButton ) )
+                hover = *levelButton;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+    }
+
     int32_t showSpellBook( const SpellBookView & book )
     {
         auto & display = engine4heroes::Display::instance();
