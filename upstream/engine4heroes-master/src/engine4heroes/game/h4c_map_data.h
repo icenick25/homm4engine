@@ -274,10 +274,6 @@ namespace H4Map
         // The creature portal (t_town +0x150 / +0x154): its points - 350 when built, 100 more a day,
         // one creature costing its experience value - and the creature it summons (66 waspwort when
         // built; the player picks another in its dialog).
-        // Engine addition (user decision, 2026-10-02): per town dwelling (index building - 0x0C), how many
-        // adventure-map dwellings of that creature the town's owner holds - +1 weekly growth each
-        // (Game::Town::refreshExternalDwellingGrowth).
-        std::array<int32_t, 8> townExternalDwellings{};
         int32_t townPortalPoints{ 0 };
         int32_t townPortalCreature{ 66 };
         // The treasury's last payout in 1/256ths of a gold (t_town +0x128): its click shows >> 8.

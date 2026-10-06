@@ -347,10 +347,7 @@ namespace
         int32_t percent = 0;
         if ( ( town.townBuilt & bit( BREEDING_PIT ) ) != 0 )
             percent += 50;
-        // Engine addition (user decision, 2026-10-02): +1 creature a week for each adventure-map dwelling
-        // of this creature the owner holds - flat, not raised by the breeding pens.
-        const int32_t external = building >= DWELLING_FIRST && building <= DWELLING_LAST ? town.townExternalDwellings[static_cast<size_t>( building - DWELLING_FIRST )] : 0;
-        return ( 100 + percent ) * weeklyGrowth( creature ) * 700 / 100 + external * 700;
+        return ( 100 + percent ) * weeklyGrowth( creature ) * 700 / 100;
     }
 
     std::string joinNames( const std::vector<std::string> & names, const char * last )
@@ -783,33 +780,6 @@ namespace Game::Town
         return shown;
     }
 
-    void refreshExternalDwellingGrowth( H4Map::MapData & map )
-    {
-        // Each owned adventure-map dwelling (on the map, any level) counts for its owner's creature.
-        std::map<std::pair<int32_t, int32_t>, int32_t> held; // (owner, creature id) -> dwellings
-        for ( const H4Map::PlacedObject & object : map.objects )
-            if ( object.level >= 0 && object.majorType == "creature_dwelling" && object.owner < 6 ) {
-                const int32_t creature = H4Map::dwellingCreature( object );
-                if ( creature >= 0 )
-                    ++held[{ object.owner, creature }];
-            }
-        for ( H4Map::PlacedObject & town : map.objects ) {
-            if ( !town.townReady )
-                continue;
-            town.townExternalDwellings = {};
-            if ( town.owner >= 6 )
-                continue;
-            const int32_t faction = factionIndex( Game::townFaction( town.name ) );
-            for ( int32_t b = DWELLING_FIRST; b <= DWELLING_LAST; ++b ) {
-                const CreatureInfo * creature = dwellingCreatureInfo( faction, b );
-                if ( creature == nullptr || creature->id < 0 )
-                    continue;
-                const auto found = held.find( { town.owner, creature->id } );
-                town.townExternalDwellings[static_cast<size_t>( b - DWELLING_FIRST )] = found != held.end() ? found->second : 0;
-            }
-        }
-    }
-
     void initializeDwellings( H4Map::MapData & map, const size_t players )
     {
         static constexpr std::array<int32_t, 5> guardValue{ 0, 0, 166, 750, 2000 }; // 0x00A4CC24, by creature level
@@ -833,11 +803,9 @@ namespace Game::Town
 
     void dwellingNewDay( H4Map::PlacedObject & dwelling )
     {
-        // Deliberate difference from the original (user decision, 2026-10-02: all creature generation is
-        // weekly): called on day 1 of each week, it adds the whole week's seven fourteenths at once.
-        // heroes4.exe's FUN_0043CDB0 adds one fourteenth every day.
+        // FUN_0043CDB0: an owned dwelling adds `growth` fourteenths every day - half a week's growth a week.
         if ( const CreatureInfo * creature = creatureInfoById( H4Map::dwellingCreature( dwelling ) ) )
-            dwelling.dwellingPopulation = std::max( 0, dwelling.dwellingPopulation ) + creature->growth * 7;
+            dwelling.dwellingPopulation = std::max( 0, dwelling.dwellingPopulation ) + creature->growth;
     }
 
     void initializeTown( H4Map::PlacedObject & town, uint32_t & lcg )
@@ -895,7 +863,7 @@ namespace Game::Town
         }
     }
 
-    void newDay( H4Map::PlacedObject & town, Materials * owned, const bool newWeek, int32_t * goldFraction )
+    void newDay( H4Map::PlacedObject & town, Materials * owned, int32_t * goldFraction )
     {
         const int32_t faction = factionIndex( Game::townFaction( town.name ) );
         if ( !validFaction( faction ) || !town.townReady )
@@ -905,18 +873,14 @@ namespace Game::Town
             --town.townTavernDays;
         if ( town.townVortexDays > 0 )
             --town.townVortexDays;
-        // Deliberate difference from the original (user decision, 2026-10-02: all creature generation is
-        // weekly): the creature portal gains its week's 700 points on day 1 of each week. heroes4.exe's
-        // FUN_00899960 adds 100 a day. 🟡 Not here: a neutral town's portal re-rolling its creature every
-        // 10 days (FUN_00899A50).
-        if ( newWeek && ( town.townBuilt & bit( CREATURE_PORTAL ) ) != 0 )
-            town.townPortalPoints += 700;
-        // Deliberate improvement (user decision, 2026-10-01): the whole week's growth on day 1 of each
-        // week. FUN_00899960 adds weekly / 7 every day, so creatures trickle in daily in the original.
-        if ( newWeek )
-            for ( int32_t b = DWELLING_FIRST; b <= DWELLING_LAST; ++b )
-                if ( ( town.townBuilt & bit( b ) ) != 0 )
-                    town.townPopulation[static_cast<size_t>( b - DWELLING_FIRST )] += weeklyGrowthUnits( town, faction, b );
+        // FUN_00899D50: the creature portal gains 100 points a day. 🟡 Not here: a neutral town's portal
+        // re-rolling its creature every 10 days (FUN_00899A50).
+        if ( ( town.townBuilt & bit( CREATURE_PORTAL ) ) != 0 )
+            town.townPortalPoints += 100;
+        // FUN_00899960: each built dwelling adds a seventh of its weekly growth every day.
+        for ( int32_t b = DWELLING_FIRST; b <= DWELLING_LAST; ++b )
+            if ( ( town.townBuilt & bit( b ) ) != 0 )
+                town.townPopulation[static_cast<size_t>( b - DWELLING_FIRST )] += weeklyGrowthUnits( town, faction, b ) / 7;
         // FUN_00899D50: 1000 with the city hall, 750 with the town hall, 500 otherwise; the grail
         // 3000 more. ❓ Not yet: a neutral town filling its garrison from its dwellings.
         if ( owned == nullptr )

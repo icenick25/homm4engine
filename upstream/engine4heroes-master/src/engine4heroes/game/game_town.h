@@ -206,24 +206,17 @@ namespace Game::Town
     // (value + exp / 2) / exp of them for a value of 166 / 750 / 2000 (table 0x00A4CC24 by level; level 1:
     // none) and exp the creature's experience value. Once per game, after initializeTowns.
     void initializeDwellings( H4Map::MapData & map, size_t players );
-    // Engine addition (user decision, 2026-10-02): for every town, how many adventure-map dwellings of each
-    // of its dwelling creatures its owner holds (PlacedObject::townExternalDwellings) - +1 weekly growth
-    // apiece. Run before the week's growth and whenever a town's growth is shown.
-    void refreshExternalDwellingGrowth( H4Map::MapData & map );
-
-    // Day 1 of a week for an owned dwelling: half its creature's weekly growth more, all at once (a
-    // deliberate difference: heroes4.exe's FUN_0043CDB0 adds a fourteenth of the growth every day).
-    // 🟡 An unowned one grows its guards instead (FUN_00640220), not done yet.
+    // One day for an owned dwelling (FUN_0043CDB0): `growth` fourteenths more - half its creature's weekly
+    // growth a week. 🟡 An unowned one grows its guards instead (FUN_00640220), not done yet.
     void dwellingNewDay( H4Map::PlacedObject & dwelling );
     // The same for one town object; `lcg` is the random sequence the one-dwelling pick draws from.
     void initializeTown( H4Map::PlacedObject & town, uint32_t & lcg );
 
     // One day for a town's owner (the start-of-turn and daily ticks, FUN_00899D50 / FUN_00899960):
     // the built-today flag clears, and the gold income (500 / 750 / 1000, +3000 with the grail) is
-    // paid into `owned`. On `newWeek` (day 1 of a week) the dwellings grow by their whole weekly growth
-    // and the creature portal by 700 points - a deliberate improvement: heroes4.exe adds a seventh of
-    // the growth and 100 portal points every day.
-    void newDay( H4Map::PlacedObject & town, Materials * owned, bool newWeek, int32_t * goldFraction = nullptr );
+    // paid into `owned`. The dwellings grow by a seventh of their weekly growth and the creature portal
+    // by 100 points.
+    void newDay( H4Map::PlacedObject & town, Materials * owned, int32_t * goldFraction = nullptr );
 
     // A town's gold a day (FUN_0089A2B0): 1000 with the city hall, 750 with the town hall, 500
     // otherwise, 3000 more with the grail. The treasury's interest is not part of it.

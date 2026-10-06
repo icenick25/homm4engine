@@ -374,7 +374,7 @@ namespace
         { "build_ship", "Build Ship", "", nullptr },
         { "create_caravans", "Create Caravans", "caravan_create", nullptr },
         { "view_caravans", "View Caravans", "caravan_view", nullptr },
-        { "redirect_caravans", "Redirect Caravans", "", nullptr },
+        { "manage_caravans", "Manage Caravans", "caravan_arrival", nullptr },
         { "choose_governor", "Choose Governor", "choose_lord", nullptr },
         { "marketplace", "Marketplace", "marketplace", nullptr },
         { "caravans", nullptr, "caravan_initial", nullptr }, // the A hot key: the caravan hub
@@ -1630,12 +1630,7 @@ namespace
         const bool portal = building == Game::Town::CREATURE_PORTAL;
         const int32_t base = portal ? Game::Town::portalWeeklyGrowthUnits( town ) : creature->growth * 700;
         const int32_t breeding = !portal && ( town.townBuilt & Game::Town::bit( Game::Town::BREEDING_PIT ) ) != 0 ? base / 2 : 0;
-        // Engine addition (user decision, 2026-10-02): +1 a week per adventure-map dwelling of the creature
-        // the owner holds, on a line of its own.
-        const int32_t external = !portal && building >= Game::Town::DWELLING_FIRST && building <= Game::Town::DWELLING_LAST
-                                     ? town.townExternalDwellings[static_cast<size_t>( building - Game::Town::DWELLING_FIRST )] * 700
-                                     : 0;
-        const int32_t total = base + breeding + external;
+        const int32_t total = base + breeding;
         const auto fractional = []( const int32_t units ) { return units != 0 && units < 3501 && units % 700 > 34 && units % 700 < 666; };
         const bool decimals = fractional( breeding );
         const auto amount = [decimals]( const int32_t units ) {
@@ -1647,8 +1642,6 @@ namespace
         if ( breeding != 0 )
             if ( const Game::Town::BuildingInfo * pens = Game::Town::buildingInfo( factionIndex, Game::Town::BREEDING_PIT ) )
                 text += "\n+" + amount( breeding ) + " " + pens->name;
-        if ( external != 0 )
-            text += "\n+" + amount( external ) + ( external == 700 ? " External Dwelling" : " External Dwellings" );
 
         Game::showAdventurePictureMessage( "Weekly " + creature->name + " Growth", text,
                                            { creatureRingPicture( creature, "+" + amount( total ) + " " + ( total <= 700 ? creature->name : creature->plural ) + " Per Week" ) } );
@@ -3435,10 +3428,9 @@ namespace Game
 
     // The caravan hub (heroes4.exe t_dialog_caravan_initial, ctor FUN_00693A90, layers.dialog.caravan_initial;
     // TOWN_SCREEN.md "Caravans"): caravan_initial.title over caravan_initial.text, the Create / View /
-    // Arrived buttons over caravan_initial.create_text / view_text / arrived_text ("Manage Arrivals"; the engine
-    // writes "Redirect" there - TOWN_UI_PLAN.md B10f),
-    // and Close. Returns what the caravan building's handler FUN_008BC390 acts on: 1 Create, 2 View,
-    // 3 Redirect (Manage Arrivals in the original), 0 closed.
+    // Arrived buttons over caravan_initial.create_text / view_text / arrived_text ("Manage Arrivals"), and Close.
+    // Returns what the caravan building's handler FUN_008BC390 acts on: 1 Create, 2 View, 3 Manage Arrivals,
+    // 0 closed.
     int32_t showCaravanHub( const std::string & faction )
     {
         auto & display = engine4heroes::Display::instance();
@@ -3470,13 +3462,12 @@ namespace Game
             if ( const auto area = areaOf( "title" ) )
                 drawCentred( Town::stringsText( "caravan_initial.title" ), *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
             if ( const auto area = areaOf( "text" ) )
-                // caravan_initial.text ends on Manage Arrivals; the engine's third button is Redirect (B10f).
-                drawCentred( "The caravan masters keep a close eye on all transports.  From here, you can create new caravans, view caravans approaching the town, or send one of them on to another of your towns.", *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                drawCentred( Town::stringsText( "caravan_initial.text" ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
             for ( const auto & [piece, key] : { std::pair<const char *, const char *>{ "create_text", "caravan_initial.create_text" },
                                                 { "view_text", "caravan_initial.view_text" },
-                                                { "arrived_text", "" } } )
+                                                { "arrived_text", "caravan_initial.arrived_text" } } )
                 if ( const auto area = areaOf( piece ) )
-                    drawCentred( *key == 0 ? std::string( "Redirect" ) : Town::stringsText( key ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                    drawCentred( Town::stringsText( key ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
             display.render();
         };
         redraw();
@@ -3520,23 +3511,32 @@ namespace Game
     }
 
     // Create Caravan (heroes4.exe t_dialog_caravan_creation, ctor FUN_00688220, layers.dialog.caravan_create;
-    // TOWN_SCREEN.md 9, TOWN_UI_PLAN.md B10b). Deliberate differences (user decision, 2026-10-03): the
-    // list holds only the player's adventure-map dwellings (the origins) and the destination is always this
-    // town, so the garrison and caravan rows, the move arrows and Transport are left out - as in the
-    // original's dwelling origin, buying sends the caravan at once (FUN_0068C8D0: FUN_005B7990 makes it,
-    // FUN_0043DEE0 pays, then caravan.dwelling_caravan_sent_*). Each location: "%name: %days"
-    // (caravan.location_title) on its name plate, its frame (highlighted when chosen), the creature's
-    // portrait (🟡 the original draws the object's picture, FUN_0044C460) and the small map with its place
-    // marked (🟡 the original's is a mini-mini-map around it, FUN_0044BC40). The chosen one: its creature on
-    // Buy_Portrait, the caravan.buy_* text, Buy (the recruit slider, then the caravan leaves).
+    // TOWN_SCREEN.md 9, TOWN_UI_PLAN.md B11a). Two lists (FUN_00688220): list 0 the places a caravan can come
+    // from to this town - the player's other towns with a caravan, then their map dwellings - and list 1 the
+    // places it can go to from here - the other towns with a caravan. To_Town (FUN_0068DE30) shows list 0
+    // ("to this town"), From_Town (FUN_0068CFD0) list 1; the dialog opens on list 0 unless it is empty
+    // (FUN_00690E20 -> FUN_0068E7D0), and with both empty it is caravan.no_other_locations. Target_Town_* is
+    // always this town. The troops: from here (list 1) the garrison and the army at the gate (the Double rows
+    // and Move_To_Caravan_Double_1 / _2), or the garrison alone (Single, Move_To_Caravan_Single); from a town
+    // of list 0 that town's garrison; a dwelling of list 0 shows the buy part instead (Buy_Portrait, Buy_Text,
+    // Buy - FUN_0068C8D0 sends at once). Move_Back takes caravan stacks back to the garrison (then the gate
+    // army). Transport (FUN_0068DB10 -> FUN_0068E5B0) sends a caravan that holds troops and stays open; OK
+    // (FUN_0068DA50) sends it and closes; Cancel (FUN_0068CF20) asks caravan.cancel_without_sending_text when
+    // it holds troops and puts them back; another place or list asks caravan.change_without_sending_text
+    // first (FUN_0068EB80). The split buttons (FUN_0068DC60) toggle split mode on the rows. The text scroll:
+    // caravan.reachable_*_text, or caravan.no_owned_troops for an origin without troops (FUN_0068F1F0).
+    // 🟡 Engine: a click picks a stack and a click on another slot moves it there (split mode: part of it) -
+    // no dragging yet; the arrows move the picked stack, else the whole row. Heroes ride along
+    // (TOWN_UI_PLAN.md B11e). The troops leave their rows only when the caravan is sent, so putting them
+    // back never fails.
     void showCaravanCreate( const std::string & faction, const std::string & townName, const TownContext & context )
     {
         auto & display = engine4heroes::Display::instance();
         auto & events = LocalEvent::Get();
-        std::vector<CaravanSource> sources = context.caravanSources ? context.caravanSources() : std::vector<CaravanSource>{};
-        if ( sources.empty() ) {
-            // Engine text: the original's caravan.no_other_locations speaks of destinations.
-            showInformationMessage( "You don't own any creature dwellings a caravan could come from." );
+        std::array<std::vector<CaravanSource>, 2> lists{ context.caravanSources ? context.caravanSources() : std::vector<CaravanSource>{},
+                                                         context.caravanDestinations ? context.caravanDestinations() : std::vector<CaravanSource>{} };
+        if ( lists[0].empty() && lists[1].empty() ) {
+            showInformationMessage( Town::stringsText( "caravan.no_other_locations" ) );
             return;
         }
         DialogView view;
@@ -3558,10 +3558,11 @@ namespace Game
                 text.replace( at, token.size(), value );
             return text;
         };
-        // Drawn here, or not at all: the location template, the town-origin parts, the toggles.
+        // Drawn here by mode, or not at all (the markers): everything but the background.
         const auto own = []( const std::string & name ) {
-            static const std::array<const char *, 18> prefixes{ "location",      "garrison", "caravan", "double", "single", "move_",  "transport", "pressed", "text",
-                                                               "buy",           "from_town", "to_town", "target", "title",  "split", "mini_mini_map", "ok_button", "cancel_button" };
+            static const std::array<const char *, 18> prefixes{ "location", "garrison", "caravan", "double", "single", "move_",   "transport",
+                                                               "pressed",  "text",     "buy",     "from_town", "to_town", "target", "title",
+                                                               "split",    "mini_mini_map", "ok_button", "cancel_button" };
             for ( const char * prefix : prefixes )
                 if ( name.rfind( prefix, 0 ) == 0 )
                     return true;
@@ -3569,9 +3570,33 @@ namespace Game
         };
         view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
                                view.layout.art.end() );
+        // OK, Cancel and Buy stay with drawLayout; the toggles, arrows, Transport and split are drawn below.
+        std::optional<Button> splitDouble, splitSingle;
+        for ( const Button & b : view.layout.buttons ) {
+            if ( b.name == "double_split_button" )
+                splitDouble = b;
+            else if ( b.name == "single_split_button" )
+                splitSingle = b;
+        }
         view.layout.buttons.erase( std::remove_if( view.layout.buttons.begin(), view.layout.buttons.end(),
                                                    []( const Button & b ) { return b.name != "ok_button" && b.name != "cancel_button" && b.name != "buy_button"; } ),
                                    view.layout.buttons.end() );
+        const auto buttonArea = [&view]( const Button & b ) {
+            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        };
+        // A button of the dialog's own art ("<name>_released / _highlighted / _pressed / _disabled").
+        const auto stateArea = [&]( const std::string & name ) { return areaOf( name + "_released" ).value_or( engine4heroes::Rect{ -1, -1, 0, 0 } ); };
+        const auto drawState = [&]( const std::string & name, const bool enabled, const bool down ) {
+            const engine4heroes::Rect area = stateArea( name );
+            const bool held = enabled && events.isMouseLeftButtonPressedAndHeldInArea( area );
+            const char * look = !enabled ? "_disabled" : down || held ? "_pressed" : events.isMouseCursorPosInArea( area ) ? "_highlighted" : "_released";
+            const Piece * piece = findPiece( view.layout.pieces, name + look );
+            if ( piece == nullptr )
+                piece = findPiece( view.layout.pieces, name + "_released" );
+            if ( piece != nullptr )
+                engine4heroes::Blit( piece->sprite, display, piece->sprite.x() + view.offsetX, piece->sprite.y() + view.offsetY );
+        };
+
         // The four location places: Location_N's offset from Location_1 moves the template pieces.
         const Piece * first = findPiece( view.layout.pieces, "location_1" );
         std::vector<engine4heroes::Point> placeOffsets;
@@ -3598,22 +3623,73 @@ namespace Game
                 return std::nullopt;
             return engine4heroes::Rect{ top->x, top->y, top->width, bottom->y + bottom->height - top->y };
         }();
-        int32_t selected = 0;
-        int32_t offset = 0;
+
+        // The state: the list shown (0 to this town, 1 from it), each list's chosen place and scroll position,
+        // the caravan being put together and the rows it is taken from (copies, written back when it leaves).
+        int32_t mode = lists[0].empty() ? 1 : 0;
+        std::array<int32_t, 2> selected{ 0, 0 };
+        std::array<int32_t, 2> offsets{ 0, 0 };
         bool scrollDragging = false;
-        const auto maximumOffset = [&]() { return std::max( 0, static_cast<int32_t>( sources.size() ) - visible ); };
+        TownArmy caravan{};
+        std::array<TownArmy, 2> rows{};
+        bool twoRows = false;
+        int32_t pickedRow = -1; // 0 / 1 the origin's rows, 2 the caravan
+        int32_t pickedSlot = -1;
+        bool splitMode = false;
+        const auto chosen = [&]() -> const CaravanSource & { return lists[static_cast<size_t>( mode )][static_cast<size_t>( selected[static_cast<size_t>( mode )] )]; };
+        const auto dwellingChosen = [&]() { return mode == 0 && !chosen().town; };
+        // The origin's troops: this town's garrison (and the army at its gate) when sending from here, else the
+        // chosen town's garrison.
+        const auto originTown = [&]() -> H4Map::PlacedObject * { return mode == 1 ? context.town : chosen().place; };
+        const auto loadRows = [&]() {
+            caravan = {};
+            rows = {};
+            pickedRow = pickedSlot = -1;
+            twoRows = false;
+            if ( dwellingChosen() )
+                return;
+            if ( H4Map::PlacedObject * town = originTown() )
+                rows[0] = garrisonArmy( *town );
+            if ( mode == 1 && context.visitors != nullptr && context.visitorsOwned && stackCount( *context.visitors ) > 0 ) {
+                rows[1] = *context.visitors;
+                twoRows = true;
+            }
+        };
+        loadRows();
+        const auto maximumOffset = [&]() { return std::max( 0, static_cast<int32_t>( lists[static_cast<size_t>( mode )].size() ) - visible ); };
+        const auto daysText = [&]( const int32_t days ) {
+            return std::to_string( days ) + " " + Town::stringsText( days == 1 ? "caravan_view.day_subtext" : "caravan_view.days_subtext" );
+        };
         const auto buyText = [&]( const CaravanSource & source ) {
             const Town::CreatureInfo * creature = Town::creatureInfoById( source.creature );
             const std::string singular = creature != nullptr ? creature->name : std::string();
             const std::string plural = creature != nullptr ? creature->plural : std::string();
             const char * kind = source.ready <= 0 ? "none" : source.ready == 1 ? "one" : "multiple";
-            std::string text = Town::stringsText( std::string( "caravan.buy_" ) + kind + ( source.days == 1 ? "_1_day" : "_multiple_days" ) );
+            // FUN_0068F1F0: the route picks the ending - the days, or no known route / blocked by the enemy.
+            const std::string ending = source.route == 2 ? "_permenantly_blocked" : source.route == 1 ? "_blocked_by_enemy" : source.days == 1 ? "_1_day" : "_multiple_days";
+            std::string text = Town::stringsText( std::string( "caravan.buy_" ) + kind + ending );
             text = replaceAll( text, "%creature_name", plural );
             text = replaceAll( text, "%the_creatures", "1 " + singular );
             text = replaceAll( text, "%creatures", std::to_string( source.ready ) + " " + plural );
             text = replaceAll( text, "%origin", source.name );
             text = replaceAll( text, "%destination", townName );
             return replaceAll( text, "%days", std::to_string( source.days ) );
+        };
+        // Troops a caravan can take: every stack, heroes too (they ride along, TOWN_UI_PLAN.md B11e).
+        const auto creatureStacks = []( const TownArmy & army ) { return stackCount( army ); };
+        // The text scroll (FUN_0068F1F0): no known route, blocked by the enemy, the origin without troops, or
+        // what the caravan would do. 🟡 The order of the first three is not traced.
+        const auto statusText = [&]() {
+            const CaravanSource & place = chosen();
+            const char * key = place.route == 2                                                                                   ? "caravan.permenantly_blocked_text"
+                               : place.route == 1                                                                                 ? "caravan.blocked_by_enemy_text"
+                               : creatureStacks( rows[0] ) + creatureStacks( rows[1] ) + creatureStacks( caravan ) == 0 ? "caravan.no_owned_troops"
+                               : place.days == 1                                                                                  ? "caravan.reachable_1_day_text"
+                                                                                                                                  : "caravan.reachable_multiple_days_text";
+            std::string text = Town::stringsText( key );
+            text = replaceAll( text, "%origin", mode == 1 ? townName : place.name );
+            text = replaceAll( text, "%destination", mode == 1 ? place.name : townName );
+            return replaceAll( text, "%days", std::to_string( place.days ) );
         };
         // A place's picture or mini-map, centred in its box.
         const auto drawCentredSprite = [&]( const engine4heroes::Sprite & sprite, const engine4heroes::Rect & area ) {
@@ -3623,6 +3699,108 @@ namespace Game
         const CaravanSource target = context.caravanTarget ? context.caravanTarget() : CaravanSource{ townName };
         // The dialog's Background, for the caption plates painted into it.
         const Piece * background = findPiece( view.layout.pieces, "background" );
+
+        // The rows (creature-array windows as the town panel's, layers.town.creature_rings): the origin's at
+        // Double_Ring_Background (garrison style 1 over the gate army style 2) or Single_Ring_Background (style 0),
+        // the caravan's (style 0) on Caravan_Ring_Background, each row centred in its background's height.
+        const RingArt & ringArt = townRingArt();
+        const Piece * topPiece = ringArt.find( "top_left" );
+        const Piece * leftPiece = ringArt.find( "left" );
+        const auto rowOrigin = [&]( const std::string & backgroundName, const int32_t rowsHeight ) {
+            const auto box = areaOf( backgroundName );
+            if ( !box )
+                return engine4heroes::Point{ -1000, -1000 };
+            return engine4heroes::Point{ box->x, box->y + ( box->height - rowsHeight ) / 2 };
+        };
+        const int32_t topHeight = topPiece != nullptr ? topPiece->sprite.height() : 72;
+        const int32_t singleHeight = leftPiece != nullptr ? leftPiece->sprite.height() : 77;
+        // Each row's style, origin and portrait places (index 0 / 1 the origin's rows, 2 the caravan's).
+        const auto rowLayout = [&]( const int32_t row ) -> std::pair<int32_t, engine4heroes::Point> {
+            if ( row == 2 )
+                return { 0, rowOrigin( "caravan_ring_background", singleHeight ) };
+            if ( !twoRows )
+                return { 0, rowOrigin( "single_ring_background", singleHeight ) };
+            const engine4heroes::Point top = rowOrigin( "double_ring_background", topHeight * 2 );
+            return row == 0 ? std::pair<int32_t, engine4heroes::Point>{ 1, top } : std::pair<int32_t, engine4heroes::Point>{ 2, { top.x, top.y + topHeight } };
+        };
+        const auto portraitsOf = [&]( const int32_t row ) {
+            engine4heroes::Image scratch( 1, 1 );
+            const auto [style, origin] = rowLayout( row );
+            return drawRingRow( scratch, style, origin, false );
+        };
+        const auto armyOf = [&]( const int32_t row ) -> TownArmy & { return row == 2 ? caravan : rows[static_cast<size_t>( row )]; };
+        const auto rowShown = [&]( const int32_t row ) { return !dwellingChosen() && ( row != 1 || twoRows ); };
+        // The arrows: into the caravan from the garrison (Double_1 / Single) and the gate army (Double_2), back.
+        const auto arrowName = [&]( const int32_t row ) -> std::string {
+            if ( row == 2 )
+                return "move_back";
+            return twoRows ? ( row == 0 ? "move_to_caravan_double_1" : "move_to_caravan_double_2" ) : "move_to_caravan_single";
+        };
+        // A row keeps a stack the gate army needs: the player's last army on the map keeps one.
+        const auto mustKeep = [&]( const int32_t row ) { return row == 1 && context.visitorsMustRemain; };
+        // Moves stack `slot` of row `from` (all of the row's creature stacks with -1) into row `to`: onto the same
+        // creature, else into the same slot when empty, else the first empty one. A hero only into an empty slot (heroes ride along, TOWN_UI_PLAN.md B11e).
+        const auto moveStacks = [&]( const int32_t from, const int32_t slot, const int32_t to ) {
+            bool moved = false;
+            for ( size_t i = 0; i < 7; ++i ) {
+                if ( slot >= 0 && static_cast<size_t>( slot ) != i )
+                    continue;
+                TownArmySlot & stack = armyOf( from )[i];
+                if ( stack.empty() || ( mustKeep( from ) && stackCount( armyOf( from ) ) <= 1 ) )
+                    continue;
+                TownArmy & into = armyOf( to );
+                size_t place = into.size();
+                for ( size_t j = 0; j < into.size() && place == into.size(); ++j )
+                    if ( !into[j].empty() && accepts( into[j], stack ) )
+                        place = j;
+                if ( place == into.size() && into[i].empty() )
+                    place = i;
+                for ( size_t j = 0; j < into.size() && place == into.size(); ++j )
+                    if ( into[j].empty() )
+                        place = j;
+                if ( place < into.size() ) {
+                    putInto( into[place], stack );
+                    moved = true;
+                }
+            }
+            return moved;
+        };
+        // Move_Back: into the garrison, what does not fit into the gate army.
+        const auto moveBack = [&]( const int32_t slot ) {
+            bool moved = moveStacks( 2, slot, 0 );
+            if ( twoRows )
+                moved = moveStacks( 2, slot, 1 ) || moved;
+            return moved;
+        };
+        const auto arrowEnabled = [&]( const int32_t row ) {
+            if ( row == 2 )
+                return creatureStacks( caravan ) > 0;
+            if ( mustKeep( row ) && stackCount( rows[1] ) <= 1 )
+                return false;
+            return creatureStacks( armyOf( row ) ) > 0;
+        };
+        // Sends the caravan (FUN_0068E5B0): the rows written back without its troops, then it leaves.
+        const auto send = [&]() {
+            // FUN_0068E5B0 sends only over an open route; otherwise the troops stay in the caravan row.
+            if ( creatureStacks( caravan ) == 0 || !context.sendTroops || chosen().route != 0 )
+                return false;
+            if ( H4Map::PlacedObject * town = originTown() )
+                storeGarrison( *town, rows[0] );
+            if ( twoRows && context.visitors != nullptr )
+                *context.visitors = rows[1];
+            context.sendTroops( mode == 0, static_cast<size_t>( selected[static_cast<size_t>( mode )] ), caravan );
+            caravan = {};
+            loadRows();
+            return true;
+        };
+        // Leaving the caravan as it is (another place, the other list, Cancel): with troops in it, the question,
+        // then they go back (FUN_0068EB80 / FUN_0068CF20).
+        const auto letGo = [&]( const char * question ) {
+            if ( creatureStacks( caravan ) == 0 )
+                return true;
+            return askAdventureQuestion( "", Town::stringsText( question ) );
+        };
+
         // The location list's scrollbar (the layout's Scrollbar, layers.control.vertical_scroll): Up and Down
         // (Pressed while held), the Background repeated between them, the Thumb along it - dragged, or the
         // track clicked to page.
@@ -3643,50 +3821,46 @@ namespace Game
         const int32_t trackTop = upArea.y + upArea.height;
         const int32_t trackBottom = downArea.y;
         const int32_t thumbTravel = scrollable ? std::max( 0, trackBottom - trackTop - thumb->sprite.height() ) : 0;
-        const auto thumbY = [&]() { return trackTop + ( maximumOffset() > 0 ? offset * thumbTravel / maximumOffset() : 0 ); };
+        const auto currentOffset = [&]() -> int32_t & { return offsets[static_cast<size_t>( mode )]; };
+        const auto thumbY = [&]() { return trackTop + ( maximumOffset() > 0 ? currentOffset() * thumbTravel / maximumOffset() : 0 ); };
         const auto drawScrollbar = [&]() {
-            if ( !scrollable )
+            if ( !scrollable || maximumOffset() <= 0 )
                 return;
             for ( int32_t y = trackTop; y < trackBottom; y += track->sprite.height() )
                 engine4heroes::Blit( track->sprite, 0, 0, display, scrollX, y, track->sprite.width(), std::min( track->sprite.height(), trackBottom - y ) );
-            const bool upHeld = events.isMouseLeftButtonPressedAndHeldInArea( upArea ) && offset > 0;
-            const bool downHeld = events.isMouseLeftButtonPressedAndHeldInArea( downArea ) && offset < maximumOffset();
+            const bool upHeld = events.isMouseLeftButtonPressedAndHeldInArea( upArea ) && currentOffset() > 0;
+            const bool downHeld = events.isMouseLeftButtonPressedAndHeldInArea( downArea ) && currentOffset() < maximumOffset();
             engine4heroes::Blit( ( upHeld && upPressed != nullptr ? upPressed : upReleased )->sprite, display, upArea.x, upArea.y );
             engine4heroes::Blit( ( downHeld && downPressed != nullptr ? downPressed : downReleased )->sprite, display, downArea.x, downArea.y );
             engine4heroes::Blit( thumb->sprite, display, scrollX + thumb->sprite.x(), thumbY() );
         };
+        static const std::vector<Piece> splitArt = loadPieces( "layers.button.split.h4d" );
+        static const std::vector<Piece> splitSingleArt = loadPieces( "layers.button.split_single.h4d" );
+        const auto splitButton = [&]() -> std::optional<engine4heroes::Rect> {
+            const std::optional<Button> & b = twoRows ? splitDouble : splitSingle;
+            if ( !b )
+                return std::nullopt;
+            return buttonArea( *b );
+        };
+
         engine4heroes::Image under;
         engine4heroes::Copy( display, under );
         const auto redraw = [&]() {
             engine4heroes::Copy( under, display );
-            const CaravanSource & chosen = sources[static_cast<size_t>( selected )];
-            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events, {}, chosen.ready > 0 ? std::string() : std::string( "buy_button" ) );
+            const bool dwelling = dwellingChosen();
+            const CaravanSource & place = chosen();
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events, dwelling ? std::string() : std::string( "buy_button" ),
+                        dwelling && place.ready <= 0 ? std::string( "buy_button" ) : std::string() );
             if ( const auto area = areaOf( "title" ) )
                 drawCentred( Town::stringsText( "caravan.title" ), *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
-            // The destination, this town (the From / To toggles are left out: the list is always the origins
-            // - user decision, 2026-10-03).
-            // The From / To caption plates are painted into the Background (88x34 at 350,70 and 350,134):
-            // each is covered with the clean parchment under the second one (rows 166-199), and the plate art is drawn again
-            // beside the chosen creature, showing what it has ready and how long its caravan takes (engine
-            // addition, user request 2026-10-03).
-            if ( background != nullptr ) {
-                const engine4heroes::Sprite & art = background->sprite;
-                const int32_t baseX = art.x() + view.offsetX;
-                const int32_t baseY = art.y() + view.offsetY;
-                engine4heroes::Blit( art, 346, 166, display, baseX + 350, baseY + 70, 88, 34 );
-                engine4heroes::Blit( art, 352, 166, display, baseX + 350, baseY + 134, 88, 34 );
-                if ( const auto ring = areaOf( "buy_portrait" ) ) {
-                    const int32_t plateY = ring->y + ( ring->height - 34 ) / 2;
-                    const std::array<std::pair<int32_t, std::string>, 2> plates{
-                        { { ring->x - 8 - 88, "Ready: " + std::to_string( chosen.ready ) },
-                          { ring->x + ring->width + 8,
-                            std::to_string( chosen.days ) + " " + Town::stringsText( chosen.days == 1 ? "caravan_view.day_subtext" : "caravan_view.days_subtext" ) } } };
-                    for ( const auto & [plateX, caption] : plates ) {
-                        engine4heroes::Blit( art, 350, 70, display, plateX, plateY, 88, 34 );
-                        drawCentred( caption, { plateX + 10, plateY + 6, 68, 22 }, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
-                    }
-                }
-            }
+            // The toggles: the list shown keeps its button down (FUN_005A1360).
+            drawState( "from_town", true, mode == 1 );
+            drawState( "to_town", true, mode == 0 );
+            if ( const auto area = areaOf( "from_town_text" ) )
+                drawCentred( Town::stringsText( "caravan.from_town_text" ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "to_town_text" ) )
+                drawCentred( Town::stringsText( "caravan.to_town_text" ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            // This town.
             drawPiece( "target_town_frame" );
             if ( const auto area = areaOf( "target_town_name" ) )
                 drawCentred( townName, *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
@@ -3695,125 +3869,271 @@ namespace Game
             if ( const auto area = areaOf( "target_town_map" ) )
                 drawCentredSprite( target.map, *area );
             // The locations.
+            const std::vector<CaravanSource> & list = lists[static_cast<size_t>( mode )];
             for ( int32_t i = 0; i < visible; ++i ) {
-                const int32_t index = offset + i;
-                if ( index >= static_cast<int32_t>( sources.size() ) )
+                const int32_t index = currentOffset() + i;
+                if ( index >= static_cast<int32_t>( list.size() ) )
                     break;
-                const CaravanSource & source = sources[static_cast<size_t>( index )];
+                const CaravanSource & source = list[static_cast<size_t>( index )];
                 const engine4heroes::Point & at = placeOffsets[static_cast<size_t>( i )];
                 drawMoved( "location_1_name_background", at );
                 if ( const auto area = movedArea( "location_1_name", at ) )
-                    drawCentred( replaceAll( replaceAll( Town::stringsText( "caravan.location_title" ), "%name", source.name ), "%days", std::to_string( source.days ) + " " + Town::stringsText( source.days == 1 ? "caravan_view.day_subtext" : "caravan_view.days_subtext" ) ), *area,
+                    drawCentred( source.route != 0 ? replaceAll( Town::stringsText( "caravan.unreachable_location_title" ), "%name", source.name )
+                                                   : replaceAll( replaceAll( Town::stringsText( "caravan.location_title" ), "%name", source.name ), "%days", daysText( source.days ) ),
+                                 *area,
                                  engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
                 if ( const auto area = movedArea( "location_1_picture", at ) )
                     drawCentredSprite( source.picture, *area );
                 if ( const auto area = movedArea( "location_1_map", at ) )
                     drawCentredSprite( source.map, *area );
-                drawMoved( index == selected ? "location_1_frame_highlighted" : "location_1_frame", at );
+                drawMoved( index == selected[static_cast<size_t>( mode )] ? "location_1_frame_highlighted" : "location_1_frame", at );
             }
             drawScrollbar();
-            // The chosen dwelling: its creature in its ring, what it offers, Buy.
-            drawPiece( "buy_text_scroll" );
-            if ( const auto area = areaOf( "buy_text" ) )
-                drawCentred( buyText( chosen ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
-            if ( const auto area = areaOf( "buy_portrait" ) ) {
-                const Game::MessagePicture ring = creatureRingPicture( Town::creatureInfoById( chosen.creature ), {} );
-                const int32_t x = area->x + ( area->width - ring.width ) / 2;
-                const int32_t y = area->y + ( area->height - ring.height ) / 2;
-                for ( const auto & [image, place] : ring.layers )
-                    if ( image != nullptr )
-                        engine4heroes::Blit( *image, display, x + place.x, y + place.y );
+            if ( dwelling ) {
+                // The dwelling: its creature in its ring, what it offers, Buy. Beside the ring, on copies of the
+                // caption plates painted into the Background (88x34 at 350,70), what it has ready and how long its
+                // caravan takes (engine addition, user request 2026-10-03).
+                drawPiece( "buy_text_scroll" );
+                if ( const auto area = areaOf( "buy_text" ) )
+                    drawCentred( buyText( place ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                if ( const auto area = areaOf( "buy_portrait" ) ) {
+                    const Game::MessagePicture ring = creatureRingPicture( Town::creatureInfoById( place.creature ), {} );
+                    const int32_t x = area->x + ( area->width - ring.width ) / 2;
+                    const int32_t y = area->y + ( area->height - ring.height ) / 2;
+                    for ( const auto & [image, at] : ring.layers )
+                        if ( image != nullptr )
+                            engine4heroes::Blit( *image, display, x + at.x, y + at.y );
+                    if ( background != nullptr ) {
+                        const engine4heroes::Sprite & art = background->sprite;
+                        const int32_t plateY = area->y + ( area->height - 34 ) / 2;
+                        const std::array<std::pair<int32_t, std::string>, 2> plates{
+                            { { area->x - 8 - 88, "Ready: " + std::to_string( place.ready ) }, { area->x + area->width + 8, place.route == 2 ? std::string( "No route" ) : place.route == 1 ? std::string( "Blocked" ) : daysText( place.days ) } } };
+                        for ( const auto & [plateX, caption] : plates ) {
+                            engine4heroes::Blit( art, 350, 70, display, plateX, plateY, 88, 34 );
+                            drawCentred( caption, { plateX + 10, plateY + 6, 68, 22 }, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                        }
+                    }
+                }
+                display.render();
+                return;
+            }
+            // A town: the status, the origin's rows over the caravan's, the arrows, split and Transport.
+            drawPiece( "text scroll" );
+            if ( const auto area = areaOf( "text" ) )
+                drawCentred( statusText(), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            drawPiece( "garrison_text_background" );
+            if ( const auto area = areaOf( "garrison_text" ) )
+                drawCentred( Town::stringsText( "caravan.garrison_title" ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            drawPiece( twoRows ? "double_ring_background" : "single_ring_background" );
+            drawPiece( "caravan_ring_background" );
+            drawPiece( "caravan_text_background" );
+            if ( const auto area = areaOf( "caravan_text" ) )
+                drawCentred( Town::stringsText( "caravan.new_caravan_title" ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            // The gate army's row under the garrison's first (the garrison's rings overlap it from above).
+            for ( const int32_t row : { 1, 0, 2 } ) {
+                if ( !rowShown( row ) )
+                    continue;
+                const auto [style, origin] = rowLayout( row );
+                const std::array<engine4heroes::Rect, 7> portraits = drawRingRow( display, style, origin, true, pickedRow == row ? pickedSlot : -1 );
+                for ( size_t i = 0; i < portraits.size(); ++i )
+                    if ( !armyOf( row )[i].empty() )
+                        drawStack( display, armyOf( row )[i], portraits[i], &context.heroPortrait );
+            }
+            for ( const int32_t row : { 0, 1, 2 } )
+                if ( rowShown( row ) )
+                    drawState( arrowName( row ), arrowEnabled( row ), false );
+            drawState( "transport", creatureStacks( caravan ) > 0, false );
+            if ( const auto area = splitButton() ) {
+                const std::vector<Piece> & art = twoRows ? splitArt : splitSingleArt;
+                const Piece * look = findPiece( art, splitMode ? "pressed" : events.isMouseCursorPosInArea( *area ) ? "highlighted" : "released" );
+                if ( look == nullptr )
+                    look = findPiece( art, "released" );
+                if ( look != nullptr )
+                    engine4heroes::Blit( look->sprite, display, area->x + look->sprite.x(), area->y + look->sprite.y() );
             }
             display.render();
         };
         redraw();
         if ( savedObjectDialogPreview( display, under ) )
             return;
-        const auto buttonArea = [&view]( const Button & b ) {
-            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        // The slot under the pointer: (row, slot), or (-1, -1).
+        const auto slotUnder = [&]( const engine4heroes::Point & mouse ) -> std::pair<int32_t, int32_t> {
+            for ( const int32_t row : { 0, 1, 2 } ) {
+                if ( !rowShown( row ) )
+                    continue;
+                const std::array<engine4heroes::Rect, 7> portraits = portraitsOf( row );
+                for ( size_t i = 0; i < portraits.size(); ++i ) {
+                    const engine4heroes::Rect & r = portraits[i];
+                    if ( mouse.x >= r.x && mouse.x < r.x + r.width && mouse.y >= r.y && mouse.y < r.y + r.height )
+                        return { row, static_cast<int32_t>( i ) };
+                }
+            }
+            return { -1, -1 };
         };
         engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
         bool lastHeld = false;
         while ( events.HandleEvents( true, true ) ) {
-            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
-                break;
-            bool closed = false;
             bool changed = false;
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) ) {
+                if ( letGo( "caravan.cancel_without_sending_text" ) )
+                    break;
+                changed = true;
+            }
+            bool closed = false;
             for ( const Button & b : view.layout.buttons ) {
-                if ( b.name != "buy_button" ) {
-                    if ( clickSound( events, buttonArea( b ) ) )
-                        closed = true;
-                    continue;
-                }
-                const CaravanSource chosen = sources[static_cast<size_t>( selected )];
-                if ( chosen.ready <= 0 || context.materials == nullptr || !clickSound( events, buttonArea( b ) ) )
-                    continue;
-                const int32_t bought = showRecruitDialog( chosen.creature, chosen.ready, *context.materials );
-                if ( bought > 0 && context.sendCaravan ) {
-                    context.sendCaravan( static_cast<size_t>( selected ), bought );
-                    const std::string sent
-                        = Town::stringsText( chosen.days == 1 ? "caravan.dwelling_caravan_sent_1_day" : "caravan.dwelling_caravan_sent_multiple_days" );
-                    showInformationMessage( replaceAll( replaceAll( sent, "%destination", townName ), "%days", std::to_string( chosen.days ) ) );
-                    sources = context.caravanSources();
-                    if ( sources.empty() ) {
-                        closed = true;
-                        break;
+                if ( b.name == "buy_button" ) {
+                    if ( !dwellingChosen() )
+                        continue;
+                    const CaravanSource place = chosen();
+                    // FUN_0068C8D0 buys only over an open route (FUN_0068DEE0 answering 0).
+                    if ( place.ready <= 0 || place.route != 0 || context.materials == nullptr || !clickSound( events, buttonArea( b ) ) )
+                        continue;
+                    // FUN_0068C8D0: bought, the caravan leaves at once (caravan.dwelling_caravan_sent_*).
+                    const int32_t bought = showRecruitDialog( place.creature, place.ready, *context.materials );
+                    if ( bought > 0 && context.sendCaravan ) {
+                        context.sendCaravan( static_cast<size_t>( selected[0] ), bought );
+                        const std::string sent = Town::stringsText( place.days == 1 ? "caravan.dwelling_caravan_sent_1_day" : "caravan.dwelling_caravan_sent_multiple_days" );
+                        showInformationMessage( replaceAll( replaceAll( sent, "%destination", townName ), "%days", std::to_string( place.days ) ) );
+                        lists[0] = context.caravanSources();
+                        selected[0] = std::min( selected[0], static_cast<int32_t>( lists[0].size() ) - 1 );
                     }
-                    selected = std::min( selected, static_cast<int32_t>( sources.size() ) - 1 );
+                    changed = true;
+                    continue;
                 }
+                if ( !clickSound( events, buttonArea( b ) ) )
+                    continue;
+                if ( b.name == "ok_button" ) {
+                    send();
+                    closed = true;
+                }
+                else if ( letGo( "caravan.cancel_without_sending_text" ) )
+                    closed = true;
                 changed = true;
             }
             if ( closed )
                 break;
+            // The toggles: To_Town shows list 0, From_Town list 1 - with a list to show.
+            for ( const auto & [name, list] : { std::pair<const char *, int32_t>{ "to_town", 0 }, { "from_town", 1 } } )
+                if ( mode != list && !lists[static_cast<size_t>( list )].empty() && clickSound( events, stateArea( name ) ) && letGo( "caravan.change_without_sending_text" ) ) {
+                    mode = list;
+                    loadRows();
+                    changed = true;
+                }
+            // A place picked.
+            const std::vector<CaravanSource> & list = lists[static_cast<size_t>( mode )];
             for ( int32_t i = 0; i < visible; ++i ) {
-                const int32_t index = offset + i;
-                if ( index >= static_cast<int32_t>( sources.size() ) )
+                const int32_t index = currentOffset() + i;
+                if ( index >= static_cast<int32_t>( list.size() ) )
                     break;
                 const auto place = movedArea( "location_1", placeOffsets[static_cast<size_t>( i )] );
-                if ( place && index != selected && events.MouseClickLeft( *place ) ) {
-                    selected = index;
+                if ( place && index != selected[static_cast<size_t>( mode )] && events.MouseClickLeft( *place ) && letGo( "caravan.change_without_sending_text" ) ) {
+                    selected[static_cast<size_t>( mode )] = index;
+                    loadRows();
                     changed = true;
                 }
             }
-            if ( listArea && events.isMouseWheelUpInArea( *listArea ) && offset > 0 ) {
-                --offset;
+            if ( !dwellingChosen() ) {
+                // The arrows, Transport and split.
+                for ( const int32_t row : { 0, 1, 2 } )
+                    if ( rowShown( row ) && arrowEnabled( row ) && clickSound( events, stateArea( arrowName( row ) ) ) ) {
+                        const int32_t slot = pickedRow == row ? pickedSlot : -1;
+                        if ( row == 2 )
+                            moveBack( slot );
+                        else
+                            moveStacks( row, slot, 2 );
+                        pickedRow = pickedSlot = -1;
+                        changed = true;
+                    }
+                if ( creatureStacks( caravan ) > 0 && clickSound( events, stateArea( "transport" ) ) ) {
+                    send();
+                    changed = true;
+                }
+                if ( const auto area = splitButton(); area && clickSound( events, *area ) ) {
+                    splitMode = !splitMode;
+                    changed = true;
+                }
+                // A click on a stack picks it; with one picked, a click on another slot moves it there (onto the
+                // same creature it joins, onto another stack the two swap) - in split mode only part of it.
+                const engine4heroes::Point mouse = events.getMouseCursorPos();
+                const auto [row, slot] = slotUnder( mouse );
+                if ( row >= 0 && events.MouseClickLeft() ) {
+                    TownArmy & to = armyOf( row );
+                    if ( pickedRow < 0 || ( pickedRow == row && pickedSlot == slot ) ) {
+                        const bool pickable = !to[static_cast<size_t>( slot )].empty() && pickedRow < 0;
+                        pickedRow = pickable ? row : -1;
+                        pickedSlot = pickable ? slot : -1;
+                    }
+                    else {
+                        TownArmy & from = armyOf( pickedRow );
+                        TownArmySlot & stack = from[static_cast<size_t>( pickedSlot )];
+                        TownArmySlot & there = to[static_cast<size_t>( slot )];
+                        if ( !stack.empty() ) {
+                            if ( splitMode && !stack.hero && stack.count > 1 && accepts( there, stack ) ) {
+                                const Town::CreatureInfo * creature = Town::creatureInfoById( stack.creature );
+                                const int32_t total = stack.count + ( there.empty() ? 0 : there.count );
+                                const int32_t dest = Game::showSplitDialog( "Split " + ( creature != nullptr ? creature->plural : std::string( "creatures" ) ),
+                                                                            creaturePicture( creature, true ), stack.count, there.empty() ? 0 : there.count, mouse.x, mouse.y, {},
+                                                                            Game::creaturePreviewPainter( stack.creature ) );
+                                if ( dest > 0 && !( mustKeep( pickedRow ) && dest >= total && stackCount( from ) <= 1 ) ) {
+                                    const int32_t creatureId = stack.creature;
+                                    there = { false, creatureId, dest, -1, there.empty() ? std::vector<std::string>{} : there.artifacts };
+                                    stack.count = total - dest;
+                                    if ( stack.count <= 0 )
+                                        stack = {};
+                                }
+                            }
+                            else
+                                dropStack( from, static_cast<size_t>( pickedSlot ), to, static_cast<size_t>( slot ), &from == &to, mustKeep( pickedRow ) );
+                        }
+                        pickedRow = pickedSlot = -1;
+                    }
+                    changed = true;
+                }
+            }
+            if ( listArea && events.isMouseWheelUpInArea( *listArea ) && currentOffset() > 0 ) {
+                --currentOffset();
                 changed = true;
             }
-            else if ( listArea && events.isMouseWheelDownInArea( *listArea ) && offset < maximumOffset() ) {
-                ++offset;
+            else if ( listArea && events.isMouseWheelDownInArea( *listArea ) && currentOffset() < maximumOffset() ) {
+                ++currentOffset();
                 changed = true;
             }
             // The scrollbar: the arrows a row at a time, the track a page (4 rows), the thumb dragged.
             if ( scrollable && maximumOffset() > 0 ) {
                 const engine4heroes::Point mouse = events.getMouseCursorPos();
                 const engine4heroes::Rect trackArea{ scrollX, trackTop, upArea.width, trackBottom - trackTop };
-                const int32_t before = offset;
+                const int32_t before = currentOffset();
                 if ( clickSound( events, upArea ) )
-                    offset = std::max( 0, offset - 1 );
+                    currentOffset() = std::max( 0, currentOffset() - 1 );
                 else if ( clickSound( events, downArea ) )
-                    offset = std::min( maximumOffset(), offset + 1 );
+                    currentOffset() = std::min( maximumOffset(), currentOffset() + 1 );
                 else if ( events.isMouseLeftButtonPressedInArea( trackArea ) ) {
                     const int32_t top = thumbY();
                     if ( mouse.y >= top && mouse.y < top + thumb->sprite.height() )
                         scrollDragging = true;
                     else if ( !scrollDragging && events.MouseClickLeft( trackArea ) )
-                        offset = std::clamp( offset + ( mouse.y < top ? -visible : visible ), 0, maximumOffset() );
+                        currentOffset() = std::clamp( currentOffset() + ( mouse.y < top ? -visible : visible ), 0, maximumOffset() );
                 }
                 if ( scrollDragging ) {
                     if ( !events.isMouseLeftButtonPressed() )
                         scrollDragging = false;
                     else if ( thumbTravel > 0 )
-                        offset = std::clamp( ( ( mouse.y - trackTop - thumb->sprite.height() / 2 ) * maximumOffset() + thumbTravel / 2 ) / thumbTravel, 0, maximumOffset() );
+                        currentOffset() = std::clamp( ( ( mouse.y - trackTop - thumb->sprite.height() / 2 ) * maximumOffset() + thumbTravel / 2 ) / thumbTravel, 0, maximumOffset() );
                 }
-                changed = changed || offset != before;
+                changed = changed || currentOffset() != before;
             }
             engine4heroes::Rect hover{ -1, -1, 0, 0 };
             for ( const Button & b : view.layout.buttons )
                 if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
                     hover = buttonArea( b );
-            for ( const engine4heroes::Rect & arrow : { upArea, downArea } )
-                if ( events.isMouseCursorPosInArea( arrow ) )
-                    hover = arrow;
+            std::vector<engine4heroes::Rect> hot{ upArea, downArea, stateArea( "from_town" ), stateArea( "to_town" ), stateArea( "transport" ) };
+            for ( const int32_t row : { 0, 1, 2 } )
+                hot.push_back( stateArea( arrowName( row ) ) );
+            if ( const auto area = splitButton() )
+                hot.push_back( *area );
+            for ( const engine4heroes::Rect & area : hot )
+                if ( events.isMouseCursorPosInArea( area ) )
+                    hover = area;
             const bool held = events.isMouseLeftButtonPressedInArea( hover );
             if ( changed || !( hover == lastHover ) || held != lastHeld ) {
                 lastHover = hover;
@@ -3834,17 +4154,18 @@ namespace Game
     // "Arrived" when camped), the creatures on Rings_Background with their counts on Number_background, and
     // on location_scroll caravan_view.location_self "From %origin To %destination" for the viewer's own,
     // else location_other "To %destination". The scrollbar (vertical_scroll) and Close.
-    int32_t showCaravanView( const std::string & title, const std::string & emptyText, const std::vector<CaravanEntry> & caravans, const bool pick )
+    void showCaravanView( const std::string & title, const std::string & emptyText, const std::vector<CaravanEntry> & caravans,
+                          const std::function<const engine4heroes::Sprite *( int32_t )> & heroPortrait )
     {
         if ( caravans.empty() ) {
             showInformationMessage( emptyText );
-            return -1;
+            return;
         }
         auto & display = engine4heroes::Display::instance();
         auto & events = LocalEvent::Get();
         DialogView view;
         if ( !prepareDialog( view, "", "caravan_view", display.width(), display.height() ) )
-            return -1;
+            return;
         const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
             const Piece * piece = findPiece( view.layout.pieces, name );
             if ( piece == nullptr || piece->sprite.empty() )
@@ -3869,31 +4190,6 @@ namespace Game
         view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
                                view.layout.art.end() );
         view.layout.buttons.clear();
-        // Pick mode is narrower (user request, 2026-10-03): the background loses the empty strip x 585-745
-        // at the right of the rows (their right ends and the frame kept), the title and location scrolls move
-        // to the shortened rows' middle, and Close goes to the foot of the left column (under the scrollbar).
-        constexpr int32_t cutFrom = 585;
-        constexpr int32_t cutWidth = 160;
-        if ( pick ) {
-            for ( Piece & piece : view.layout.pieces ) {
-                if ( piece.name == "background" && piece.sprite.width() > cutFrom + cutWidth ) {
-                    const engine4heroes::Sprite & wide = piece.sprite;
-                    engine4heroes::Image narrow( wide.width() - cutWidth, wide.height() );
-                    narrow.reset();
-                    engine4heroes::Copy( wide, 0, 0, narrow, 0, 0, cutFrom, wide.height() );
-                    engine4heroes::Copy( wide, cutFrom + cutWidth, 0, narrow, cutFrom, 0, wide.width() - cutFrom - cutWidth, wide.height() );
-                    piece.sprite = engine4heroes::Sprite( std::move( narrow ), wide.x(), wide.y() );
-                }
-                else if ( piece.name == "title scroll" || piece.name == "title" || piece.name == "location_scroll" || piece.name == "location" ) {
-                    // The rows run x 118-765, 118-605 after the cut: centred on their middle (the title scroll's
-                    // middle is 400, the location scroll's 415).
-                    const int32_t rowsMiddle = ( 118 + 765 - cutWidth ) / 2;
-                    const int32_t shift = rowsMiddle - ( piece.name.rfind( "location", 0 ) == 0 ? 415 : 400 );
-                    piece.sprite = engine4heroes::Sprite( engine4heroes::Image( piece.sprite ), piece.sprite.x() + shift, piece.sprite.y() );
-                }
-            }
-            view.offsetX += cutWidth / 2;
-        }
         const Piece * first = findPiece( view.layout.pieces, "caravan_1" );
         std::vector<engine4heroes::Point> placeOffsets;
         for ( int32_t i = 1; i <= 3 && first != nullptr; ++i )
@@ -3918,8 +4214,6 @@ namespace Game
         static const std::vector<Piece> closeArt = loadPieces( "layers.button.ok.h4d" );
         static const RingArt iconRings{ loadPieces( "layers.icons.creature_rings.h4d" ) };
         std::optional<engine4heroes::Rect> closeArea = areaOf( "close_button" );
-        if ( pick && closeArea ) // the left column (x 45-110) under the scrollbar, level with the original
-            closeArea = engine4heroes::Rect{ view.offsetX + 45 + ( 65 - closeArea->width ) / 2, closeArea->y - 14, closeArea->width, closeArea->height };
         // The scrollbar (as Create Caravan's): Up / Down Pressed while held, the track, the thumb.
         static const std::vector<Piece> scrollArt = loadPieces( "layers.control.vertical_scroll.h4d" );
         const Piece * upReleased = findPiece( scrollArt, "up_released" );
@@ -3942,42 +4236,6 @@ namespace Game
         bool scrollDragging = false;
         const int32_t maximumOffset = std::max( 0, static_cast<int32_t>( caravans.size() ) - visible );
         const auto thumbY = [&]() { return trackTop + ( maximumOffset > 0 ? offset * thumbTravel / maximumOffset : 0 ); };
-        // Pick mode (Redirect, TOWN_UI_PLAN.md B10f; user design 2026-10-03): one ring with the caravan's creature
-        // instead of the row of seven, and beside it Create Caravan's Move_To_Caravan_Single arrow (released /
-        // highlighted / pressed) turned to point right; its click picks the caravan.
-        static const std::array<engine4heroes::Sprite, 3> pickArrow = []() {
-            const std::vector<Piece> create = loadPieces( "layers.dialog.caravan_create.h4d" );
-            std::array<engine4heroes::Sprite, 3> turned;
-            const std::array<const char *, 3> looks{ "move_to_caravan_single_released", "move_to_caravan_single_highlighted", "move_to_caravan_single_pressed" };
-            for ( size_t i = 0; i < looks.size(); ++i ) {
-                const Piece * piece = findPiece( create, looks[i] );
-                if ( piece == nullptr || piece->sprite.empty() )
-                    continue;
-                // A quarter turn anticlockwise: down becomes right.
-                const engine4heroes::Sprite & source = piece->sprite;
-                engine4heroes::Image image( source.height(), source.width() );
-                const uint32_t * from = source.image();
-                uint32_t * to = image.image();
-                for ( int32_t y = 0; y < source.height(); ++y )
-                    for ( int32_t x = 0; x < source.width(); ++x )
-                        to[( source.width() - 1 - x ) * image.width() + y] = from[y * source.width() + x];
-                turned[i] = engine4heroes::Sprite( std::move( image ) );
-            }
-            return turned;
-        }();
-        const auto ringPlace = [&]( const engine4heroes::Point & at ) -> std::optional<engine4heroes::Rect> {
-            const auto rings = movedArea( "caravan_rings", at );
-            if ( !rings )
-                return std::nullopt;
-            return drawRingRow( display, 0, { rings->x, rings->y }, false, -1, nullptr, &iconRings )[0];
-        };
-        const auto arrowArea = [&]( const int32_t row ) -> engine4heroes::Rect {
-            const auto place = row < visible ? ringPlace( placeOffsets[static_cast<size_t>( row )] ) : std::nullopt;
-            if ( !pick || !place || pickArrow[0].empty() )
-                return { -1, -1, 0, 0 };
-            return { place->x + place->width + 40, place->y + ( place->height - pickArrow[0].height() ) / 2, pickArrow[0].width(), pickArrow[0].height() };
-        };
-        int32_t picked = -1;
 
         engine4heroes::Image under;
         engine4heroes::Copy( display, under );
@@ -3992,10 +4250,8 @@ namespace Game
                     break;
                 const CaravanEntry & caravan = caravans[static_cast<size_t>( index )];
                 const engine4heroes::Point & at = placeOffsets[static_cast<size_t>( i )];
-                if ( !pick ) {
-                    drawMoved( "rings_background", at );
-                    drawMoved( "number_background", at );
-                }
+                drawMoved( "rings_background", at );
+                drawMoved( "number_background", at );
                 drawMoved( "location_scroll", at );
                 // The owner's flag.
                 if ( const auto area = movedArea( "flag_1", at ) )
@@ -4036,33 +4292,29 @@ namespace Game
                     }
                 }
                 // The creatures: a row of seven rings at Caravan_rings (layers.icons.creature_rings, left /
-                // middle x5 / right - the original's creature-array window), the creature in the first
-                // and its count at that ring's number_text, under it.
+                // middle x5 / right - the original's creature-array window), the stacks in them from the
+                // first, each count at its ring's number_text, under it.
                 if ( const auto rings = movedArea( "caravan_rings", at ) ) {
-                    // Pick mode: only the first ring, closed - the row's Right piece (its right rim) under its Left
-                    // piece, both where the row would put the first ring - so the day scroll still ends under it.
-                    const std::array<engine4heroes::Rect, 7> places = drawRingRow( display, 0, { rings->x, rings->y }, !pick, -1, nullptr, &iconRings );
-                    if ( pick ) {
-                        const Piece * left = iconRings.find( "left" );
-                        const Piece * right = iconRings.find( "right" );
-                        if ( left != nullptr && right != nullptr ) {
-                            engine4heroes::Blit( right->sprite, display, rings->x + right->sprite.x() - left->sprite.x(), rings->y );
-                            engine4heroes::Blit( left->sprite, display, rings->x, rings->y );
-                        }
-                        const engine4heroes::Rect arrow = arrowArea( i );
-                        const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( arrow );
-                        const engine4heroes::Sprite & look = pickArrow[pressed && !pickArrow[2].empty() ? 2 : events.isMouseCursorPosInArea( arrow ) && !pickArrow[1].empty() ? 1 : 0];
-                        engine4heroes::Blit( look, display, arrow.x + ( arrow.width - look.width() ) / 2, arrow.y + ( arrow.height - look.height() ) / 2 );
-                    }
-                    if ( const engine4heroes::Sprite * face = creaturePicture( Town::creatureInfoById( caravan.creature ), false ) )
-                        engine4heroes::Blit( *face, display, places[0].x + ( places[0].width - face->width() ) / 2, places[0].y + ( places[0].height - face->height() ) / 2 );
+                    const std::array<engine4heroes::Rect, 7> places = drawRingRow( display, 0, { rings->x, rings->y }, true, -1, nullptr, &iconRings );
+                    // Each stack in its ring.
                     const Piece * marker = iconRings.find( "portrait" );
                     const Piece * numberText = iconRings.find( "number_text" );
-                    if ( marker != nullptr && numberText != nullptr )
-                        drawCentred( std::to_string( caravan.count ),
-                                     { places[0].x + numberText->sprite.x() - marker->sprite.x(), places[0].y + numberText->sprite.y() - marker->sprite.y(),
-                                       numberText->sprite.width(), numberText->sprite.height() },
-                                     engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+                    size_t ring = 0;
+                    for ( const auto & [creature, count] : caravan.troops ) {
+                        const bool hero = creature == H4Map::PlacedObject::TOWN_GARRISON_HERO && count >= 0;
+                        if ( ( !hero && ( creature < 0 || count <= 0 ) ) || ring >= places.size() )
+                            continue;
+                        const engine4heroes::Rect & place = places[ring++];
+                        // A hero riding along (B11e): its portrait, no count.
+                        const engine4heroes::Sprite * face = hero ? ( heroPortrait ? heroPortrait( count ) : nullptr ) : creaturePicture( Town::creatureInfoById( creature ), false );
+                        if ( face != nullptr )
+                            engine4heroes::Blit( *face, display, place.x + ( place.width - face->width() ) / 2, place.y + ( place.height - face->height() ) / 2 );
+                        if ( !hero && marker != nullptr && numberText != nullptr )
+                            drawCentred( std::to_string( count ),
+                                         { place.x + numberText->sprite.x() - marker->sprite.x(), place.y + numberText->sprite.y() - marker->sprite.y(),
+                                           numberText->sprite.width(), numberText->sprite.height() },
+                                         engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+                    }
                 }
                 // Where it goes.
                 if ( const auto area = movedArea( "location", at ) ) {
@@ -4094,18 +4346,13 @@ namespace Game
         };
         redraw();
         if ( savedObjectDialogPreview( display, under ) )
-            return -1;
+            return;
         engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
         bool lastHeld = false;
         while ( events.HandleEvents( true, true ) ) {
             if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) || events.MouseClickRight() )
                 break;
             if ( closeArea && clickSound( events, *closeArea ) )
-                break;
-            for ( int32_t i = 0; pick && i < visible && offset + i < static_cast<int32_t>( caravans.size() ); ++i )
-                if ( clickSound( events, arrowArea( i ) ) )
-                    picked = offset + i;
-            if ( picked >= 0 )
                 break;
             bool changed = false;
             const int32_t before = offset;
@@ -4139,9 +4386,6 @@ namespace Game
             for ( const std::optional<engine4heroes::Rect> & area : { closeArea, std::optional<engine4heroes::Rect>( upArea ), std::optional<engine4heroes::Rect>( downArea ) } )
                 if ( area && events.isMouseCursorPosInArea( *area ) )
                     hover = *area;
-            for ( int32_t i = 0; pick && i < visible; ++i )
-                if ( events.isMouseCursorPosInArea( arrowArea( i ) ) )
-                    hover = arrowArea( i );
             const bool held = events.isMouseLeftButtonPressedInArea( hover );
             if ( changed || !( hover == lastHover ) || held != lastHeld ) {
                 lastHover = hover;
@@ -4151,7 +4395,299 @@ namespace Game
         }
         engine4heroes::Copy( under, display );
         display.render();
-        return picked;
+    }
+
+    // Manage Arrivals (heroes4.exe t_dialog_caravan_arrivals, ctor FUN_00682B80(window, town, player), run
+    // FUN_00682E10(visiting army); layers.dialog.caravan_arrival; TOWN_SCREEN.md 9, TOWN_UI_PLAN.md B11c): with no
+    // caravan camped outside the town, caravan_arrivals.no_arrivals in the message box. Else the title and
+    // caravan_arrivals.text, three camped caravans a page at Caravan_1..3 (Caravan_1's pieces moved) - each its
+    // stacks in a ring row on Caravan_Background, Move_Caravan_To_Garrison at the left and, with room for an army
+    // at the gate, Move_Caravan_To_Visiting at the right - the scrollbar past three, the town's rows under them
+    // (the garrison, over the army at the gate when there is one) and OK. A move puts every stack of the caravan
+    // into the row - onto the same creature, else an empty slot - or none of them: caravan.merge_failure.
+    // 🟡 Engine: no dragging between the rows; all or none per caravan (the original's merge rule is not traced).
+    void showCaravanArrivals( const std::string & faction, const std::string & townName, const TownContext & context )
+    {
+        const auto replaceAll = []( std::string text, const std::string & token, const std::string & value ) {
+            for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
+                text.replace( at, token.size(), value );
+            return text;
+        };
+        std::vector<CaravanEntry> caravans = context.campedCaravans ? context.campedCaravans() : std::vector<CaravanEntry>{};
+        if ( caravans.empty() || context.town == nullptr ) {
+            showInformationMessage( replaceAll( Town::stringsText( "caravan_arrivals.no_arrivals" ), "%town", townName ) );
+            return;
+        }
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        DialogView view;
+        if ( !prepareDialog( view, faction, "caravan_arrival", display.width(), display.height() ) )
+            return;
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        const auto drawPiece = [&]( const std::string & name, const engine4heroes::Point & at = { 0, 0 } ) {
+            if ( const Piece * piece = findPiece( view.layout.pieces, name ) )
+                engine4heroes::Blit( piece->sprite, display, piece->sprite.x() + view.offsetX + at.x, piece->sprite.y() + view.offsetY + at.y );
+        };
+        // Drawn here (per caravan, by the rows shown) or not at all (the markers).
+        const auto own = []( const std::string & name ) {
+            static const std::array<const char *, 9> prefixes{ "caravan", "double", "single", "move_", "ok_button", "scrollbar", "text", "title", "garrison" };
+            for ( const char * prefix : prefixes )
+                if ( name.rfind( prefix, 0 ) == 0 && name != "title scroll" && name != "text scroll" )
+                    return true;
+            return false;
+        };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
+                               view.layout.art.end() );
+        view.layout.buttons.erase( std::remove_if( view.layout.buttons.begin(), view.layout.buttons.end(), []( const Button & b ) { return b.name != "ok_button"; } ),
+                                   view.layout.buttons.end() );
+        // OK is the layout's OK_Button, drawn from layers.button.ok.
+        static const std::vector<Piece> okArt = loadPieces( "layers.button.ok.h4d" );
+        static const std::vector<Piece> toGarrisonArt = loadPieces( "layers.button.move_caravan_to_garrison.h4d" );
+        static const std::vector<Piece> toVisitingArt = loadPieces( "layers.button.move_caravan_to_visiting.h4d" );
+        const std::optional<engine4heroes::Rect> okArea = areaOf( "ok_button" );
+        const auto drawArtButton = [&]( const std::vector<Piece> & art, const engine4heroes::Rect & area ) {
+            const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( area );
+            const Piece * look = findPiece( art, pressed ? "pressed" : events.isMouseCursorPosInArea( area ) ? "highlighted" : "released" );
+            if ( look == nullptr )
+                look = findPiece( art, "released" );
+            if ( look != nullptr )
+                engine4heroes::Blit( look->sprite, display, area.x + ( area.width - look->sprite.width() ) / 2, area.y + ( area.height - look->sprite.height() ) / 2 );
+        };
+        // Caravan_N places, as offsets from Caravan_1.
+        const Piece * first = findPiece( view.layout.pieces, "caravan_1" );
+        std::vector<engine4heroes::Point> placeOffsets;
+        for ( int32_t i = 1; i <= 3 && first != nullptr; ++i )
+            if ( const Piece * place = findPiece( view.layout.pieces, "caravan_" + std::to_string( i ) ) )
+                placeOffsets.push_back( { place->sprite.x() - first->sprite.x(), place->sprite.y() - first->sprite.y() } );
+        const int32_t visible = static_cast<int32_t>( placeOffsets.size() );
+        const auto movedArea = [&]( const std::string & name, const engine4heroes::Point & at ) -> std::optional<engine4heroes::Rect> {
+            auto area = areaOf( name );
+            if ( area ) {
+                area->x += at.x;
+                area->y += at.y;
+            }
+            return area;
+        };
+        const bool gateRoom = context.visitors != nullptr && context.visitorsOwned;
+        const auto twoRows = [&]() { return context.visitors != nullptr && stackCount( *context.visitors ) > 0; };
+        const auto troopsOf = []( const CaravanEntry & caravan ) {
+            TownArmy army{};
+            size_t slot = 0;
+            for ( const auto & [creature, count] : caravan.troops ) {
+                if ( slot >= army.size() )
+                    break;
+                if ( creature == H4Map::PlacedObject::TOWN_GARRISON_HERO && count >= 0 ) // a hero riding along (B11e)
+                    army[slot++] = { true, -1, 0, count };
+                else if ( creature >= 0 && count > 0 )
+                    army[slot++] = { false, creature, count, -1 };
+            }
+            return army;
+        };
+        // Every stack of `troops` into `row` - onto the same creature, else an empty slot - or none.
+        const auto mergeAll = []( TownArmy & row, const TownArmy & troops ) {
+            TownArmy trial = row;
+            for ( TownArmySlot stack : troops ) {
+                if ( stack.empty() )
+                    continue;
+                size_t place = trial.size();
+                for ( size_t j = 0; j < trial.size() && place == trial.size(); ++j )
+                    if ( !trial[j].empty() && accepts( trial[j], stack ) )
+                        place = j;
+                for ( size_t j = 0; j < trial.size() && place == trial.size(); ++j )
+                    if ( trial[j].empty() )
+                        place = j;
+                if ( place == trial.size() )
+                    return false;
+                putInto( trial[place], stack );
+            }
+            row = trial;
+            return true;
+        };
+        // The town's rows: the garrison (style 1) over the gate army (style 2) at Double Rings, or the garrison
+        // alone (style 0) on Single_Garrison_Background.
+        const RingArt & ringArt = townRingArt();
+        const Piece * topPiece = ringArt.find( "top_left" );
+        const int32_t topHeight = topPiece != nullptr ? topPiece->sprite.height() : 72;
+        const auto townRow = [&]( const int32_t row ) -> std::pair<int32_t, engine4heroes::Point> {
+            if ( twoRows() ) {
+                const auto box = areaOf( "double rings" );
+                const engine4heroes::Point top = box ? engine4heroes::Point{ box->x, box->y } : engine4heroes::Point{ -1000, -1000 };
+                return row == 0 ? std::pair<int32_t, engine4heroes::Point>{ 1, top } : std::pair<int32_t, engine4heroes::Point>{ 2, { top.x, top.y + topHeight } };
+            }
+            const auto box = areaOf( "single_garrison_background" );
+            const auto rings = areaOf( "double rings" );
+            return { 0, box ? engine4heroes::Point{ rings ? rings->x : box->x, box->y } : engine4heroes::Point{ -1000, -1000 } };
+        };
+        // The scrollbar (vertical_scroll), only with more than three caravans.
+        static const std::vector<Piece> scrollArt = loadPieces( "layers.control.vertical_scroll.h4d" );
+        const Piece * upReleased = findPiece( scrollArt, "up_released" );
+        const Piece * upPressed = findPiece( scrollArt, "up_pressed" );
+        const Piece * downReleased = findPiece( scrollArt, "down_released" );
+        const Piece * downPressed = findPiece( scrollArt, "down_pressed" );
+        const Piece * track = findPiece( scrollArt, "background" );
+        const Piece * thumb = findPiece( scrollArt, "thumb" );
+        const std::optional<engine4heroes::Rect> scrollBox = areaOf( "scrollbar" );
+        const bool scrollable = scrollBox && upReleased != nullptr && downReleased != nullptr && track != nullptr && thumb != nullptr;
+        const int32_t scrollX = scrollable ? scrollBox->x + ( scrollBox->width - upReleased->sprite.width() ) / 2 : 0;
+        const engine4heroes::Rect upArea = scrollable ? engine4heroes::Rect{ scrollX, scrollBox->y, upReleased->sprite.width(), upReleased->sprite.height() } : engine4heroes::Rect{ -1, -1, 0, 0 };
+        const engine4heroes::Rect downArea = scrollable ? engine4heroes::Rect{ scrollX, scrollBox->y + scrollBox->height - downReleased->sprite.height(), downReleased->sprite.width(),
+                                                                                downReleased->sprite.height() }
+                                                        : engine4heroes::Rect{ -1, -1, 0, 0 };
+        const int32_t trackTop = upArea.y + upArea.height;
+        const int32_t trackBottom = downArea.y;
+        const int32_t thumbTravel = scrollable ? std::max( 0, trackBottom - trackTop - thumb->sprite.height() ) : 0;
+        int32_t offset = 0;
+        const auto maximumOffset = [&]() { return std::max( 0, static_cast<int32_t>( caravans.size() ) - visible ); };
+        const auto thumbY = [&]() { return trackTop + ( maximumOffset() > 0 ? offset * thumbTravel / maximumOffset() : 0 ); };
+        const auto buttonFor = [&]( const std::string & name, const engine4heroes::Point & at ) { return movedArea( name, at ).value_or( engine4heroes::Rect{ -1, -1, 0, 0 } ); };
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events, "ok_button" );
+            if ( const auto area = areaOf( "title" ) )
+                drawCentred( Town::stringsText( "caravan_arrivals.title" ), *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "text" ) )
+                drawCentred( replaceAll( Town::stringsText( "caravan_arrivals.text" ), "%town", townName ), *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY,
+                             display );
+            for ( int32_t i = 0; i < visible; ++i ) {
+                const int32_t index = offset + i;
+                if ( index >= static_cast<int32_t>( caravans.size() ) )
+                    break;
+                const engine4heroes::Point & at = placeOffsets[static_cast<size_t>( i )];
+                drawPiece( "caravan_background", at );
+                if ( const auto rings = movedArea( "single rings", at ) ) {
+                    const std::array<engine4heroes::Rect, 7> portraits = drawRingRow( display, 0, { rings->x, rings->y }, true );
+                    const TownArmy troops = troopsOf( caravans[static_cast<size_t>( index )] );
+                    for ( size_t s = 0; s < portraits.size(); ++s )
+                        if ( !troops[s].empty() )
+                            drawStack( display, troops[s], portraits[s], &context.heroPortrait );
+                }
+                drawArtButton( toGarrisonArt, buttonFor( "move_caravan_to_garrison_button", at ) );
+                if ( gateRoom )
+                    drawArtButton( toVisitingArt, buttonFor( "move_caravan_to_visiting_button", at ) );
+            }
+            if ( scrollable && maximumOffset() > 0 ) {
+                for ( int32_t y = trackTop; y < trackBottom; y += track->sprite.height() )
+                    engine4heroes::Blit( track->sprite, 0, 0, display, scrollX, y, track->sprite.width(), std::min( track->sprite.height(), trackBottom - y ) );
+                const bool upHeld = events.isMouseLeftButtonPressedAndHeldInArea( upArea ) && offset > 0;
+                const bool downHeld = events.isMouseLeftButtonPressedAndHeldInArea( downArea ) && offset < maximumOffset();
+                engine4heroes::Blit( ( upHeld && upPressed != nullptr ? upPressed : upReleased )->sprite, display, upArea.x, upArea.y );
+                engine4heroes::Blit( ( downHeld && downPressed != nullptr ? downPressed : downReleased )->sprite, display, downArea.x, downArea.y );
+                engine4heroes::Blit( thumb->sprite, display, scrollX + thumb->sprite.x(), thumbY() );
+            }
+            // The town's rows: the gate army's first, the garrison's rings overlap it from above.
+            drawPiece( twoRows() ? "double_garrison_background" : "single_garrison_background" );
+            const TownArmy garrison = garrisonArmy( *context.town );
+            for ( const int32_t row : { 1, 0 } ) {
+                if ( row == 1 && !twoRows() )
+                    continue;
+                const auto [style, origin] = townRow( row );
+                const std::array<engine4heroes::Rect, 7> portraits = drawRingRow( display, style, origin, true );
+                const TownArmy & army = row == 0 ? garrison : *context.visitors;
+                for ( size_t s = 0; s < portraits.size(); ++s )
+                    if ( !army[s].empty() )
+                        drawStack( display, army[s], portraits[s], &context.heroPortrait );
+            }
+            if ( okArea )
+                drawArtButton( okArt, *okArea );
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        bool scrollDragging = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) )
+                break;
+            if ( okArea && clickSound( events, *okArea ) )
+                break;
+            bool changed = false;
+            for ( int32_t i = 0; i < visible; ++i ) {
+                const int32_t index = offset + i;
+                if ( index >= static_cast<int32_t>( caravans.size() ) )
+                    break;
+                const engine4heroes::Point & at = placeOffsets[static_cast<size_t>( i )];
+                const bool toGarrison = clickSound( events, buttonFor( "move_caravan_to_garrison_button", at ) );
+                const bool toGate = !toGarrison && gateRoom && clickSound( events, buttonFor( "move_caravan_to_visiting_button", at ) );
+                if ( !toGarrison && !toGate )
+                    continue;
+                const TownArmy troops = troopsOf( caravans[static_cast<size_t>( index )] );
+                bool moved = false;
+                if ( toGarrison ) {
+                    TownArmy garrison = garrisonArmy( *context.town );
+                    moved = mergeAll( garrison, troops );
+                    if ( moved )
+                        storeGarrison( *context.town, garrison );
+                }
+                else
+                    moved = mergeAll( *context.visitors, troops );
+                if ( !moved ) {
+                    showInformationMessage( Town::stringsText( "caravan.merge_failure" ) );
+                }
+                else {
+                    if ( context.clearCampedCaravan )
+                        context.clearCampedCaravan( static_cast<size_t>( index ) );
+                    caravans = context.campedCaravans();
+                    offset = std::min( offset, maximumOffset() );
+                }
+                changed = true;
+                break;
+            }
+            const int32_t before = offset;
+            if ( events.isMouseWheelUp() && offset > 0 )
+                --offset;
+            else if ( events.isMouseWheelDown() && offset < maximumOffset() )
+                ++offset;
+            if ( scrollable && maximumOffset() > 0 ) {
+                const engine4heroes::Point mouse = events.getMouseCursorPos();
+                const engine4heroes::Rect trackArea{ scrollX, trackTop, upArea.width, trackBottom - trackTop };
+                if ( clickSound( events, upArea ) )
+                    offset = std::max( 0, offset - 1 );
+                else if ( clickSound( events, downArea ) )
+                    offset = std::min( maximumOffset(), offset + 1 );
+                else if ( events.isMouseLeftButtonPressedInArea( trackArea ) ) {
+                    const int32_t top = thumbY();
+                    if ( mouse.y >= top && mouse.y < top + thumb->sprite.height() )
+                        scrollDragging = true;
+                    else if ( !scrollDragging && events.MouseClickLeft( trackArea ) )
+                        offset = std::clamp( offset + ( mouse.y < top ? -visible : visible ), 0, maximumOffset() );
+                }
+                if ( scrollDragging ) {
+                    if ( !events.isMouseLeftButtonPressed() )
+                        scrollDragging = false;
+                    else if ( thumbTravel > 0 )
+                        offset = std::clamp( ( ( mouse.y - trackTop - thumb->sprite.height() / 2 ) * maximumOffset() + thumbTravel / 2 ) / thumbTravel, 0, maximumOffset() );
+                }
+            }
+            changed = changed || offset != before;
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            std::vector<engine4heroes::Rect> hot{ upArea, downArea, okArea.value_or( engine4heroes::Rect{ -1, -1, 0, 0 } ) };
+            for ( int32_t i = 0; i < visible; ++i ) {
+                hot.push_back( buttonFor( "move_caravan_to_garrison_button", placeOffsets[static_cast<size_t>( i )] ) );
+                hot.push_back( buttonFor( "move_caravan_to_visiting_button", placeOffsets[static_cast<size_t>( i )] ) );
+            }
+            for ( const engine4heroes::Rect & area : hot )
+                if ( events.isMouseCursorPosInArea( area ) )
+                    hover = area;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
     }
 
     void showUndeadTransformer( TownArmy & garrison, const bool garrisonOwned, TownArmy * visitors, const bool visitorsOwned,
@@ -4788,17 +5324,13 @@ namespace Game
                     return text;
                 };
                 showCaravanView( fillTown( Town::stringsText( "caravan_view.title_town" ) ), fillTown( Town::stringsText( "caravan_view.no_caravans_town" ) ),
-                                 context.caravansToTown ? context.caravansToTown() : std::vector<CaravanEntry>{} );
+                                 context.caravansToTown ? context.caravansToTown() : std::vector<CaravanEntry>{}, context.heroPortrait );
             };
-            // Redirect (TOWN_UI_PLAN.md B10f; deliberate difference, user decision 2026-10-03): in place of the
-            // original's Manage Arrivals (FUN_008BC390 choice 3), one of the viewer's caravans heading here is
-            // sent to another of their towns (the context does it with the portal destination picker).
-            const auto redirectCaravans = [&]() {
-                if ( context.redirectCaravans )
-                    context.redirectCaravans();
-            };
-            if ( std::string( actionId ) == "redirect_caravans" ) {
-                redirectCaravans();
+            // Manage Arrivals (FUN_008BC390 choice 3, the town menu's Manage Caravans): the caravans camped outside
+            // (FUN_00682B80 / FUN_00682E10), then the rows refresh (FUN_008B6410).
+            const auto manageArrivals = [&]() { showCaravanArrivals( faction, name, context ); };
+            if ( std::string( actionId ) == "manage_caravans" ) {
+                manageArrivals();
                 redraw();
                 return;
             }
@@ -4816,7 +5348,7 @@ namespace Game
             if ( std::string( actionId ) == "caravans" ) {
                 // FUN_008BC390: without the caravan building caravan.no_caravan_building (the message
                 // box); else the hub, whose choice opens Create (FUN_008BC680), View (FUN_00695FA0 /
-                // FUN_006962A0) or, in the engine, Redirect (in place of Manage Arrivals).
+                // FUN_006962A0) or Manage Arrivals (FUN_00682B80).
                 if ( context.town == nullptr || ( context.town->townBuilt & Town::bit( Town::CARAVAN ) ) == 0 ) {
                     Game::showInformationMessage( Town::stringsText( "caravan.no_caravan_building" ) );
                     redraw();
@@ -4829,7 +5361,7 @@ namespace Game
                 else if ( choice == 2 )
                     viewCaravansHere();
                 else if ( choice == 3 )
-                    redirectCaravans();
+                    manageArrivals();
                 redraw();
                 return;
             }
@@ -4956,7 +5488,7 @@ namespace Game
                                                                       { "build_ship", Town::SHIPYARD },
                                                                       { "create_caravans", Town::CARAVAN },
                                                                       { "view_caravans", Town::CARAVAN },
-                                                                      { "redirect_caravans", Town::CARAVAN } };
+                                                                      { "manage_caravans", Town::CARAVAN } };
                 if ( const auto need = required.find( action.id );
                      need != required.end() && ( purchase.town == nullptr || ( purchase.town->townBuilt & Town::bit( need->second ) ) == 0 ) )
                     continue;

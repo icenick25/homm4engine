@@ -121,9 +121,10 @@ namespace Game
     // terrain change would then start with nothing to fade from).
     constexpr int townMusicCrossfadeMs = 3000;
 
-    // One of the player's adventure-map dwellings a caravan can start from (TOWN_UI_PLAN.md B10b): its
-    // name, creature (id), how many are ready, the days a caravan takes from it to the town, and its
-    // place on the town list's small map (x < 0: not on it).
+    // A place in Create Caravan's list (TOWN_UI_PLAN.md B11a): one of the player's towns with a caravan
+    // (`town`, its map object `place` - its garrison is the caravan's troops when it is the origin), or
+    // one of their adventure-map dwellings (its creature (id) and how many are ready); the days a caravan
+    // takes between it and the town, and its place on the town list's small map (x < 0: not on it).
     struct CaravanSource
     {
         std::string name;
@@ -131,6 +132,11 @@ namespace Game
         int32_t ready{ 0 };
         int32_t days{ 1 };
         engine4heroes::Point mapMarker{ -1, -1 };
+        bool town{ false };
+        H4Map::PlacedObject * place{ nullptr };
+        // The route (FUN_0068DEE0 / FUN_0068E0D0, TOWN_UI_PLAN.md B11b): 0 open (`days`), 1 blocked by hostile
+        // armies, 2 no known route. Only an open route sends a caravan.
+        int32_t route{ 0 };
         // The place as the original's location frame shows it: the object on its ground (FUN_0044C460)
         // and the mini-map around it with its spot marked (FUN_0044BC40). Empty: not drawn.
         engine4heroes::Sprite picture;
@@ -138,14 +144,14 @@ namespace Game
     };
 
     // A caravan as View Caravans lists it (TOWN_UI_PLAN.md B10d): where it comes from and goes, what it
-    // carries, the days left (0 and not camped: arrives today), whether it waits camped outside, its
-    // owner's colour (0 red .. 5 teal) and whether it is the viewer's (its origin is shown only then).
+    // carries (up to seven (creature id, count) stacks, id -1 empty), the days left (0 and not camped:
+    // arrives today), whether it waits camped outside, its owner's colour (0 red .. 5 teal) and whether
+    // it is the viewer's (its origin is shown only then).
     struct CaravanEntry
     {
         std::string origin;
         std::string destination;
-        int32_t creature{ -1 };
-        int32_t count{ 0 };
+        std::array<std::pair<int32_t, int32_t>, 7> troops{ { { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 } } };
         int32_t daysLeft{ 0 };
         bool camped{ false };
         int32_t player{ 0 };
@@ -217,17 +223,26 @@ namespace Game
         // The right-hand creature panel's contents for a stack (FUN_0064CC00, bound by FUN_008B0210 to the
         // garrison and visitor rows). Empty: the panel stays blank.
         std::function<ArmyInfoView( const TownArmySlot & slot )> armyInfo;
-        // Create Caravan (TOWN_UI_PLAN.md B10b): the player's map dwellings a caravan can come from to
-        // this town, and - once `count` creatures of source `index` are paid for - the caravan sent (taken
-        // from the dwelling). Empty: no dwellings.
+        // Create Caravan (TOWN_UI_PLAN.md B11a; heroes4.exe FUN_00688220): the places a caravan can come from
+        // to this town - the player's other towns with a caravan, then their map dwellings - with the days
+        // from each; and - once `count` creatures of dwelling `index` are paid for - the caravan sent (taken
+        // from the dwelling). Empty: none.
         std::function<std::vector<CaravanSource>()> caravanSources;
-        // The destination as the target frame shows it (its name, picture and map; the rest unused).
+        // The places a caravan from this town can go to: the player's other towns with a caravan, with the
+        // days to each. Empty: none.
+        std::function<std::vector<CaravanSource>()> caravanDestinations;
+        // Sends `troops` by caravan (FUN_0068E5B0): `toHere` from origin `index` (a town of caravanSources)
+        // to this town, else from this town to destination `index`. The troops are already taken from the
+        // origin's rows.
+        std::function<void( bool toHere, size_t index, const TownArmy & troops )> sendTroops;
+        // This town as the target frame shows it (its name, picture and map; the rest unused).
         std::function<CaravanSource()> caravanTarget;
         // View Caravans in the town: the caravans heading for it (the viewer's and others'). Empty: none.
         std::function<std::vector<CaravanEntry>()> caravansToTown;
-        // Redirect (TOWN_UI_PLAN.md B10f, in place of Manage Arrivals): picks one of the viewer's caravans
-        // heading for this town and another of their towns with a caravan, and sends it there.
-        std::function<void()> redirectCaravans;
+        // Manage Arrivals (TOWN_UI_PLAN.md B11c): the viewer's caravans camped outside this town (no room when they
+        // arrived), and - once caravan `index` of that list has joined the garrison or the gate army - it is gone.
+        std::function<std::vector<CaravanEntry>()> campedCaravans;
+        std::function<void( size_t index )> clearCampedCaravan;
         std::function<void( size_t index, int32_t count )> sendCaravan;
     };
 
@@ -517,16 +532,21 @@ namespace Game
     // were hired into its garrison, paid from `owned`.
     int32_t recruitFromCreaturePortal( H4Map::PlacedObject & town, std::array<int32_t, H4Map::MATERIAL_COUNT> & owned );
 
-    // The caravan hub (t_dialog_caravan_initial): 1 Create, 2 View, 3 Redirect (the original's Manage Arrivals), 0 closed.
+    // The caravan hub (t_dialog_caravan_initial): 1 Create, 2 View, 3 Manage Arrivals, 0 closed.
     int32_t showCaravanHub( const std::string & faction );
-    // Create Caravan for the town `townName` (TOWN_UI_PLAN.md B10b): the context's caravanSources and
-    // sendCaravan, paid from its materials.
+    // Create Caravan for the town `townName` (TOWN_UI_PLAN.md B11a): the context's caravanSources /
+    // caravanDestinations, troops from the town's garrison (context.town) and the army at its gate
+    // (context.visitors) or from an origin town's garrison, sendTroops; and a dwelling's creatures bought
+    // with sendCaravan, paid from its materials.
     void showCaravanCreate( const std::string & faction, const std::string & townName, const TownContext & context );
     // View Caravans (heroes4.exe t_dialog_caravan_view, FUN_00695FA0 / FUN_006962A0): `title` over the list,
     // three at a time with a scrollbar. With none it shows `emptyText` in the message box instead.
-    // `pick` (Redirect, TOWN_UI_PLAN.md B10f): one ring per caravan and an arrow beside it; returns the index of
-    // the caravan whose arrow was clicked, else -1 (always -1 without `pick`).
-    int32_t showCaravanView( const std::string & title, const std::string & emptyText, const std::vector<CaravanEntry> & caravans, bool pick = false );
+    // `heroPortrait`: a hero's 52 px portrait (by MapData::heroes index) for heroes riding along (B11e); empty: none drawn.
+    void showCaravanView( const std::string & title, const std::string & emptyText, const std::vector<CaravanEntry> & caravans,
+                          const std::function<const engine4heroes::Sprite *( int32_t )> & heroPortrait = {} );
+    // Manage Arrivals (t_dialog_caravan_arrivals, TOWN_UI_PLAN.md B11c): the context's campedCaravans, each moved
+    // whole into the garrison (context.town) or the army at the gate (context.visitors), then clearCampedCaravan.
+    void showCaravanArrivals( const std::string & faction, const std::string & townName, const TownContext & context );
 
     // One of the eleven base hero classes (0 Knight .. 10 Barbarian) as the hire-hero dialog offers it
     // (heroes4.exe FUN_00743F40; ADVENTURE_MAP.md 56c).
