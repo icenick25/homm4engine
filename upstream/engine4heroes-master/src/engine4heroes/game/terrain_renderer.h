@@ -72,6 +72,11 @@ namespace TerrainRenderer
         int32_t missingTransitions{ 0 };
     };
 
+    // What stone tiles show (heroes4.exe: solid black, FUN_0078A0B0): null for black, or a pattern tiled at
+    // the map position - the shroud's starfield behind the map (user decision, 2026-10-07). The pattern
+    // must outlive the renders.
+    void setStoneBackground( const TerrainRaster::Surface * pattern );
+
     // Renders `level` into the whole surface (it is the view). The surface is not cleared first.
     Stats render( TerrainRaster::Surface & surface, const H4Map::MapData & map, const TerrainPatches::Grid & patches, int32_t level, const Camera & camera );
 

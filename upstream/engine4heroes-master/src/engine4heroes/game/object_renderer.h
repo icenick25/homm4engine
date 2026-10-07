@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "terrain_raster.h"
@@ -116,7 +117,11 @@ namespace ObjectRenderer
     // Adds the level's armies - wandering monsters and hero escorts - to a prepared scene as
     // ordinary entries, using the actor art of the stack's first creature (adv_actor_model.h).
     // Stacks whose creature has no art in the archive are counted in `missingModels`.
-    void addArmies( Scene & scene, const H4Map::MapData & map, int32_t level, int32_t skipRow = -1, int32_t skipCol = -1 );
+    // `shown`, when given, decides per army (its TileGrid row, col and player) whether the viewer sees it -
+    // the shroud hides armies out of sight (ADVENTURE_MAP.md 60); a ship with an army on board counts as
+    // that army, an empty one always shows.
+    using ArmyFilter = std::function<bool( int32_t row, int32_t col, uint8_t player )>;
+    void addArmies( Scene & scene, const H4Map::MapData & map, int32_t level, int32_t skipRow = -1, int32_t skipCol = -1, const ArmyFilter & shown = {} );
 
     // The facing each of map.armies stands in when placed: SE or SW, from one step of the game's
     // LCG per army (heroes4.exe FUN_005243A0, ADVENTURE_MAP.md 43q).

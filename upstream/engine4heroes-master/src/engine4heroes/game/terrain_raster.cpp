@@ -691,6 +691,35 @@ namespace TerrainRaster
         } );
     }
 
+    void fillTile( Surface & surface, const ClipRect & requestedClip, const int32_t x, const int32_t y, const Corners & corners, const Surface & pattern,
+                   const int32_t patternX, const int32_t patternY )
+    {
+        if ( surface.pixels.empty() || pattern.pixels.empty() )
+            return;
+        ClipRect clip = requestedClip;
+        clip.left = std::max( clip.left, 0 );
+        clip.top = std::max( clip.top, 0 );
+        clip.right = std::min( clip.right, surface.width );
+        clip.bottom = std::min( clip.bottom, surface.height );
+        if ( clip.left >= clip.right || clip.top >= clip.bottom )
+            return;
+
+        forEachColumn( clip, x, y, corners, false, [&]( const ColumnGeometry & g ) {
+            if ( !( g.top < g.clipBottom && g.clipTop < g.bottom && g.bottom - g.top > 0 ) )
+                return;
+            const int32_t from = std::max( g.top, g.clipTop );
+            const int32_t to = std::min( g.bottom, g.clipBottom );
+            const int32_t column = ( ( g.destX + patternX ) % pattern.width + pattern.width ) % pattern.width;
+            int32_t patternRow = ( ( from + patternY ) % pattern.height + pattern.height ) % pattern.height;
+            uint16_t * dst = surface.pixels.data() + static_cast<ptrdiff_t>( from ) * surface.width + g.destX;
+            for ( int32_t row = from; row < to; ++row, dst += surface.width ) {
+                *dst = pattern.pixels[static_cast<size_t>( patternRow ) * pattern.width + column];
+                if ( ++patternRow == pattern.height )
+                    patternRow = 0;
+            }
+        } );
+    }
+
     uint32_t maskWord( const uint8_t kind, const uint8_t * blob, const int32_t column )
     {
         const uint8_t * p = blob + ( kind == 4 ? alphaColumnOffsets : stencilColumnOffsets )[static_cast<size_t>( column )];

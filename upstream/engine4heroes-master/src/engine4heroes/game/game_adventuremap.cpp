@@ -365,6 +365,17 @@ namespace
     // The ships standing free on the shown level: a walking army may end its path on one - it
     // boards - but never goes through one. In heroes4.exe a ship is an army object like any other.
     std::unordered_set<TileCoord, TileCoordHash> boardableShips;
+    // The shroud (ADVENTURE_MAP.md 60, FUN_00497810): set by the screen to the played team's sight grid of
+    // `pathSightLevel` (Kingdom::sight, a byte per TileGrid cell); the path finder never steps onto a tile
+    // the team has never seen. Null: no shroud.
+    const std::vector<uint8_t> * pathSight = nullptr;
+    // The shroud switch (heroes4.exe's enable_shroud, FUN_007C8EC0; F10 on the adventure map): off, nothing is covered,
+    // hidden or shut - the original hands the renderer team -1 then (ADVENTURE_MAP.md 60).
+    bool shroudEnabled()
+    {
+        return Configuration::instance().isShroudEnabled();
+    }
+    int32_t pathSightLevel = -1;
 
     // Whether a land army can stand on the tile on that plane (heroes4.exe FUN_004CBC10 with the
     // land rule of FUN_004FEA80): the ground needs land terrain and no blocking cell, a bridge's
@@ -635,7 +646,13 @@ namespace
                                       const std::unordered_set<TileCoord, TileCoordHash> & occupied,
                                       const std::unordered_set<TileCoord, TileCoordHash> & objectBlocked )
     {
-        if ( start == target
+        // Never-seen ground is shut (FUN_00497810 with the shroud on).
+        const int32_t gridSize = map.levels[static_cast<size_t>( level )].size();
+        const std::vector<uint8_t> * sight = level == pathSightLevel && pathSight != nullptr && pathSight->size() == static_cast<size_t>( gridSize ) * gridSize ? pathSight : nullptr;
+        const auto unseen = [sight, gridSize]( const int32_t row, const int32_t col ) {
+            return sight != nullptr && ( *sight )[static_cast<size_t>( row ) * gridSize + col] == 0;
+        };
+        if ( start == target || unseen( target.row, target.col )
              || ( !isPassable( map, level, target.row, target.col, occupied, 0 ) && !isPassable( map, level, target.row, target.col, occupied, 1 ) ) )
             return {};
 
@@ -686,7 +703,7 @@ namespace
             for ( int32_t next = 0; next < 8; ++next ) {
                 const auto [dRow, dCol] = directions[static_cast<size_t>( next )];
                 TileCoord to{ current.row + dRow, current.col + dCol, current.plane };
-                if ( to.row < 0 || to.col < 0 || to.row >= size || to.col >= size )
+                if ( to.row < 0 || to.col < 0 || to.row >= size || to.col >= size || unseen( to.row, to.col ) )
                     continue;
                 // FUN_00497810: a ramp's edge moves the army to the other plane; then the edge must
                 // be open on its plane and the target standable on the new one.
@@ -732,8 +749,10 @@ namespace
     // plane; max when unreached): findPath's steps and costs in one flood, without its tie-break on turns
     // (which only orders equally cheap paths). For caravans, whose days need only the cost: one flood per
     // origin instead of one findPath per pair of entrances (each 60-900 ms on a large map, 2026-10-03).
+    // `sight`, when given, is a team's Kingdom::sight grid of the level: ground it never saw is shut (the caravans'
+    // path mode 2, TOWN_SCREEN.md "What makes a route known").
     std::vector<int64_t> floodCosts( const H4Map::MapData & map, const int32_t level, const std::vector<TileCoord> & starts,
-                                     const std::unordered_set<TileCoord, TileCoordHash> & objectBlocked )
+                                     const std::unordered_set<TileCoord, TileCoordHash> & objectBlocked, const std::vector<uint8_t> * sight = nullptr )
     {
         constexpr std::array<std::pair<int32_t, int32_t>, 8> directions{
             { { -1, -1 }, { -1, 0 }, { -1, 1 }, { 0, -1 }, { 0, 1 }, { 1, -1 }, { 1, 0 }, { 1, 1 } } };
@@ -762,6 +781,8 @@ namespace
             for ( const auto & [dRow, dCol] : directions ) {
                 TileCoord to{ current.row + dRow, current.col + dCol, current.plane };
                 if ( to.row < 0 || to.col < 0 || to.row >= size || to.col >= size )
+                    continue;
+                if ( sight != nullptr && sight->size() == static_cast<size_t>( size ) * size && ( *sight )[static_cast<size_t>( to.row ) * size + to.col] == 0 )
                     continue;
                 if ( bridges ) {
                     if ( bridgeTransition( map, level, current, dRow, dCol ) )
@@ -846,6 +867,27 @@ namespace
         if ( data.empty() )
             return {};
         return File::getImages( resource, data, names );
+    }
+
+    // layers.shroud (400 x 200, the starfield over unexplored ground; heroes4.exe's t_shroud_bitmap,
+    // ADVENTURE_MAP.md 60) in RGB565. Empty when the archive has none.
+    const TerrainRaster::Surface & shroudStarfield()
+    {
+        static const TerrainRaster::Surface starfield = []() {
+            TerrainRaster::Surface surface;
+            const std::vector<engine4heroes::Sprite> layers = loadLayers( "layers.shroud.h4d" );
+            if ( layers.empty() || layers.front().empty() ) {
+                std::cout << "layers.shroud.h4d not found: the shroud is not drawn" << std::endl;
+                return surface;
+            }
+            const engine4heroes::Sprite & art = layers.front();
+            surface.resize( art.width(), art.height() );
+            const uint32_t * in = art.image();
+            for ( size_t i = 0; i < surface.pixels.size(); ++i )
+                surface.pixels[i] = TerrainRaster::toRgb565( static_cast<uint8_t>( in[i] ), static_cast<uint8_t>( in[i] >> 8 ), static_cast<uint8_t>( in[i] >> 16 ) );
+            return surface;
+        }();
+        return starfield;
     }
 
     // `source` scaled by `scale` (< 1 shrinks), each output pixel the alpha-weighted average of the
@@ -2181,6 +2223,50 @@ namespace
         // in the list or leaves a town (-7). activeHero then names nobody.
         bool noArmy{ false };
         uint8_t idlePlayer{ 0 };
+        // The shroud (FOG_OF_WAR_PLAN.md F1, ADVENTURE_MAP.md 60; heroes4.exe keeps 3 bits per team in each
+        // tile word): per team, per level, a byte per TileGrid cell - SIGHT_UNSEEN, SIGHT_EXPLORED (seen
+        // before, not in sight now) or SIGHT_VISIBLE. updateSight fills it. ❓ Not saved yet.
+        static constexpr uint8_t SIGHT_UNSEEN = 0;
+        static constexpr uint8_t SIGHT_EXPLORED = 1;
+        static constexpr uint8_t SIGHT_VISIBLE = 2;
+        std::map<int32_t, std::vector<std::vector<uint8_t>>> sight;
+        int32_t sightSize{ 0 }; // the TileGrid side the grids are laid out on
+        // What the map's shroud is drawn from: per team, per level, whether each of SIGHT_FINE x SIGHT_FINE cells
+        // of a tile was ever within a sight circle (1) - the same circles at a finer grain, so the shroud's
+        // edge follows them instead of stepping tile by tile. Deliberate difference from the original (user
+        // decision, 2026-10-07): heroes4.exe shapes the edge per tile. Rows and columns are TileGrid ones x
+        // SIGHT_FINE; the tile states above still decide everything else (paths, armies, the mini-map).
+        static constexpr int32_t SIGHT_FINE = 4;
+        // The scouting level of each tile in sight (heroes4.exe: tile state 3 + level, ADVENTURE_MAP.md 60): -1 none,
+        // 0 basic .. 4 grandmaster - the best of the sources that see it; per team, per level, a byte per TileGrid
+        // cell. A stealthy army shows only where its stealth is not above it (FOG_OF_WAR_PLAN.md F7).
+        std::map<int32_t, std::vector<std::vector<int8_t>>> scouting;
+        int32_t scoutingAt( const int32_t team, const int32_t level, const int32_t row, const int32_t col ) const
+        {
+            const auto found = scouting.find( team );
+            if ( found == scouting.end() || level < 0 || static_cast<size_t>( level ) >= found->second.size() || row < 0 || col < 0 || row >= sightSize
+                 || col >= sightSize || found->second[static_cast<size_t>( level )].size() != static_cast<size_t>( sightSize ) * sightSize )
+                return -1;
+            return found->second[static_cast<size_t>( level )][static_cast<size_t>( row ) * sightSize + col];
+        }
+        // The played army's sight radius as updateSight last found it: the screen draws its circle moving with it
+        // between tiles.
+        int32_t playedSightRadius{ 0 };
+        std::map<int32_t, std::vector<std::vector<uint8_t>>> fineSight;
+        // The team whose shroud a colour sees (player +0x2B8); a colour not in the game is its own team.
+        int32_t teamOf( const size_t colour ) const
+        {
+            return colour < teamOfColor.size() && teamOfColor[colour] >= 0 ? teamOfColor[colour] : 100 + static_cast<int32_t>( colour );
+        }
+        uint8_t sightAt( const int32_t team, const int32_t level, const int32_t row, const int32_t col ) const
+        {
+            const auto found = sight.find( team );
+            if ( found == sight.end() || level < 0 || static_cast<size_t>( level ) >= found->second.size() )
+                return SIGHT_UNSEEN;
+            if ( row < 0 || col < 0 || row >= sightSize || col >= sightSize )
+                return SIGHT_UNSEEN;
+            return found->second[static_cast<size_t>( level )][static_cast<size_t>( row ) * sightSize + col];
+        }
     };
 
     // The starting materials, heroes4.exe 0x0098E9E8: `FUN_007E1030(computer, difficulty)` copies
@@ -3325,6 +3411,258 @@ namespace Game
             object.stockDays = 7;
         }
         return evicted;
+    }
+
+    // A hero's sight in tiles (heroes4.exe FUN_0072A2B0, ADVENTURE_MAP.md 60): 10 + its Scouting mastery
+    // (-1 without the skill, so 9; 14 at Grandmaster). `state` is the hero's, or nothing for one whose
+    // state was never set up (its starting skills). ❓ Not yet: the sight artifacts (FUN_00725640).
+    // Scouting and stealth (FOG_OF_WAR_PLAN.md F7, ADVENTURE_MAP.md 60), -1 none .. 4. A creature scouts at its level - 2
+    // (FUN_0063E7B0, record +0x40) and is stealthy (1) when it has the "stealth" ability (FUN_0063E7D0, 🟡 record +0xD4
+    // bit 1 taken to be that); a hero scouts and hides at its Scouting / Stealth mastery (FUN_00733DD0 / FUN_00733E10;
+    // ❓ not yet: effect 0xB7's "at least 3", artifacts).
+    int32_t creatureScouting( const int32_t creature )
+    {
+        const std::vector<std::string> * row = creatureRow( creature );
+        const int32_t level = row != nullptr && row->size() > 5 ? std::atoi( ( *row )[5].c_str() ) : 1;
+        return level - 2;
+    }
+    int32_t creatureStealth( const int32_t creature )
+    {
+        const std::vector<const char *> & abilities = creatureAbilities( creature );
+        return std::any_of( abilities.begin(), abilities.end(), []( const char * ability ) { return std::strcmp( ability, "stealth" ) == 0; } ) ? 1 : -1;
+    }
+    int32_t heroMastery( const H4Map::Hero & hero, const Kingdom::HeroState * state, const int32_t skill )
+    {
+        return state != nullptr && state->skillsSet ? state->skillMastery( skill ) : masteryOf( startingSkills( hero ), skill );
+    }
+
+    int32_t heroSight( const H4Map::Hero & hero, const Kingdom::HeroState * state )
+    {
+        constexpr int32_t scouting = 2;
+        const int32_t mastery = state != nullptr && state->skillsSet ? state->skillMastery( scouting ) : masteryOf( startingSkills( hero ), scouting );
+        return 10 + mastery;
+    }
+
+    // Makes `team` see the circle of `radius` round a footprint of rows x cols TileGrid cells from (top, left) on
+    // `level` (heroes4.exe FUN_004E1130: every tile whose centre is within the radius of the footprint's centre):
+    // its tiles take `state` where it is higher than theirs, and its Kingdom::fineSight cells are seen. `filter`, as
+    // FUN_004E0F40's: 0 every tile, 1 all but water (terrain types 0, 9, 10, 11 - the sea and the rivers), 2 water only.
+    // Put in sight (SIGHT_VISIBLE), the tiles also take the source's scouting level `scout` (-1 none .. 4), and a square of
+    // `margin` tiles round the footprint scout + 1 (max 4) (FUN_004E1130's second pass; 2 for an army).
+    void revealCircle( const H4Map::MapData & map, Kingdom & kingdom, const int32_t team, const int32_t level, const int32_t top, const int32_t left,
+                       const int32_t rows, const int32_t cols, const int32_t radius, const uint8_t state, const int32_t filter = 0, const int32_t scout = -1,
+                       const int32_t margin = 0 )
+    {
+        if ( map.levels.empty() || level < 0 || static_cast<size_t>( level ) >= map.levels.size() || radius <= 0 )
+            return;
+        const int32_t size = map.levels.front().size();
+        kingdom.sightSize = size;
+        std::vector<std::vector<uint8_t>> & grids = kingdom.sight[team];
+        std::vector<std::vector<uint8_t>> & fineGrids = kingdom.fineSight[team];
+        grids.resize( map.levels.size() );
+        fineGrids.resize( map.levels.size() );
+        std::vector<uint8_t> & grid = grids[static_cast<size_t>( level )];
+        std::vector<uint8_t> & fine = fineGrids[static_cast<size_t>( level )];
+        grid.resize( static_cast<size_t>( size ) * size, Kingdom::SIGHT_UNSEEN );
+        fine.resize( static_cast<size_t>( size ) * size * Kingdom::SIGHT_FINE * Kingdom::SIGHT_FINE, 0 );
+        std::vector<std::vector<int8_t>> & scoutGrids = kingdom.scouting[team];
+        scoutGrids.resize( map.levels.size() );
+        std::vector<int8_t> * scouts = &scoutGrids[static_cast<size_t>( level )];
+        scouts->resize( static_cast<size_t>( size ) * size, -1 );
+        const H4Map::TileGrid & tiles = map.levels[static_cast<size_t>( level )];
+        const auto passes = [&]( const int32_t row, const int32_t col ) {
+            if ( filter == 0 )
+                return true;
+            const int32_t terrain = tiles.at( row, col ).terrainCode & 0x1F;
+            const bool water = terrain == 0 || terrain == 9 || terrain == 10 || terrain == 11;
+            return filter == 2 ? water : !water;
+        };
+        const int32_t centreRow = 2 * top + rows, centreCol = 2 * left + cols; // doubled, as the original's half-tile maths
+        const int32_t reach = 4 * radius * radius;
+        for ( int32_t row = std::max( 0, top - radius - 1 ); row <= std::min( size - 1, top + rows + radius ); ++row ) {
+            const int32_t dRow = 2 * row + 1 - centreRow;
+            for ( int32_t col = std::max( 0, left - radius - 1 ); col <= std::min( size - 1, left + cols + radius ); ++col ) {
+                const int32_t dCol = 2 * col + 1 - centreCol;
+                uint8_t & tile = grid[static_cast<size_t>( row ) * size + col];
+                if ( dRow * dRow + dCol * dCol > reach || !passes( row, col ) )
+                    continue;
+                if ( tile < state )
+                    tile = state;
+                if ( state == Kingdom::SIGHT_VISIBLE && scouts != nullptr ) {
+                    int8_t & best = ( *scouts )[static_cast<size_t>( row ) * size + col];
+                    best = static_cast<int8_t>( std::max<int32_t>( best, scout ) );
+                }
+            }
+        }
+        if ( state == Kingdom::SIGHT_VISIBLE && scouts != nullptr && margin > 0 ) {
+            const int8_t closer = static_cast<int8_t>( std::min( 4, scout + 1 ) );
+            for ( int32_t row = std::max( 0, top - margin ); row < std::min( size, top + rows + margin ); ++row )
+                for ( int32_t col = std::max( 0, left - margin ); col < std::min( size, left + cols + margin ); ++col ) {
+                    grid[static_cast<size_t>( row ) * size + col] = Kingdom::SIGHT_VISIBLE;
+                    int8_t & best = ( *scouts )[static_cast<size_t>( row ) * size + col];
+                    best = std::max( best, closer );
+                }
+        }
+        // The fine cells, by the same circle: cell centres at (2 f + 1) / (2 K) tiles.
+        constexpr int32_t k = Kingdom::SIGHT_FINE;
+        const int32_t fineSize = size * k;
+        const int32_t fineRow = k * centreRow, fineCol = k * centreCol; // in 1 / (2 K) tiles
+        const int64_t fineReach = static_cast<int64_t>( 4 ) * k * k * radius * radius;
+        for ( int32_t row = std::max( 0, ( top - radius - 1 ) * k ); row < std::min( fineSize, ( top + rows + radius + 1 ) * k ); ++row ) {
+            const int64_t dRow = 2 * row + 1 - fineRow;
+            for ( int32_t col = std::max( 0, ( left - radius - 1 ) * k ); col < std::min( fineSize, ( left + cols + radius + 1 ) * k ); ++col ) {
+                const int64_t dCol = 2 * col + 1 - fineCol;
+                if ( dRow * dRow + dCol * dCol <= fineReach && passes( row / k, col / k ) )
+                    fine[static_cast<size_t>( row ) * fineSize + col] = 1;
+            }
+        }
+    }
+
+    // Recomputes `team`'s shroud (FOG_OF_WAR_PLAN.md F1): every tile in sight a moment ago goes back to
+    // explored, then each of the team's sight sources puts its circle in sight - so what no source sees
+    // any more is fogged, as heroes4.exe's FUN_004E0A60 does when one moves away. `played` is where the
+    // played army stands now (its map record lags behind while it walks); without it every record is
+    // where its army is.
+    //
+    // The sources (ADVENTURE_MAP.md 60): an army sees as far as its farthest-seeing member - a creature 9
+    // tiles (FUN_005232D0), a hero heroSight; an owned object (FUN_007D6E50's vtable +0xB8) max(footprint
+    // width, height) / 2 + 3, a mine, garrison or Sanctuary at least its garrison's sight, a town its
+    // garrison's sight but never under 15. A tile is in sight when its centre is within the radius of the
+    // footprint's centre (FUN_004E1130). ❓ Not yet: the 2-tile square at a higher scouting level (F7).
+    void updateSight( const H4Map::MapData & map, Kingdom & kingdom, const int32_t team, const std::optional<std::array<int32_t, 3>> & played = std::nullopt )
+    {
+        if ( map.levels.empty() )
+            return;
+        const int32_t size = map.levels.front().size();
+        kingdom.sightSize = size;
+        std::vector<std::vector<uint8_t>> & grids = kingdom.sight[team];
+        grids.resize( map.levels.size() );
+        for ( std::vector<uint8_t> & grid : grids ) {
+            grid.resize( static_cast<size_t>( size ) * size, Kingdom::SIGHT_UNSEEN );
+            for ( uint8_t & state : grid )
+                if ( state == Kingdom::SIGHT_VISIBLE )
+                    state = Kingdom::SIGHT_EXPLORED;
+        }
+        std::vector<std::vector<uint8_t>> & fineGrids = kingdom.fineSight[team];
+        fineGrids.resize( map.levels.size() );
+        for ( std::vector<uint8_t> & fine : fineGrids )
+            fine.resize( static_cast<size_t>( size ) * size * Kingdom::SIGHT_FINE * Kingdom::SIGHT_FINE, 0 );
+        // The scouting levels hold only for what is in sight now: worked out again below.
+        std::vector<std::vector<int8_t>> & scoutGrids = kingdom.scouting[team];
+        scoutGrids.resize( map.levels.size() );
+        for ( std::vector<int8_t> & scouts : scoutGrids )
+            scouts.assign( static_cast<size_t>( size ) * size, -1 );
+        // The circle of `radius` round a footprint of rows x cols TileGrid cells from (top, left), at scouting level
+        // `scout`, with the `margin` square round it a level better.
+        const auto reveal = [&]( const int32_t level, const int32_t top, const int32_t left, const int32_t rows, const int32_t cols, const int32_t radius,
+                                 const int32_t scout, const int32_t margin ) {
+            revealCircle( map, kingdom, team, level, top, left, rows, cols, radius, Kingdom::SIGHT_VISIBLE, 0, scout, margin );
+        };
+        const auto inTeam = [&]( const size_t colour ) { return colour < 6 && kingdom.teamOf( colour ) == team; };
+        const auto parkedState = [&]( const size_t index ) -> const Kingdom::HeroState * {
+            return index < kingdom.parked.size() && kingdom.parked[index].started ? &kingdom.parked[index] : nullptr;
+        };
+        // An army's sight and scouting level from its slots: its creatures 9 tiles and their level - 2, its heroes (the
+        // one leading it, `ownHero`, among them) theirs.
+        struct Sight
+        {
+            int32_t radius{ 0 };
+            int32_t scout{ -1 };
+            void add( const int32_t r, const int32_t s )
+            {
+                radius = std::max( radius, r );
+                scout = std::max( scout, s );
+            }
+        };
+        const auto heroSees = [&]( Sight & sight, const size_t index, const Kingdom::HeroState * state ) {
+            sight.add( heroSight( map.heroes[index], state ), heroMastery( map.heroes[index], state, 2 ) );
+        };
+        const auto armySight = [&]( Sight & sight, const Kingdom::HeroState & state, const int32_t ownHero ) {
+            for ( const Kingdom::HeroState::ArmySlot & slot : state.army ) {
+                if ( slot.hero ) {
+                    const int32_t index = slot.heroIndex >= 0 ? slot.heroIndex : ownHero;
+                    if ( index >= 0 && static_cast<size_t>( index ) < map.heroes.size() )
+                        heroSees( sight, static_cast<size_t>( index ), index == ownHero ? &state : parkedState( static_cast<size_t>( index ) ) );
+                }
+                else if ( slot.count > 0 )
+                    sight.add( 9, creatureScouting( slot.creature ) );
+            }
+        };
+        const auto stackSight = [&]( Sight & sight, const std::vector<std::pair<uint16_t, uint16_t>> & creatures ) {
+            for ( const auto & [creature, count] : creatures )
+                if ( count > 0 )
+                    sight.add( 9, creatureScouting( creature ) );
+        };
+        constexpr int32_t armyMargin = 2;
+
+        // The played army, from where it stands now.
+        const bool playingArmy = kingdom.activeArmy.has_value() && *kingdom.activeArmy < map.armies.size();
+        const bool playingHero = !playingArmy && !kingdom.noArmy && kingdom.activeHero < map.heroes.size();
+        const uint8_t playedColour = playingArmy ? map.armies[*kingdom.activeArmy].player : playingHero ? map.heroes[kingdom.activeHero].player : uint8_t{ 6 };
+        const bool playedHere = played.has_value() && ( playingArmy || playingHero );
+        if ( playedHere && inTeam( playedColour ) && playedColour < kingdom.heroes.size() ) {
+            const Kingdom::HeroState & state = kingdom.heroes[playedColour];
+            Sight sight;
+            if ( state.armyFilled )
+                armySight( sight, state, playingHero ? static_cast<int32_t>( kingdom.activeHero ) : -1 );
+            if ( playingHero )
+                heroSees( sight, kingdom.activeHero, &state );
+            else if ( !state.armyFilled )
+                stackSight( sight, map.armies[*kingdom.activeArmy].creatures );
+            reveal( ( *played )[2], ( *played )[0], ( *played )[1], 1, 1, sight.radius, sight.scout, armyMargin );
+            kingdom.playedSightRadius = sight.radius;
+        }
+        // The other heroes on the map, with the heroes riding in their armies.
+        for ( size_t i = 0; i < map.heroes.size(); ++i ) {
+            const H4Map::Hero & hero = map.heroes[i];
+            if ( hero.level < 0 || !inTeam( hero.player ) || ( playedHere && playingHero && i == kingdom.activeHero ) )
+                continue;
+            const Kingdom::HeroState * state = parkedState( i );
+            Sight sight;
+            heroSees( sight, i, state );
+            if ( state != nullptr && state->armyFilled )
+                armySight( sight, *state, static_cast<int32_t>( i ) );
+            reveal( hero.level, hero.row, hero.col, 1, 1, sight.radius, sight.scout, armyMargin );
+        }
+        // Armies without a hero (a hero's escort record stands where its hero does, which sees farther).
+        for ( size_t i = 0; i < map.armies.size(); ++i ) {
+            const H4Map::ArmyStack & army = map.armies[i];
+            if ( army.hasHero || army.level < 0 || army.creatures.empty() || !inTeam( army.player ) || ( playedHere && playingArmy && i == *kingdom.activeArmy ) )
+                continue;
+            Sight sight;
+            stackSight( sight, army.creatures );
+            reveal( army.level, army.row, army.col, 1, 1, sight.radius, sight.scout, armyMargin );
+        }
+        // Owned objects: no margin; a town or garrisonable object scouts at its garrison's level (FUN_007D61C0), the
+        // others not at all (FUN_00402A00).
+        for ( const H4Map::PlacedObject & object : map.objects ) {
+            if ( object.level < 0 || !inTeam( object.owner ) )
+                continue;
+            const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
+            const int32_t rows = model != nullptr ? model->footprintHeight : 1, cols = model != nullptr ? model->footprintWidth : 1;
+            // The garrison's sight: its heroes', 9 with creatures.
+            Sight garrison;
+            for ( const auto & [creature, count] : object.townGarrison ) {
+                if ( creature == H4Map::PlacedObject::TOWN_GARRISON_HERO && count >= 0 && static_cast<size_t>( count ) < map.heroes.size() )
+                    heroSees( garrison, static_cast<size_t>( count ), parkedState( static_cast<size_t>( count ) ) );
+                else if ( creature >= 0 && count > 0 )
+                    garrison.add( 9, creatureScouting( creature ) );
+            }
+            const bool garrisonable = object.majorType == "mine" || object.majorType == "garrison" || object.majorType == "sanctuary";
+            if ( garrisonable && !object.guards.empty() )
+                stackSight( garrison, object.guards );
+            int32_t radius = 0;
+            if ( object.majorType == "town" )
+                radius = std::max( 15, garrison.radius );
+            else {
+                radius = std::max( rows, cols ) / 2 + 3;
+                if ( garrisonable )
+                    radius = std::max( radius, garrison.radius );
+            }
+            const int32_t scout = object.majorType == "town" || garrisonable ? garrison.scout : -1;
+            // Objects are zero-based game coordinates; the grid is TileGrid (+1).
+            reveal( object.level, object.row + 1, object.col + 1, rows, cols, radius, scout, 0 );
+        }
     }
 
     int32_t showAdventureMapLevel( H4Map::MapData & map, Kingdom & kingdom, const std::filesystem::path & h4cPath, const int32_t viewLevel, int32_t & heroRow,
@@ -4483,7 +4821,11 @@ namespace Game
                 const uint32_t wasEased = easedTerrainMask;
                 seaMode = false;
                 easedTerrainMask = 0;
-                std::vector<int64_t> costs = floodCosts( map, level, starts, blocked );
+                // Only the ground the player's team has seen (heroes4.exe's caravan path mode 2).
+                const auto team = kingdom.sight.find( kingdom.teamOf( player ) );
+                const std::vector<uint8_t> * sight
+                    = shroudEnabled() && team != kingdom.sight.end() && static_cast<size_t>( level ) < team->second.size() ? &team->second[static_cast<size_t>( level )] : nullptr;
+                std::vector<int64_t> costs = floodCosts( map, level, starts, blocked, sight );
                 seaMode = wasSea;
                 easedTerrainMask = wasEased;
                 return costs;
@@ -5645,6 +5987,10 @@ namespace Game
         // Per map-x cut lines, filled from the boundary tiles of the top and bottom rows.
         std::vector<int32_t> topCut( static_cast<size_t>( std::max( 0, tipRight - tipLeft ) ), mapTop );
         std::vector<int32_t> bottomCut( topCut.size(), mapBottom );
+        // The boundary tile (TileGrid row, col) under each map-x column of the top and bottom cuts: the
+        // shroud above and below the map takes its strength (FUN_00781A40 / FUN_0077F470).
+        std::vector<std::pair<int32_t, int32_t>> topCutTile( topCut.size(), { -1, -1 } );
+        std::vector<std::pair<int32_t, int32_t>> bottomCutTile( topCut.size(), { -1, -1 } );
         {
             const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( viewLevel )];
             const H4Map::VertexGrid * vertices = viewLevel < static_cast<int32_t>( map.vertices.size() ) ? &map.vertices[static_cast<size_t>( viewLevel )] : nullptr;
@@ -5667,6 +6013,10 @@ namespace Game
                             continue;
                         const int32_t height = heightLeft + ( heightRight - heightLeft ) * px / tileWidth;
                         if ( isTopRow )
+                            topCutTile[static_cast<size_t>( index )] = { row, col };
+                        if ( isBottomRow )
+                            bottomCutTile[static_cast<size_t>( index )] = { row, col };
+                        if ( isTopRow )
                             topCut[static_cast<size_t>( index )] = mapTop - height;
                         if ( isBottomRow )
                             bottomCut[static_cast<size_t>( index )] = mapBottom - height;
@@ -5678,22 +6028,34 @@ namespace Game
         // Blacks out, within `clip` of a view surface, everything outside the map edges. Terrain is
         // cut on all four edges; objects only on the left, right and bottom ones, so whatever stands
         // on the top row (walls, trees, buildings) still rises above the top edge.
+        // What lies behind the map: the shroud's starfield, tiled at the map position. Deliberate difference
+        // from the original (user decision, 2026-10-07): heroes4.exe leaves the sky above seen edge tiles black
+        // (its shroud mask is 0 there, ADVENTURE_MAP.md 60); here the stars are behind the whole map. Black without
+        // the art.
+        const TerrainRaster::Surface & starfield = shroudStarfield();
+        const auto behindMap = [&starfield]( const TerrainRenderer::Camera & view, const int32_t x, const int32_t y ) -> uint16_t {
+            if ( starfield.pixels.empty() )
+                return 0;
+            const int32_t sx = ( ( x + view.viewLeft ) % starfield.width + starfield.width ) % starfield.width;
+            const int32_t sy = ( ( y + view.viewTop ) % starfield.height + starfield.height ) % starfield.height;
+            return starfield.pixels[static_cast<size_t>( sy ) * starfield.width + sx];
+        };
         const auto cutMapEdges = [&]( TerrainRaster::Surface & surface, const TerrainRenderer::Camera & view, const TerrainRaster::ClipRect & clip ) {
             const int32_t left = mapLeft - view.viewLeft;
             const int32_t right = mapRight - view.viewLeft;
             for ( int32_t x = clip.left; x < clip.right; ++x ) {
                 if ( x < left || x >= right ) {
                     for ( int32_t y = clip.top; y < clip.bottom; ++y )
-                        surface.pixels[static_cast<size_t>( y ) * static_cast<size_t>( surface.width ) + static_cast<size_t>( x )] = 0;
+                        surface.pixels[static_cast<size_t>( y ) * static_cast<size_t>( surface.width ) + static_cast<size_t>( x )] = behindMap( view, x, y );
                     continue;
                 }
                 const size_t column = static_cast<size_t>( x + view.viewLeft - tipLeft );
                 const int32_t top = column < topCut.size() ? topCut[column] - view.viewTop : std::numeric_limits<int32_t>::min();
                 const int32_t bottom = column < bottomCut.size() ? bottomCut[column] - view.viewTop : std::numeric_limits<int32_t>::max();
                 for ( int32_t y = clip.top; y < std::min( top, clip.bottom ); ++y )
-                    surface.pixels[static_cast<size_t>( y ) * static_cast<size_t>( surface.width ) + static_cast<size_t>( x )] = 0;
+                    surface.pixels[static_cast<size_t>( y ) * static_cast<size_t>( surface.width ) + static_cast<size_t>( x )] = behindMap( view, x, y );
                 for ( int32_t y = std::max( bottom, clip.top ); y < clip.bottom; ++y )
-                    surface.pixels[static_cast<size_t>( y ) * static_cast<size_t>( surface.width ) + static_cast<size_t>( x )] = 0;
+                    surface.pixels[static_cast<size_t>( y ) * static_cast<size_t>( surface.width ) + static_cast<size_t>( x )] = behindMap( view, x, y );
             }
         };
         // The ornate map border and the camera limits that go with it (UI.md, section 3
@@ -5718,12 +6080,93 @@ namespace Game
         // The level's objects, resolved once (independent of the camera).
         // `baseScene` never changes; `objectScene` is what gets drawn - the base plus the current
         // path arrows, merged into its painter's order (see buildArrowScene).
-        ObjectRenderer::Scene baseScene = ObjectRenderer::prepare( map, viewLevel );
+        // The played army's team sees what it sees from where it stands (FOG_OF_WAR_PLAN.md F1); the
+        // scene's armies and the mini-map follow.
+        if ( !idle )
+            updateSight( map, kingdom, kingdom.teamOf( heroPlayer ), std::array<int32_t, 3>{ heroRow, heroCol, heroLevel } );
+        // The armies the played team sees (FOG_OF_WAR_PLAN.md F3): its own team's always, any other - enemies,
+        // neutrals, their ships - on any ground it has explored. Deliberate difference from the original (user
+        // decision, 2026-10-07): heroes4.exe (FUN_00526110, ADVENTURE_MAP.md 60) shows them only while the tile
+        // is in sight. ❓ Not yet: Stealth against the tile's scouting level (F7).
+        // The stealth of the army on a tile (heroes4.exe FUN_006428A0): the lowest of its members' - a hero's Stealth mastery,
+        // a creature's 1 or -1 - so one member without stealth makes it -1.
+        const auto armyStealth = [&]( const int32_t level, const int32_t row, const int32_t col ) {
+            int32_t stealth = 4;
+            bool any = false;
+            const auto member = [&]( const int32_t value ) {
+                stealth = std::min( stealth, value );
+                any = true;
+            };
+            const auto creatures = [&]( const std::vector<std::pair<uint16_t, uint16_t>> & stacks ) {
+                for ( const auto & [creature, count] : stacks )
+                    if ( count > 0 )
+                        member( creatureStealth( creature ) );
+            };
+            for ( size_t i = 0; i < map.heroes.size(); ++i ) {
+                const H4Map::Hero & hero = map.heroes[i];
+                if ( hero.level != level || hero.row != row || hero.col != col )
+                    continue;
+                const Kingdom::HeroState * state = i < kingdom.parked.size() && kingdom.parked[i].started ? &kingdom.parked[i] : nullptr;
+                member( heroMastery( hero, state, 17 ) );
+                if ( state != nullptr && state->armyFilled ) {
+                    for ( const Kingdom::HeroState::ArmySlot & slot : state->army ) {
+                        if ( slot.hero && slot.heroIndex >= 0 && static_cast<size_t>( slot.heroIndex ) < map.heroes.size() && static_cast<size_t>( slot.heroIndex ) != i ) {
+                            const size_t rider = static_cast<size_t>( slot.heroIndex );
+                            member( heroMastery( map.heroes[rider], rider < kingdom.parked.size() && kingdom.parked[rider].started ? &kingdom.parked[rider] : nullptr, 17 ) );
+                        }
+                        else if ( !slot.hero && slot.count > 0 )
+                            member( creatureStealth( slot.creature ) );
+                    }
+                }
+                else
+                    for ( const H4Map::ArmyStack & escort : map.armies )
+                        if ( escort.hasHero && escort.level == level && escort.row == row && escort.col == col )
+                            creatures( escort.creatures );
+                return any ? stealth : -1;
+            }
+            for ( const H4Map::ArmyStack & army : map.armies )
+                if ( !army.hasHero && army.level == level && army.row == row && army.col == col )
+                    creatures( army.creatures );
+            return any ? stealth : -1;
+        };
+        const auto armyShownOn = [&]( const int32_t level, const int32_t row, const int32_t col, const uint8_t player ) {
+            const int32_t team = kingdom.teamOf( heroPlayer );
+            if ( !shroudEnabled() || ( player < 6 && kingdom.teamOf( player ) == team ) )
+                return true;
+            // A stealthy army only in sight, where the tile's scouting level is up to its stealth (FUN_00526110).
+            const int32_t stealth = armyStealth( level, row, col );
+            if ( stealth >= 0 )
+                return kingdom.sightAt( team, level, row, col ) == Kingdom::SIGHT_VISIBLE && stealth <= kingdom.scoutingAt( team, level, row, col );
+            return kingdom.sightAt( team, level, row, col ) != Kingdom::SIGHT_UNSEEN;
+        };
+        const auto armyShown = [&]( const int32_t row, const int32_t col, const uint8_t player ) { return armyShownOn( viewLevel, row, col, player ); };
         // Skip the hero's own army record, which is on its START tile: the hero is drawn separately
         // wherever it has walked to. Skipping its current tile instead left the start-tile army
         // drawn as a second, frozen hero after re-entering this screen (settings dialog, level
         // change) - and, had it walked onto another army, would have hidden that one.
-        ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel && !idle ? startingHero.row : -1, viewLevel == heroLevel && !idle ? startingHero.col : -1 );
+        const auto addSceneArmies = [&]( ObjectRenderer::Scene & scene ) {
+            ObjectRenderer::addArmies( scene, map, viewLevel, viewLevel == heroLevel && !idle ? startingHero.row : -1,
+                                       viewLevel == heroLevel && !idle ? startingHero.col : -1, armyShown );
+        };
+        // Which armies and occupied ships are shown now, to notice one coming into or leaving sight.
+        const auto armiesShown = [&]() {
+            std::vector<bool> shown;
+            for ( const H4Map::ArmyStack & army : map.armies )
+                shown.push_back( army.level == viewLevel && armyShown( army.row, army.col, army.player ) );
+            for ( const H4Map::Ship & ship : map.ships )
+                shown.push_back( ship.level == viewLevel && armyShown( ship.row, ship.col, ship.player ) );
+            return shown;
+        };
+        std::vector<bool> armiesSeen = armiesShown();
+        bool armiesSeenChanged = false; // the main loop rebuilds the scene
+        std::cout << "Armies on this level hidden (unexplored ground, stealth): "
+                  << std::count_if( map.armies.begin(), map.armies.end(),
+                                    [&]( const H4Map::ArmyStack & army ) { return army.level == viewLevel && !armyShown( army.row, army.col, army.player ); } )
+                  << " of " << std::count_if( map.armies.begin(), map.armies.end(), [&]( const H4Map::ArmyStack & army ) { return army.level == viewLevel; } )
+                  << ", stealthy " << std::count_if( map.armies.begin(), map.armies.end(), [&]( const H4Map::ArmyStack & army ) { return army.level == viewLevel && armyStealth( viewLevel, army.row, army.col ) >= 0; } )
+                  << std::endl;
+        ObjectRenderer::Scene baseScene = ObjectRenderer::prepare( map, viewLevel );
+        addSceneArmies( baseScene );
         ObjectRenderer::Scene objectScene = baseScene;
 
         // The map rectangle: the straight-cut map edge on three sides, 255 px of sky above the
@@ -5846,6 +6289,8 @@ namespace Game
             const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( level )];
             uint32_t * out = minimapTerrain.image();
             std::vector<uint8_t> voidPixels( static_cast<size_t>( minimapBox.width ) * minimapBox.height, 0 );
+            // Each pixel's tile (TileGrid row, col), for the shroud once the roads are drawn; -1 off the map.
+            std::vector<std::pair<int32_t, int32_t>> pixelTiles( static_cast<size_t>( minimapBox.width ) * minimapBox.height, { -1, -1 } );
             for ( int32_t py = 0; py < minimapBox.height; ++py ) {
                 // Centre of this mini-map pixel in map-pixel space, over the map's whole extent.
                 const int32_t mapY = miniTop + ( 2 * py + 1 ) * ( miniBottom - miniTop ) / ( 2 * minimapBox.height );
@@ -5880,6 +6325,7 @@ namespace Game
                     const size_t pixelIndex = static_cast<size_t>( py ) * minimapBox.width + px;
                     out[pixelIndex] = colour;
                     voidPixels[pixelIndex] = isVoid;
+                    pixelTiles[pixelIndex] = { x, y };
                 }
             }
 
@@ -5932,9 +6378,32 @@ namespace Game
                     }
                 }
             }
+            // The shroud of the played player's team (FUN_0079FCA0, UI.md): black where never seen.
+            // Deliberate difference from the original (user decision, 2026-10-07): explored ground is not
+            // darkened (heroes4.exe: x5/16), as the map draws no veil over it either.
+            for ( size_t pixelIndex = 0; pixelIndex < pixelTiles.size(); ++pixelIndex ) {
+                const auto [x, y] = pixelTiles[pixelIndex];
+                if ( x >= 0 && shroudEnabled() && kingdom.sightAt( kingdom.teamOf( heroPlayer ), level, x, y ) == Kingdom::SIGHT_UNSEEN )
+                    out[pixelIndex] = 0xFF000000u;
+            }
             return minimapTerrain;
         };
-        const engine4heroes::Image minimapTerrain = buildMinimapTerrain( viewLevel );
+        engine4heroes::Image minimapTerrain = buildMinimapTerrain( viewLevel );
+        uint32_t sightVersion = 0; // counts sight changes: the map's shroud is rebuilt after one
+        const auto refreshSight = [&]() {
+            if ( idle )
+                return;
+            updateSight( map, kingdom, kingdom.teamOf( heroPlayer ), std::array<int32_t, 3>{ heroRow, heroCol, heroLevel } );
+            minimapTerrain = buildMinimapTerrain( viewLevel );
+            ++sightVersion;
+            // Caravan routes run over seen ground only: their floods are worked out again.
+            caravanFloods.clear();
+            caravanSafeFloods.clear();
+            if ( std::vector<bool> shown = armiesShown(); shown != armiesSeen ) {
+                armiesSeen = std::move( shown );
+                armiesSeenChanged = true;
+            }
+        };
 
         clampView(); // the starting view obeys the same limits
 
@@ -5969,17 +6438,21 @@ namespace Game
             engine4heroes::Point at;
             uint32_t colour;
             int32_t radius;
+            // Its tile (TileGrid) and owner: another team's marker shows only on explored ground (FOG_OF_WAR_PLAN.md F4).
+            int32_t row{ -1 };
+            int32_t col{ -1 };
+            uint8_t player{ 6 };
         };
         std::vector<MinimapMarker> minimapMarkers;
         if ( minimapBox.width > 0 ) {
             for ( const H4Map::PlacedObject & object : map.objects ) {
                 if ( object.level != viewLevel || ( object.majorType != "town" && object.majorType != "outpost" && object.majorType.rfind( "random_town", 0 ) != 0 ) )
                     continue;
-                minimapMarkers.push_back( { tileOnMinimap( object.row, object.col ), minimapPlayerColour( object.owner ), 3 } );
+                minimapMarkers.push_back( { tileOnMinimap( object.row, object.col ), minimapPlayerColour( object.owner ), 3, object.row + 1, object.col + 1, object.owner } );
             }
             for ( const H4Map::Hero & hero : map.heroes ) {
                 if ( hero.level == viewLevel )
-                    minimapMarkers.push_back( { tileOnMinimap( hero.row, hero.col ), minimapPlayerColour( hero.player ), 2 } );
+                    minimapMarkers.push_back( { tileOnMinimap( hero.row, hero.col ), minimapPlayerColour( hero.player ), 2, hero.row, hero.col, hero.player } );
             }
         }
         // A filled diamond, the shape the original uses for both.
@@ -6005,7 +6478,9 @@ namespace Game
                 return;
             engine4heroes::Blit( minimapTerrain, display, minimapBox.x, minimapBox.y );
             for ( const MinimapMarker & marker : minimapMarkers )
-                drawMarker( marker );
+                if ( !shroudEnabled() || ( marker.player < 6 && kingdom.teamOf( marker.player ) == kingdom.teamOf( heroPlayer ) )
+                     || kingdom.sightAt( kingdom.teamOf( heroPlayer ), viewLevel, marker.row, marker.col ) != Kingdom::SIGHT_UNSEEN )
+                    drawMarker( marker );
             const auto toBoxX = [&]( const int32_t mapX ) {
                 return minimapBox.x + std::clamp( ( mapX - miniLeft ) * minimapBox.width / std::max( 1, miniRight - miniLeft ), 0, minimapBox.width - 1 );
             };
@@ -6461,6 +6936,14 @@ namespace Game
         // empty ones. A ship with an army on board is that army (heroes4.exe has no ship object of its
         // own): it blocks like any army, and the player's own is met, not boarded (ADVENTURE_MAP.md 58f).
         seaMode = !idle && heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].aboard();
+        // ... and so does the shroud: the played team's sight of this level (updateSight ran above).
+        pathSight = nullptr;
+        pathSightLevel = -1;
+        if ( const auto team = kingdom.sight.find( kingdom.teamOf( heroPlayer ) );
+             !idle && shroudEnabled() && team != kingdom.sight.end() && heroLevel >= 0 && static_cast<size_t>( heroLevel ) < team->second.size() ) {
+            pathSight = &team->second[static_cast<size_t>( heroLevel )];
+            pathSightLevel = heroLevel;
+        }
         boardableShips.clear();
         for ( const H4Map::Ship & ship : map.ships )
             if ( ship.level == heroLevel && !ship.heroOnBoard )
@@ -6972,11 +7455,13 @@ namespace Game
         // materials panel and what can be heard.
         const auto refreshAfterVisit = [&]() {
             baseScene = ObjectRenderer::prepare( map, viewLevel );
-            ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel && !idle ? startingHero.row : -1, viewLevel == heroLevel && !idle ? startingHero.col : -1 );
+            addSceneArmies( baseScene );
             buildArrowScene( pendingPath );
             drawMaterials( true );
             sceneChanged = true;
             updateAmbientSounds();
+            // A claimed object sees for its new owner (FUN_004FAD60).
+            refreshSight();
         };
         // An object that leaves the map once visited (an ocean bottle, flotsam): off every level for
         // the rest of the game, and out of this screen's blocking and drawing now.
@@ -9007,9 +9492,22 @@ namespace Game
                 // the visitor's team, +0xB4 marks the team (a bit per team at +0x48, the AI's value
                 // FUN_00842120 is 0 then), +0xB8 shows its text: a tower's "Initial" by minor type
                 // (tower, redwood_tree, ice_spire), the Cartographer's "Initial" or "Empty".
-                // ❓ Not yet: the shroud (the engine draws the whole map), so nothing is revealed.
+                // The reveal (+0xB4, ADVENTURE_MAP.md 60): a tower everything within 24 tiles of its centre
+                // (FUN_00843650); the Cartographer the sea and rivers within 36 and the rest within 24 (FUN_00842450).
                 const bool seen = kingdom.lookouts[player].count( visited.object ) != 0;
                 kingdom.lookouts[player].insert( visited.object );
+                {
+                    const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
+                    const int32_t rows = model != nullptr ? model->footprintHeight : 1, cols = model != nullptr ? model->footprintWidth : 1;
+                    const int32_t team = kingdom.teamOf( player );
+                    if ( type == "cartographer" ) {
+                        revealCircle( map, kingdom, team, object.level, object.row + 1, object.col + 1, rows, cols, 36, Kingdom::SIGHT_EXPLORED, 2 );
+                        revealCircle( map, kingdom, team, object.level, object.row + 1, object.col + 1, rows, cols, 24, Kingdom::SIGHT_EXPLORED, 1 );
+                    }
+                    else
+                        revealCircle( map, kingdom, team, object.level, object.row + 1, object.col + 1, rows, cols, 24, Kingdom::SIGHT_EXPLORED );
+                    refreshSight();
+                }
                 if ( type == "cartographer" ) {
                     show( adventureObjectText( "cartographer", "", "name" ), adventureObjectText( "cartographer", "", seen ? "Empty" : "Initial" ), AudioId::DIALOGUE_TOWER );
                     return true;
@@ -9022,13 +9520,18 @@ namespace Game
             }
             if ( type == "hut_of_the_magi" ) {
                 // t_magi_hut, visit FUN_00842B60: the view moves over each Eye of the Magi of the hut's
-                // colour (FUN_00843FC0 / FUN_00842E70) and reveals around it; "Initial". 🟡 The engine
-                // has no shroud to lift and does not tour the eyes; it lists them.
+                // colour (FUN_00843FC0 / FUN_00842E70) and reveals 9 tiles round it (FUN_00842F80); "Initial".
+                // 🟡 The engine does not tour the eyes with the view; it reveals them and lists them.
                 const int32_t colour = keyColour( object.name );
                 std::vector<std::string> eyes;
                 for ( const H4Map::PlacedObject & eye : map.objects )
-                    if ( eye.majorType == "eye_of_the_magi" && eye.level >= 0 && keyColour( eye.name ) == colour )
+                    if ( eye.majorType == "eye_of_the_magi" && eye.level >= 0 && keyColour( eye.name ) == colour ) {
                         eyes.push_back( std::to_string( eye.row + 1 ) + "," + std::to_string( eye.col + 1 ) );
+                        const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( eye.name ) );
+                        revealCircle( map, kingdom, kingdom.teamOf( player ), eye.level, eye.row + 1, eye.col + 1, model != nullptr ? model->footprintHeight : 1,
+                                      model != nullptr ? model->footprintWidth : 1, 9, Kingdom::SIGHT_EXPLORED );
+                    }
+                refreshSight();
                 kingdom.lookouts[player].insert( visited.object );
                 std::cout << "  eyes of its colour:";
                 for ( const std::string & eye : eyes )
@@ -9354,7 +9857,7 @@ namespace Game
                 objectBlocked.erase( cell );
             }
             baseScene = ObjectRenderer::prepare( map, viewLevel );
-            ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel && !idle ? startingHero.row : -1, viewLevel == heroLevel && !idle ? startingHero.col : -1 );
+            addSceneArmies( baseScene );
             buildArrowScene( pendingPath );
             if ( !campfire && !treasure ) {
                 // The pile's tile, raised to its terrain height like the pile itself.
@@ -9406,8 +9909,10 @@ namespace Game
                 drawTownSelections( true );
             }
             for ( MinimapMarker & marker : minimapMarkers )
-                if ( marker.radius == 3 && marker.at.x == tileOnMinimap( object.row, object.col ).x && marker.at.y == tileOnMinimap( object.row, object.col ).y )
+                if ( marker.radius == 3 && marker.at.x == tileOnMinimap( object.row, object.col ).x && marker.at.y == tileOnMinimap( object.row, object.col ).y ) {
                     marker.colour = minimapPlayerColour( heroPlayer );
+                    marker.player = heroPlayer;
+                }
             refreshAfterVisit();
             std::string text = "You have captured " + townName + ".";
             // Caravans at the town (TOWN_UI_PLAN.md B11d; heroes4.exe FUN_0089E810 and the texts of FUN_0089E1D0 /
@@ -9584,6 +10089,8 @@ namespace Game
                 playTerrainMusic( heroTerrainType() );
                 // ... and other objects in earshot (FUN_005039F0).
                 updateAmbientSounds();
+                // The army sees from its new tile (FUN_004F98C0 on the move).
+                refreshSight();
                 heroPixelX = 0;
                 heroPixelY = 0;
                 heroStepProgress = 0;
@@ -9994,12 +10501,255 @@ namespace Game
             return box;
         };
 
+        // The shroud (FOG_OF_WAR_PLAN.md F2, ADVENTURE_MAP.md 60): the starfield laid over the finished map
+        // picture by a per-pixel strength `shroudAlpha` of 0..16 sixteenths - heroes4.exe's mask value m
+        // (15 never seen, 8 explored, 0 in sight, DAT_0098BE48) as FUN_0077BC80 uses it, m + ((m >> 3) & 1):
+        // a never-seen tile is pure starfield, an explored one 9/16. The starfield is tiled at the map
+        // position, so it scrolls with the map. 🟡 Edges: the original draws per-tile edge shapes (not
+        // traced); here the edge follows the sight circles on a finer grid (Kingdom::fineSight): each fine vertex
+        // takes the average strength of the cells round it, shaded between them over a quarter tile.
+        std::vector<uint8_t> shroudAlpha;
+        int32_t shroudLeft = 0, shroudTop = 0;
+        uint32_t shroudVersion = ~0u;
+        // The played army between two tiles: its sight circle is drawn where it is now, in 1/1000ths of a tile
+        // (TileGrid), so the shroud lifts as it walks rather than a tile's worth at each step (user request,
+        // 2026-10-07; heroes4.exe reveals per step, FUN_004F98C0).
+        std::pair<int32_t, int32_t> shroudWalker{ -1, -1 };
+        const auto walkerPosition = [&]() -> std::pair<int32_t, int32_t> {
+            if ( idle || viewLevel != heroLevel )
+                return { -1, -1 };
+            const int32_t progress = heroStepTo == TileCoord{ heroRow, heroCol } ? 0 : heroStepProgress;
+            return { heroRow * 1000 + ( heroStepTo.row - heroRow ) * progress, heroCol * 1000 + ( heroStepTo.col - heroCol ) * progress };
+        };
+        // The shroud's strengths for a w x h picture of `level` seen through `view`, the walking army's circle at
+        // `walker` (walkerPosition; -1 for none) - the map screen's view, and View World's bands.
+        const auto fillShroud = [&]( std::vector<uint8_t> & alphaOut, const int32_t w, const int32_t h, const TerrainRenderer::Camera & view, const int32_t level,
+                                     const std::pair<int32_t, int32_t> walker ) {
+            alphaOut.assign( static_cast<size_t>( w ) * static_cast<size_t>( h ), 0 );
+            if ( !shroudEnabled() )
+                return;
+            if ( shroudStarfield().pixels.empty() || level < 0 || static_cast<size_t>( level ) >= map.levels.size() )
+                return;
+            const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( level )];
+            const H4Map::VertexGrid * heights = static_cast<size_t>( level ) < map.vertices.size() ? &map.vertices[static_cast<size_t>( level )] : nullptr;
+            const int32_t team = kingdom.teamOf( heroPlayer );
+            // Deliberate differences from the original (user decisions, 2026-10-07): no veil over explored ground
+            // (heroes4.exe: 9/16 starfield there) - only what was never seen is covered; and the edge follows the
+            // sight circles at Kingdom::SIGHT_FINE cells a tile side (Kingdom::fineSight) instead of whole tiles.
+            constexpr int32_t k = Kingdom::SIGHT_FINE;
+            const auto fineFound = kingdom.fineSight.find( team );
+            const std::vector<uint8_t> * fine
+                = fineFound != kingdom.fineSight.end() && static_cast<size_t>( level ) < fineFound->second.size() ? &fineFound->second[static_cast<size_t>( level )] : nullptr;
+            const int32_t fineSize = grid.size() * k;
+            if ( fine != nullptr && fine->size() != static_cast<size_t>( fineSize ) * fineSize )
+                fine = nullptr;
+            // The walking army's circle: its centre at the tile centre it has slid to, in 1/(2000 K) tiles.
+            const int64_t walkerRadius = static_cast<int64_t>( kingdom.playedSightRadius ) * 2000 * k;
+            const int64_t walkerRow = walker.first < 0 ? 0 : static_cast<int64_t>( 2 * walker.first + 1000 ) * k;
+            const int64_t walkerCol = walker.first < 0 ? 0 : static_cast<int64_t>( 2 * walker.second + 1000 ) * k;
+            // A fine cell's strength (TileGrid row and column x K) in 1/64ths: 64 never seen, 0 seen or inside the
+            // walking army's circle; -1 off the map.
+            const auto cellStrength = [&]( const int32_t row, const int32_t col ) -> int32_t {
+                if ( row < 0 || col < 0 || row >= fineSize || col >= fineSize || !grid.at( row / k, col / k ).exists )
+                    return -1;
+                if ( fine != nullptr && ( *fine )[static_cast<size_t>( row ) * fineSize + col] != 0 )
+                    return 0;
+                if ( walker.first >= 0 && walkerRadius > 0 ) {
+                    // Cell centres at (2 f + 1) / (2 K) tiles, in the same 1/(2000 K) units.
+                    const int64_t dRow = static_cast<int64_t>( 2 * row + 1 ) * 1000 - walkerRow;
+                    const int64_t dCol = static_cast<int64_t>( 2 * col + 1 ) * 1000 - walkerCol;
+                    if ( dRow * dRow + dCol * dCol <= walkerRadius * walkerRadius )
+                        return 0;
+                }
+                return 64;
+            };
+            // A fine vertex's strength (the top corner of fine cell (row, col)), in 1/64ths: the average of the
+            // cells round it that are on the map.
+            const auto vertexStrength = [&]( const int32_t row, const int32_t col ) {
+                int32_t sum = 0, count = 0;
+                for ( const auto & [dRow, dCol] : { std::pair{ -1, -1 }, std::pair{ -1, 0 }, std::pair{ 0, -1 }, std::pair{ 0, 0 } } ) {
+                    const int32_t s = cellStrength( row + dRow, col + dCol );
+                    if ( s >= 0 ) {
+                        sum += s;
+                        ++count;
+                    }
+                }
+                return count == 0 ? 0 : sum / count;
+            };
+            struct Corner
+            {
+                int32_t x, y, s; // on the surface; strength in 1/64ths
+            };
+            // A zero-based tile vertex on the surface, lifted by its height.
+            const auto corner = [&]( const int32_t vx, const int32_t vy ) {
+                const int32_t height = heights != nullptr ? heights->height( vx, vy ) : 0;
+                return Corner{ TerrainRenderer::tileTopX( origin, n, vx, vy ) - view.viewLeft, TerrainRenderer::tileTopY( origin, n, vx, vy ) - height - view.viewTop, 0 };
+            };
+            // One triangle, its strength interpolated between the corners (pixel centres inside, top-left rule).
+            const auto fillTriangle = [&]( const Corner & a, const Corner & b, const Corner & c ) {
+                const int64_t area = static_cast<int64_t>( b.x - a.x ) * ( c.y - a.y ) - static_cast<int64_t>( b.y - a.y ) * ( c.x - a.x );
+                if ( area == 0 )
+                    return;
+                const int32_t minX = std::max( 0, std::min( { a.x, b.x, c.x } ) ), maxX = std::min( w - 1, std::max( { a.x, b.x, c.x } ) );
+                const int32_t minY = std::max( 0, std::min( { a.y, b.y, c.y } ) ), maxY = std::min( h - 1, std::max( { a.y, b.y, c.y } ) );
+                for ( int32_t y = minY; y <= maxY; ++y ) {
+                    uint8_t * out = alphaOut.data() + static_cast<size_t>( y ) * w;
+                    for ( int32_t x = minX; x <= maxX; ++x ) {
+                        // Doubled coordinates: pixel centres at (2x + 1, 2y + 1).
+                        const int64_t px = 2 * x + 1, py = 2 * y + 1;
+                        int64_t w0 = ( 2 * b.x - px ) * ( 2 * c.y - py ) - ( 2 * b.y - py ) * ( 2 * c.x - px );
+                        int64_t w1 = ( 2 * c.x - px ) * ( 2 * a.y - py ) - ( 2 * c.y - py ) * ( 2 * a.x - px );
+                        int64_t w2 = ( 2 * a.x - px ) * ( 2 * b.y - py ) - ( 2 * a.y - py ) * ( 2 * b.x - px );
+                        if ( area < 0 ) {
+                            w0 = -w0;
+                            w1 = -w1;
+                            w2 = -w2;
+                        }
+                        if ( w0 < 0 || w1 < 0 || w2 < 0 )
+                            continue;
+                        const int64_t sum = w0 + w1 + w2;
+                        if ( sum == 0 )
+                            continue;
+                        const int64_t s = ( w0 * a.s + w1 * b.s + w2 * c.s ) / sum; // 1/64ths
+                        out[x] = static_cast<uint8_t>( ( s + 2 ) / 4 );
+                    }
+                }
+            };
+            // Back to front (x + y), so a hill's near side covers what is behind it. Each tile is split into
+            // K x K small diamonds between its corners, shaded between the fine vertices' strengths.
+            const int32_t size = grid.size() - 2; // zero-based tiles 0 .. dimension - 1
+            std::array<Corner, ( k + 1 ) * ( k + 1 )> sub{};
+            for ( int32_t sum = 0; sum <= 2 * ( size - 1 ); ++sum ) {
+                for ( int32_t x = std::max( 0, sum - ( size - 1 ) ); x <= std::min( size - 1, sum ); ++x ) {
+                    const int32_t y = sum - x;
+                    if ( !grid.at( x + 1, y + 1 ).exists )
+                        continue;
+                    const int32_t topX = TerrainRenderer::tileTopX( origin, n, x, y ) - view.viewLeft;
+                    const int32_t topY = TerrainRenderer::tileTopY( origin, n, x, y ) - view.viewTop;
+                    // Off the view (heights lift a tile by at most 255 px).
+                    if ( topX + tileHalfWidth < 0 || topX - tileHalfWidth >= w || topY + tileHeight < 0 || topY - 256 >= h )
+                        continue;
+                    const Corner top = corner( x, y ), left = corner( x + 1, y ), right = corner( x, y + 1 ), bottom = corner( x + 1, y + 1 );
+                    bool clear = true;
+                    for ( int32_t i = 0; i <= k; ++i ) {
+                        for ( int32_t j = 0; j <= k; ++j ) {
+                            // i runs towards the left corner (x + 1), j towards the right one (y + 1).
+                            const double u = static_cast<double>( i ) / k, v = static_cast<double>( j ) / k;
+                            const double a = ( 1 - u ) * ( 1 - v ), b = u * ( 1 - v ), c = ( 1 - u ) * v, d = u * v;
+                            Corner & at = sub[static_cast<size_t>( i * ( k + 1 ) + j )];
+                            at.x = static_cast<int32_t>( std::lround( a * top.x + b * left.x + c * right.x + d * bottom.x ) );
+                            at.y = static_cast<int32_t>( std::lround( a * top.y + b * left.y + c * right.y + d * bottom.y ) );
+                            at.s = vertexStrength( ( x + 1 ) * k + i, ( y + 1 ) * k + j );
+                            clear = clear && at.s == 0;
+                        }
+                    }
+                    if ( clear ) {
+                        // Seen all round: clear (it may cover a shrouded tile behind it).
+                        fillTriangle( top, left, bottom );
+                        fillTriangle( top, bottom, right );
+                        continue;
+                    }
+                    for ( int32_t i = 0; i < k; ++i ) {
+                        for ( int32_t j = 0; j < k; ++j ) {
+                            const Corner & a = sub[static_cast<size_t>( i * ( k + 1 ) + j )];
+                            const Corner & b = sub[static_cast<size_t>( ( i + 1 ) * ( k + 1 ) + j )];
+                            const Corner & c = sub[static_cast<size_t>( i * ( k + 1 ) + j + 1 )];
+                            const Corner & d = sub[static_cast<size_t>( ( i + 1 ) * ( k + 1 ) + j + 1 )];
+                            fillTriangle( a, b, d );
+                            fillTriangle( a, d, c );
+                        }
+                    }
+                }
+            }
+            // Above the top edge and below the bottom one (the sky gap and what stands on the edge rows rises
+            // into it), each column keeps the strength at the cut, as heroes4.exe copies the boundary tile's
+            // mask up and down the column (FUN_00781A40 / FUN_0077F470): the starfield lies behind the map.
+            for ( int32_t x = 0; x < w; ++x ) {
+                const int32_t column = x + view.viewLeft - tipLeft;
+                if ( column < 0 || column >= static_cast<int32_t>( topCut.size() ) )
+                    continue;
+                // The cut runs through the boundary tile's left and right corners: the strength along it is that of
+                // the fine vertices on the line between them, interpolated as the small diamonds are shaded.
+                const auto edgeStrength = [&]( const std::pair<int32_t, int32_t> & tile ) -> int32_t {
+                    if ( tile.first < 0 )
+                        return 0;
+                    const int32_t tx = tile.first - 1, ty = tile.second - 1;
+                    const int32_t along = std::clamp( column + tipLeft - ( TerrainRenderer::tileTopX( origin, n, tx, ty ) - tileHalfWidth ), 0, tileWidth );
+                    // Fine vertex m on the line is (K - m, m) from the tile's top corner; `along` crosses K of them.
+                    const int32_t scaled = along * k, m = std::min( scaled / tileWidth, k - 1 ), rest = scaled - m * tileWidth;
+                    const int32_t row = ( tx + 1 ) * k, col = ( ty + 1 ) * k;
+                    const int32_t s = ( vertexStrength( row + k - m, col + m ) * ( tileWidth - rest ) + vertexStrength( row + k - m - 1, col + m + 1 ) * rest ) / tileWidth;
+                    return ( s + 2 ) / 4;
+                };
+                const int32_t topY = topCut[static_cast<size_t>( column )] - view.viewTop;
+                if ( topY > 0 ) {
+                    const uint8_t s = static_cast<uint8_t>( edgeStrength( topCutTile[static_cast<size_t>( column )] ) );
+                    for ( int32_t y = 0; y < std::min( topY, h ); ++y )
+                        alphaOut[static_cast<size_t>( y ) * w + x] = s;
+                }
+                const int32_t bottomY = bottomCut[static_cast<size_t>( column )] - view.viewTop;
+                if ( bottomY < h ) {
+                    const uint8_t s = static_cast<uint8_t>( edgeStrength( bottomCutTile[static_cast<size_t>( column )] ) );
+                    for ( int32_t y = std::max( 0, bottomY ); y < h; ++y )
+                        alphaOut[static_cast<size_t>( y ) * w + x] = s;
+                }
+            }
+        };
+        const auto buildShroud = [&]() {
+            const int32_t w = frameSurface.width, h = frameSurface.height;
+            const std::pair<int32_t, int32_t> walker = walkerPosition();
+            if ( walker == shroudWalker && shroudVersion == sightVersion && shroudLeft == camera.viewLeft && shroudTop == camera.viewTop
+                 && shroudAlpha.size() == static_cast<size_t>( w ) * static_cast<size_t>( h ) )
+                return;
+            shroudWalker = walker;
+            shroudVersion = sightVersion;
+            shroudLeft = camera.viewLeft;
+            shroudTop = camera.viewTop;
+            fillShroud( shroudAlpha, w, h, camera, viewLevel, walker );
+        };
+        // Lays the starfield over `r` of a finished picture by `alpha` (fillShroud), seen through `view`.
+        const auto applyShroud = [&]( TerrainRaster::Surface & surface, const std::vector<uint8_t> & alpha, const TerrainRenderer::Camera & view,
+                                      const TerrainRaster::ClipRect & r ) {
+            const TerrainRaster::Surface & star = shroudStarfield();
+            if ( star.pixels.empty() )
+                return;
+            const int32_t w = surface.width;
+            for ( int32_t y = std::max( 0, r.top ); y < std::min( surface.height, r.bottom ); ++y ) {
+                const uint8_t * row = alpha.data() + static_cast<size_t>( y ) * w;
+                uint16_t * out = surface.pixels.data() + static_cast<size_t>( y ) * w;
+                const int32_t starY = ( ( y + view.viewTop ) % star.height + star.height ) % star.height;
+                const uint16_t * starRow = star.pixels.data() + static_cast<size_t>( starY ) * star.width;
+                int32_t starX = ( ( r.left + view.viewLeft ) % star.width + star.width ) % star.width;
+                for ( int32_t x = std::max( 0, r.left ); x < std::min( w, r.right ); ++x, starX = starX + 1 == star.width ? 0 : starX + 1 ) {
+                    const int32_t a = row[x];
+                    if ( a == 0 )
+                        continue;
+                    const uint16_t s = starRow[starX];
+                    if ( a >= 16 ) {
+                        out[x] = s;
+                        continue;
+                    }
+                    const int32_t d = out[x];
+                    const int32_t red = ( d >> 11 ) + ( ( ( s >> 11 ) - ( d >> 11 ) ) * a >> 4 );
+                    const int32_t green = ( ( d >> 5 ) & 0x3F ) + ( ( ( ( s >> 5 ) & 0x3F ) - ( ( d >> 5 ) & 0x3F ) ) * a >> 4 );
+                    const int32_t blue = ( d & 0x1F ) + ( ( ( s & 0x1F ) - ( d & 0x1F ) ) * a >> 4 );
+                    out[x] = static_cast<uint16_t>( ( red << 11 ) | ( green << 5 ) | blue );
+                }
+            }
+        };
+        // ... over `r` of the map screen's frame.
+        const auto drawShroud = [&]( const TerrainRaster::ClipRect & r ) {
+            buildShroud();
+            applyShroud( frameSurface, shroudAlpha, camera, r );
+        };
+
         // Whole view: terrain copy, every object, the hero, then present.
         const auto compose = [&]( const uint32_t timeMs ) {
             frameSurface = terrainSurface;
             // The path arrows are part of objectScene (ADVENTURE_MAP.md 43k) and the hero is
             // sorted in with it (43m).
             ObjectRenderer::render( frameSurface, objectScene, camera, sceneTime( timeMs ), { 0, 0, frameSurface.width, frameSurface.height }, heroEntries() );
+            drawShroud( { 0, 0, frameSurface.width, frameSurface.height } );
             drawMapBorder( frameSurface, camera, { 0, 0, frameSurface.width, frameSurface.height } );
             present( { 0, 0, frameSurface.width, frameSurface.height } );
             drawHero();
@@ -10058,6 +10808,7 @@ namespace Game
                 }
                 // The hero is culled and clipped like any other entry (43l, 43m).
                 ObjectRenderer::render( frameSurface, objectScene, camera, toMs, r, hero );
+                drawShroud( r );
                 drawMapBorder( frameSurface, camera, r );
                 present( r );
                 united = { std::min( united.left, r.left ), std::min( united.top, r.top ), std::max( united.right, r.right ), std::max( united.bottom, r.bottom ) };
@@ -11702,7 +12453,7 @@ namespace Game
                         std::cout << std::endl;
                     }
                     baseScene = ObjectRenderer::prepare( map, viewLevel );
-                    ObjectRenderer::addArmies( baseScene, map, viewLevel, viewLevel == heroLevel && !idle ? startingHero.row : -1, viewLevel == heroLevel && !idle ? startingHero.col : -1 );
+                    addSceneArmies( baseScene );
                 }
             }
             else if ( name == "trip" && colon != std::string::npos ) {
@@ -13040,6 +13791,7 @@ namespace Game
             if ( const std::optional<int32_t> code = openTowns( town, false ) )
                 return code;
             updateAmbientSounds();
+            refreshSight(); // the garrison may have changed
             shownCursor = -2;
             hoverTile = TileCoord{ -1, -1 };
             hoverPath.clear();
@@ -13179,8 +13931,12 @@ namespace Game
                 }
                 else {
                     scene = ObjectRenderer::prepare( map, level );
-                    ObjectRenderer::addArmies( scene, map, level );
+                    // The other level's armies, as armyShown shows them (FOG_OF_WAR_PLAN.md F3 / F4).
+                    ObjectRenderer::addArmies( scene, map, level, -1, -1, [&armyShownOn, level]( const int32_t row, const int32_t col, const uint8_t player ) {
+                        return armyShownOn( level, row, col, player );
+                    } );
                 }
+                std::vector<uint8_t> bandShroud;
                 // Full scale, a band at a time, each shrunk to half as it is done.
                 constexpr int32_t band = 256;
                 TerrainRaster::Surface strip;
@@ -13194,6 +13950,9 @@ namespace Game
                     cache->compose( strip, view );
                     cutMapEdges( strip, view, { 0, 0, strip.width, strip.height } );
                     ObjectRenderer::render( strip, scene, view, time, { 0, 0, strip.width, strip.height }, extra );
+                    // The shroud over it, as on the map (FOG_OF_WAR_PLAN.md F4).
+                    fillShroud( bandShroud, strip.width, strip.height, view, level, level == viewLevel ? walkerPosition() : std::pair<int32_t, int32_t>{ -1, -1 } );
+                    applyShroud( strip, bandShroud, view, { 0, 0, strip.width, strip.height } );
                     const int32_t rows = std::min( band, worldHeight - y );
                     for ( int32_t sy = 0; sy + 1 < rows; sy += 2 ) {
                         const uint16_t * upper = strip.pixels.data() + static_cast<size_t>( sy ) * strip.width;
@@ -13236,6 +13995,7 @@ namespace Game
                 static constexpr std::array<Icon, H4Map::MATERIAL_COUNT> mineIcons{ Icon::GOLD_MINE, Icon::SAWMILL,     Icon::ORE_MINE,      Icon::CRYSTAL_MINE,
                                                                                     Icon::SULFUR_MINE, Icon::ALCHEMISTS_LAB, Icon::GEM_MINE };
                 static constexpr std::array<Icon, H4Map::MATERIAL_COUNT> pileIcons{ Icon::GOLD, Icon::WOOD, Icon::ORE, Icon::CRYSTAL, Icon::SULFUR, Icon::MERCURY, Icon::GEMS };
+                const int32_t team = kingdom.teamOf( heroPlayer );
                 for ( const H4Map::PlacedObject & object : map.objects ) {
                     if ( object.level != level )
                         continue;
@@ -13271,6 +14031,13 @@ namespace Game
                     const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
                     const int32_t footprintHeight = model != nullptr ? model->footprintHeight : 1;
                     const int32_t footprintWidth = model != nullptr ? model->footprintWidth : 1;
+                    // Not one tile of it ever seen: no icon (heroes4.exe FUN_004FAEC0, ADVENTURE_MAP.md 60).
+                    bool seen = !shroudEnabled();
+                    for ( int32_t dx = 0; dx < footprintHeight && !seen; ++dx )
+                        for ( int32_t dy = 0; dy < footprintWidth && !seen; ++dy )
+                            seen = kingdom.sightAt( team, level, object.row + 1 + dx, object.col + 1 + dy ) != Kingdom::SIGHT_UNSEEN;
+                    if ( !seen )
+                        continue;
                     shown.markers.push_back( { *icon, object.owner, standingPoint( object.row, object.col, footprintHeight, footprintWidth ) } );
                 }
                 // The armies: the played one where it stands now (its record still holds the tile it
@@ -13279,6 +14046,9 @@ namespace Game
                     if ( stack.level != level )
                         continue;
                     if ( !idle && level == heroLevel && stack.row == startingHero.row && stack.col == startingHero.col )
+                        continue;
+                    // Hidden as on the map (armyShown: unexplored ground, stealth).
+                    if ( !armyShownOn( level, stack.row, stack.col, stack.player ) )
                         continue;
                     shown.markers.push_back( { Icon::ARMY, stack.player, standingPoint( stack.row - 1, stack.col - 1, 1, 1 ) } );
                 }
@@ -13314,6 +14084,16 @@ namespace Game
             }
             if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) )
                 return -1;
+            // F10: the shroud on or off (heroes4.exe's "shroud_fow" cheat toggling enable_shroud, saved in the settings;
+            // the key is the user's choice, 2026-10-08). The screen is built again under the new setting.
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_F10 ) ) {
+                Configuration & settings = Configuration::instance();
+                settings.setShroud( !settings.isShroudEnabled() );
+                settings.save();
+                std::cout << "Shroud " << ( settings.isShroudEnabled() ? "on" : "off" ) << std::endl;
+                savedViewCenter = viewCenter;
+                return -6;
+            }
             if ( events.isKeyPressed( engine4heroes::Key::KEY_F11 ) ) {
                 fpsVisible = !fpsVisible;
                 fpsLabel = "FPS: ...";
@@ -13539,6 +14319,14 @@ namespace Game
                 updateCursor( pan.step );
 
                 const bool heroChanged = advanceHero( now, viewMoved );
+                // An army came into sight or left it: the scene is built again (FOG_OF_WAR_PLAN.md F3).
+                if ( armiesSeenChanged ) {
+                    armiesSeenChanged = false;
+                    baseScene = ObjectRenderer::prepare( map, viewLevel );
+                    addSceneArmies( baseScene );
+                    mergeArrows();
+                    sceneChanged = true;
+                }
                 // A floating "+amount" moves every 100 ms and is gone after 3 s: the frame is composed in
                 // full while it is up, and once more to clear it.
                 if ( !floatingTexts.empty() ) {
@@ -13604,6 +14392,7 @@ namespace Game
                     if ( const std::optional<int32_t> code = openTowns( town, true ) )
                         return *code;
                     updateAmbientSounds();
+                    refreshSight(); // a captured town, or a changed garrison
                     shownCursor = -2;
                     hoverTile = TileCoord{ -1, -1 };
                     hoverPath.clear();
@@ -14771,6 +15560,18 @@ namespace Game
         // cursors. Keep that state local to this screen so every way out (including exceptions)
         // restores the pointer expected by the scenario dialog and main menu.
         const MapResourceReleaser releaseMapResources;
+        // The path finder's shroud points into this game's Kingdom: let go of it on every way out. Stone tiles
+        // show the starfield behind the map while the game runs (user decision, 2026-10-07).
+        TerrainRenderer::setStoneBackground( &shroudStarfield() );
+        struct PathSightReleaser
+        {
+            ~PathSightReleaser()
+            {
+                pathSight = nullptr;
+                pathSightLevel = -1;
+                TerrainRenderer::setStoneBackground( nullptr );
+            }
+        } const releasePathSight;
         Cursor::Get().SetThemes( Cursor::POINTER, true );
         const CursorRestorer cursorRestorer( true, Cursor::POINTER );
         const MenuMusicRestorer menuMusic;
@@ -14869,6 +15670,10 @@ namespace Game
                     kingdom.heroes[startingHero.player] = nothing;
                 }
             }
+            // Every team starts seeing what its armies and objects see (FOG_OF_WAR_PLAN.md F1).
+            for ( const H4Map::PlayerInfo & player : map.players )
+                if ( player.color < 6 )
+                    updateSight( map, kingdom, kingdom.teamOf( player.color ) );
             std::optional<engine4heroes::Point> viewCenter;
             bool restart = false;
             while ( !restart && viewLevel >= 0 && viewLevel < static_cast<int32_t>( map.levels.size() ) ) {
@@ -15318,6 +16123,7 @@ namespace Game
         if ( level < 0 || static_cast<size_t>( level ) >= map.levels.size() )
             return false;
         buildBridgeGrid( map, level );
+        pathSight = nullptr; // the whole map, no shroud
         std::unordered_set<TileCoord, TileCoordHash> occupied;
         std::unordered_set<TileCoord, TileCoordHash> objectBlocked;
         for ( const H4Map::PlacedObject & object : map.objects ) {

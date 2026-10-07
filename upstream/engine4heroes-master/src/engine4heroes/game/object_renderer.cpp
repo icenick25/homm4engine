@@ -220,7 +220,7 @@ namespace ObjectRenderer
         return facings;
     }
 
-    void addArmies( Scene & scene, const H4Map::MapData & map, const int32_t level, const int32_t skipRow, const int32_t skipCol )
+    void addArmies( Scene & scene, const H4Map::MapData & map, const int32_t level, const int32_t skipRow, const int32_t skipCol, const ArmyFilter & shown )
     {
         if ( level < 0 || level >= static_cast<int32_t>( map.levels.size() ) )
             return;
@@ -232,7 +232,7 @@ namespace ObjectRenderer
             if ( army.level != level )
                 continue;
             // The army the player controls is drawn separately, at wherever the hero has walked to.
-            if ( army.row == skipRow && army.col == skipCol )
+            if ( ( army.row == skipRow && army.col == skipCol ) || ( shown && !shown( army.row, army.col, army.player ) ) )
                 continue;
             // An army on board a ship shows as the ship (drawn below), not as its hero or creatures.
             if ( std::any_of( map.ships.begin(), map.ships.end(),
@@ -303,7 +303,7 @@ namespace ObjectRenderer
         for ( size_t index = 0; index < map.ships.size(); ++index ) {
             const H4Map::Ship & ship = map.ships[index];
             state = state * 0x343FDu + 0x269EC3u;
-            if ( ship.level != level || ( ship.row == skipRow && ship.col == skipCol ) )
+            if ( ship.level != level || ( ship.row == skipRow && ship.col == skipCol ) || ( shown && ship.heroOnBoard && !shown( ship.row, ship.col, ship.player ) ) )
                 continue;
             const int32_t facing = ( ( state >> 16 ) & 1u ) != 0 ? AdvActor::SW : AdvActor::SE;
             const AdvObject::Model * model = AdvActor::objectModel( AdvActor::shipResource( ship.alignment ), {}, facing );

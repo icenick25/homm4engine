@@ -261,6 +261,16 @@ namespace
 
 namespace TerrainRenderer
 {
+    namespace
+    {
+        const TerrainRaster::Surface * stoneBackground = nullptr;
+    }
+
+    void setStoneBackground( const TerrainRaster::Surface * pattern )
+    {
+        stoneBackground = pattern;
+    }
+
     Camera defaultCamera( const int32_t mapSize )
     {
         // Even values, so the halving in the tile transform never rounds; the vertical origin
@@ -319,7 +329,10 @@ namespace TerrainRenderer
 
                 // FUN_0078A0B0: a stone tile is a solid black diamond and nothing else.
                 if ( H4Map::isStoneTile( tile ) ) {
-                    TerrainRaster::fillTile( surface, clip, posX, posY, corners, 0 );
+                    if ( stoneBackground != nullptr && !stoneBackground->pixels.empty() )
+                        TerrainRaster::fillTile( surface, clip, posX, posY, corners, *stoneBackground, camera.viewLeft, camera.viewTop );
+                    else
+                        TerrainRaster::fillTile( surface, clip, posX, posY, corners, 0 );
                     ++stats.stoneTiles;
                     continue;
                 }

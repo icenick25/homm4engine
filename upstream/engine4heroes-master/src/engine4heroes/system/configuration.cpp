@@ -60,6 +60,8 @@ namespace
     const std::string optionCombatSpeed{ "combat_speed" };
     const std::string optionEnemySpeed{ "enemy_speed" };
     const std::string optionQuickCombat{ "quick_combat" };
+    // The shroud over the adventure map (heroes4.exe's "enable_shroud", DAT_00A75650; F10 toggles it).
+    const std::string optionShroud{ "enable_shroud" };
     const std::string optionShowCoordinates{ "show_coordinates" };
     const std::string optionMovementReminder{ "army_movement_reminder" };
     const std::string optionShowMovementPath{ "show_move_path" };
@@ -245,6 +247,7 @@ bool Configuration::load( const std::string_view fileName )
     if ( config.Exists( optionCombatSpeed ) ) setCombatSpeed( config.IntParams( optionCombatSpeed ) );
     if ( config.Exists( optionEnemySpeed ) ) setEnemySpeed( config.IntParams( optionEnemySpeed ) );
     if ( config.Exists( optionQuickCombat ) ) setQuickCombat( config.IntParams( optionQuickCombat ) != 0 );
+    if ( config.Exists( optionShroud ) ) setShroud( config.IntParams( optionShroud ) != 0 );
     if ( config.Exists( optionShowCoordinates ) ) setShowCoordinates( config.IntParams( optionShowCoordinates ) != 0 );
     if ( config.Exists( optionMovementReminder ) ) setMovementReminder( config.IntParams( optionMovementReminder ) != 0 );
     if ( config.Exists( optionShowMovementPath ) ) setShowMovementPath( config.IntParams( optionShowMovementPath ) != 0 );
@@ -351,6 +354,7 @@ std::string Configuration::generateConfigFile() const
     os << optionCombatSpeed << " = " << _combatSpeed << std::endl;
     os << optionEnemySpeed << " = " << _enemySpeed << std::endl;
     os << optionQuickCombat << " = " << ( _quickCombat ? 1 : 0 ) << std::endl;
+    os << optionShroud << " = " << ( _shroud ? 1 : 0 ) << std::endl;
     os << optionShowCoordinates << " = " << ( _showCoordinates ? 1 : 0 ) << std::endl;
     os << optionMovementReminder << " = " << ( _movementReminder ? 1 : 0 ) << std::endl;
     os << optionShowMovementPath << " = " << ( _showMovementPath ? 1 : 0 ) << std::endl;

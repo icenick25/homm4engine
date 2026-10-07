@@ -120,6 +120,10 @@ namespace TerrainRaster
     // FUN_0058A4D0: fills a tile's (elevated) diamond with one solid colour - no texture, light or
     // dither. heroes4.exe uses it with colour 0 for stone tiles.
     void fillTile( Surface & surface, const ClipRect & clip, int32_t x, int32_t y, const Corners & corners, uint16_t colour );
+    // The same diamond filled with `pattern` tiled across the surface, its pixel (0, 0) at surface pixel
+    // (-patternX, -patternY) - the starfield behind the map on stone tiles.
+    void fillTile( Surface & surface, const ClipRect & clip, int32_t x, int32_t y, const Corners & corners, const Surface & pattern, int32_t patternX,
+                   int32_t patternY );
 
     // A transition entry's per-column mask word as the game reads it: 32 bits for columns below 61,
     // one byte after that, from the kind-appropriate column table (DAT_009977D0).

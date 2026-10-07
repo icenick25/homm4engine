@@ -172,6 +172,8 @@ public:
     void setEnemySpeed( const int32_t value ) { _enemySpeed = std::clamp( value, -2, 5 ); }
 
     bool isQuickCombatEnabled() const { return _quickCombat; }
+    bool isShroudEnabled() const { return _shroud; }
+    void setShroud( const bool value ) { _shroud = value; }
     bool isShowCoordinatesEnabled() const { return _showCoordinates; }
     bool isMovementReminderEnabled() const { return _movementReminder; }
     bool isShowMovementPathEnabled() const { return _showMovementPath; }
@@ -213,6 +215,7 @@ private:
     bool _isScreenScalingNearest{ false };
     bool _isFirstGameRun{ true };
     bool _quickCombat{ false };
+    bool _shroud{ true };
     bool _showCoordinates{ false };
     bool _movementReminder{ true };
     bool _showMovementPath{ true };
