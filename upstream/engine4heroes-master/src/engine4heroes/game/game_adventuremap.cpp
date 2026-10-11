@@ -29,6 +29,7 @@
 #include "game_assets.h"
 #include "game_mainmenu.h"
 #include "game_mainmenu_ui.h"
+#include "game_scrollbar.h"
 #include "game_scrollmenu.h"
 #include "game_spells.h"
 #include "game_town.h"
@@ -890,20 +891,18 @@ namespace
         return starfield;
     }
 
-    // `source` scaled by `scale` (< 1 shrinks), each output pixel the alpha-weighted average of the
-    // source pixels it covers, so edges stay clean; its position (the layer offset) is scaled too.
-    engine4heroes::Sprite scaledSprite( const engine4heroes::Sprite & source, const double scale )
+    // The scaled w x h picture whose top left output pixel is (left, top) in scaled space, `source`'s top left lying
+    // at (originX, originY) in unscaled space: each output pixel the alpha-weighted average of the source pixels it
+    // covers, so edges stay clean.
+    engine4heroes::Sprite resampledSprite( const engine4heroes::Sprite & source, const int32_t w, const int32_t h, const int32_t left, const int32_t top,
+                                           const double originX, const double originY, const double scale )
     {
-        if ( source.empty() || scale == 1.0 )
-            return source;
-        const int32_t w = std::max( 1, static_cast<int32_t>( std::lround( source.width() * scale ) ) );
-        const int32_t h = std::max( 1, static_cast<int32_t>( std::lround( source.height() * scale ) ) );
-        engine4heroes::Sprite out( w, h, static_cast<int32_t>( std::lround( source.x() * scale ) ), static_cast<int32_t>( std::lround( source.y() * scale ) ) );
+        engine4heroes::Sprite out( w, h, left, top );
         const uint32_t * in = source.image();
         for ( int32_t y = 0; y < h; ++y ) {
-            const double y0 = y / scale, y1 = ( y + 1 ) / scale;
+            const double y0 = std::max( 0.0, ( top + y ) / scale - originY ), y1 = std::min<double>( source.height(), ( top + y + 1 ) / scale - originY );
             for ( int32_t x = 0; x < w; ++x ) {
-                const double x0 = x / scale, x1 = ( x + 1 ) / scale;
+                const double x0 = std::max( 0.0, ( left + x ) / scale - originX ), x1 = std::min<double>( source.width(), ( left + x + 1 ) / scale - originX );
                 double weight = 0, alpha = 0, r = 0, g = 0, b = 0;
                 for ( int32_t sy = static_cast<int32_t>( y0 ); sy < std::min( source.height(), static_cast<int32_t>( std::ceil( y1 ) ) ); ++sy ) {
                     const double wy = std::min<double>( sy + 1, y1 ) - std::max<double>( sy, y0 );
@@ -928,6 +927,28 @@ namespace
             }
         }
         return out;
+    }
+
+    // `source` scaled by `scale` (< 1 shrinks); its position (the layer offset) is scaled too.
+    engine4heroes::Sprite scaledSprite( const engine4heroes::Sprite & source, const double scale )
+    {
+        if ( source.empty() || scale == 1.0 )
+            return source;
+        const int32_t x = static_cast<int32_t>( std::lround( source.x() * scale ) ), y = static_cast<int32_t>( std::lround( source.y() * scale ) );
+        return resampledSprite( source, std::max( 1, static_cast<int32_t>( std::lround( source.width() * scale ) ) ),
+                                std::max( 1, static_cast<int32_t>( std::lround( source.height() * scale ) ) ), x, y, x / scale, y / scale, scale );
+    }
+
+    // `source`, whose top left lies at (originX, originY) in unscaled space, scaled onto the scaled space's own pixel
+    // grid; the result's x() / y() is its scaled position. Images that share a space (a creature's animation
+    // frames) land on the same grid, so they do not shift or shimmer against each other as scaledSprite's
+    // separately rounded pictures did.
+    engine4heroes::Sprite scaledSpriteAt( const engine4heroes::Sprite & source, const int32_t originX, const int32_t originY, const double scale )
+    {
+        const int32_t left = static_cast<int32_t>( std::floor( originX * scale ) ), top = static_cast<int32_t>( std::floor( originY * scale ) );
+        const int32_t right = static_cast<int32_t>( std::ceil( ( originX + source.width() ) * scale - 1e-9 ) );
+        const int32_t bottom = static_cast<int32_t>( std::ceil( ( originY + source.height() ) * scale - 1e-9 ) );
+        return resampledSprite( source, std::max( 1, right - left ), std::max( 1, bottom - top ), left, top, originX, originY, scale );
     }
 
     // A creature shown standing on its alignment's ground, as heroes4.exe's creature model window
@@ -1037,6 +1058,13 @@ namespace
         bool ready() const
         {
             return _ready;
+        }
+
+        // Every figure one frame on, whatever the clock says (--shot-creature-preview's frame strip).
+        void stepFrame()
+        {
+            for ( Figure & figure : _figures )
+                step( figure );
         }
 
         int32_t creature() const
@@ -1149,9 +1177,9 @@ namespace
             };
             std::vector<std::pair<engine4heroes::Sprite, engine4heroes::Point>> scaled;
             for ( const engine4heroes::Sprite & image : sequence->frames ) {
-                engine4heroes::Sprite small = scaledSprite( image, _scale );
-                const engine4heroes::Point at{ small.x() + static_cast<int32_t>( std::lround( sequence->offsetX * _scale ) ),
-                                               small.y() + static_cast<int32_t>( std::lround( sequence->offsetY * _scale ) ) };
+                // On the figure's own scaled grid (scaledSpriteAt), so the frames do not shake against each other.
+                engine4heroes::Sprite small = scaledSpriteAt( image, image.x() + sequence->offsetX, image.y() + sequence->offsetY, _scale );
+                const engine4heroes::Point at{ small.x(), small.y() };
                 scaled.push_back( { std::move( small ), at } );
             }
             std::vector<int32_t> frameImage, shadowImage;
@@ -4088,7 +4116,7 @@ namespace Game
                     if ( left < right && top < bottom )
                         engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
                 }
-                const engine4heroes::Text text{ formatMaterial( owned[material] ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
+                const engine4heroes::Text text{ Game::shortMaterialAmount( owned[material] ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
                 text.draw( area.x, area.y + ( area.height - text.height() ) / 2 - 1, area.width, display ); // 2 px higher than centred+1: it sat low (user, 2026-09-25)
                 if ( present )
                     display.render( area );
@@ -5413,7 +5441,7 @@ namespace Game
         // ownHeroes[armyListOffset + i]; the screen opens with the played hero in view.
         size_t armyListOffset = kingdom.armyListOffset;
         int32_t armyScrollHeld = 0; // the arrow held down: -1 up, 1 down (drawVerticalScrollbar)
-        bool armyThumbDragged = false; // the thumb is being dragged (scrollTrack)
+        Game::ScrollInput armyScroll; // the army list's scroll bar (heroes4.exe t_scrollbar, listScroll)
         const auto armyListMaximumOffset = [&]() {
             const size_t rings = ringRects().size();
             return listCount > rings ? listCount - rings : 0;
@@ -6285,11 +6313,15 @@ namespace Game
         const int32_t miniRight = mapRight;
         const int32_t miniTop = mapTop;
         const int32_t miniBottom = bottomLimit;
+        // The layout's "mini_map" marker: 148x147 in the 800 and 1280 layouts, but 148x148 at 765,23 in the 1024 one,
+        // which the old match by size missed (an empty mini-map at 1024x768).
         engine4heroes::Rect minimapBox{ 0, 0, 0, 0 };
-        for ( const engine4heroes::Rect & r : adventureFrame.regions ) {
-            if ( r.width == 148 && r.height == 147 )
-                minimapBox = r;
-        }
+        if ( const auto marker = adventureFrame.named.find( "mini_map" ); marker != adventureFrame.named.end() )
+            minimapBox = { marker->second.x(), marker->second.y(), marker->second.width(), marker->second.height() };
+        else
+            for ( const engine4heroes::Rect & r : adventureFrame.regions )
+                if ( r.width == 148 && ( r.height == 147 || r.height == 148 ) )
+                    minimapBox = r;
         // Project a tile's centre into the same rectangle used by the terrain sampling below.
         const auto tileOnMinimap = [&]( const int32_t row, const int32_t col ) {
             const engine4heroes::Point top = tileTopPixel( row, col );
@@ -6638,7 +6670,7 @@ namespace Game
         size_t townListMaximumOffset = townSelectionChoices.size() > townListVisible ? townSelectionChoices.size() - townListVisible : 0;
         size_t townListOffset = 0;
         int32_t townScrollHeld = 0; // the arrow held down: -1 up, 1 down (drawVerticalScrollbar)
-        bool townThumbDragged = false;
+        Game::ScrollInput townScroll; // the town list's scroll bar (listScroll)
         std::array<engine4heroes::Rect, 3> townSelectionHitRects{};
         std::vector<std::string> scrollNames;
         std::vector<engine4heroes::Sprite> townScrollArt;
@@ -13200,13 +13232,27 @@ namespace Game
                     }
                 }
             }
+            // The gate is free when nothing stands on it: then the visiting row is there, empty, to take creatures
+            // out as a new army. The played army counts where it is now (heroRow / heroCol): its map records keep
+            // the tile it started from until another army is played (settleArmies / the switch), so an army made
+            // at the gate that walked off still "stood" there and the town showed one row until it came back.
             bool gateFree = false;
             if ( !playedAtGate && gate ) {
                 gateFree = true;
-                for ( const H4Map::Hero & hero : map.heroes )
-                    gateFree = gateFree && !( hero.level == object.level && hero.row == gate->row && hero.col == gate->col );
-                for ( const H4Map::ArmyStack & stack : map.armies )
-                    gateFree = gateFree && !( stack.level == object.level && stack.row == gate->row && stack.col == gate->col );
+                const H4Map::Hero * playedRecord = heroPlayed && kingdom.activeHero < map.heroes.size() ? &map.heroes[kingdom.activeHero] : nullptr;
+                for ( size_t i = 0; i < map.heroes.size(); ++i ) {
+                    const H4Map::Hero & hero = map.heroes[i];
+                    if ( &hero != playedRecord )
+                        gateFree = gateFree && !( hero.level == object.level && hero.row == gate->row && hero.col == gate->col );
+                }
+                for ( size_t i = 0; i < map.armies.size(); ++i ) {
+                    const H4Map::ArmyStack & stack = map.armies[i];
+                    const bool played = ( playingArmy && kingdom.activeArmy && i == *kingdom.activeArmy )
+                                        || ( playedRecord != nullptr && stack.hasHero && stack.level == playedRecord->level && stack.row == playedRecord->row
+                                             && stack.col == playedRecord->col );
+                    if ( !played )
+                        gateFree = gateFree && !( stack.level == object.level && stack.row == gate->row && stack.col == gate->col );
+                }
                 gateFree = gateFree && !( !idle && heroLevel == object.level && heroRow == gate->row && heroCol == gate->col );
             }
             Kingdom::HeroState * visiting = playedAtGate && heroPlayer < kingdom.heroes.size() ? &kingdom.heroes[heroPlayer] : nullptr;
@@ -14473,6 +14519,7 @@ namespace Game
             openViewWorld();
             std::_Exit( EXIT_SUCCESS ); // no teardown: a test run
         }
+        bool panelPressWasDown = true; // the button sound below: a press still down from before is not a new one
         while ( events.HandleEvents( true, true ) ) {
             testLostCaravans();
             // A town picked in a town screen's list just before this screen was rebuilt.
@@ -14552,6 +14599,28 @@ namespace Game
                         display.render( balloonArea );
                     }
                 }
+            }
+
+            // The button sound: heroes4.exe's t_button plays miscellaneous.button when pressed (FUN_005A0C00,
+            // FUN_005022A0(0x1F)), and the panel's menu buttons, End Turn, the army list's rings and the town
+            // list's towns are t_buttons (t_army_list_window / t_town_list_window bind t_button handlers). Empty
+            // rings and rows are not buttons. The scroll bars' arrows play it themselves (Game::ScrollInput).
+            {
+                const bool down = events.isMouseLeftButtonPressed();
+                if ( down && !panelPressWasDown ) {
+                    const engine4heroes::Point press = events.getMouseLeftButtonPressedPos();
+                    bool onButton = endTurnButtonLoaded && ( endTurnButton.hit & press );
+                    for ( const auto & button : menuButtons )
+                        onButton = onButton || ( !button.disabled && ( button.hit & press ) );
+                    const std::vector<engine4heroes::Rect> rings = ringRects();
+                    for ( size_t i = 0; i < rings.size(); ++i )
+                        onButton = onButton || ( armyListOffset + i < listCount && ( rings[i] & press ) );
+                    for ( size_t slot = 0; slot < townSelectionHitRects.size(); ++slot )
+                        onButton = onButton || ( townListOffset + slot < townSelectionChoices.size() && ( townSelectionHitRects[slot] & press ) );
+                    if ( onButton )
+                        AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
+                }
+                panelPressWasDown = down;
             }
 
             // The archive's second and third frames are hover and pressed art.
@@ -15021,13 +15090,26 @@ namespace Game
             // Handle panel buttons before map clicks. The level button preserves the
             // camera and hero coordinates while a fresh level view is built.
             bool menuClick = false;
+            // H4_TEST_MENU=<button>[:<row>] (with --play-map): presses that panel button once (and picks that row of its
+            // scroll menu); with H4_TEST_MENU_SHOT=<file> the window it opens is saved there and closed.
+            static int32_t testMenuButton = std::getenv( "H4_TEST_MENU" ) != nullptr ? std::atoi( std::getenv( "H4_TEST_MENU" ) ) : -1;
+            const int32_t testMenuRow = testMenuButton >= 0 && std::strchr( std::getenv( "H4_TEST_MENU" ), ':' ) != nullptr
+                                            ? std::atoi( std::strchr( std::getenv( "H4_TEST_MENU" ), ':' ) + 1 )
+                                            : -1;
             for ( size_t i = 0; i < menuButtons.size(); ++i ) {
-                if ( !menuButtons[i].disabled && events.MouseClickLeft( menuButtons[i].hit ) ) {
+                const bool testPress = static_cast<int32_t>( i ) == testMenuButton;
+                if ( testPress ) {
+                    testMenuButton = -1;
+                    std::cout << "Test: menu button " << i << " of " << menuButtons.size() << ", row " << testMenuRow << std::endl;
+                    if ( const char * shot = std::getenv( "H4_TEST_MENU_SHOT" ) )
+                        Game::setObjectDialogPreview( shot );
+                }
+                if ( !menuButtons[i].disabled && ( testPress || events.MouseClickLeft( menuButtons[i].hit ) ) ) {
                     menuClick = true;
                     // The two scroll menus first: the Game Menu's Kingdom Overview row (game_menu/kingdom_overview)
                     // opens the same window as the panel's Kingdom Overview button, its Marketplace row
                     // (game_menu/marketplace) the panel's Marketplace.
-                    const int32_t selection = i < 2 ? showAdventureSubmenu( i == 0, updateMenuBackground ) : -1;
+                    const int32_t selection = i < 2 ? ( testPress && testMenuRow >= 0 ? testMenuRow : showAdventureSubmenu( i == 0, updateMenuBackground ) ) : -1;
                     const size_t action = i == 1 && selection == 1 ? 6 : i == 1 && selection == 3 ? 5 : i;
                     if ( i == 2 ) {
                         savedViewCenter = viewCenter;
@@ -15555,52 +15637,31 @@ namespace Game
                     drawTownSelections( true );
                 }
             }
-            // A scrollbar's track: the thumb drags (the offset follows the pointer along the track)
-            // and a click beside it moves a page (the rings shown). The arrows are handled below.
-            // Track and thumb as drawVerticalScrollbar lays them out.
-            const auto scrollTrack = [&]( const engine4heroes::Rect & box, size_t & offset, const size_t maximum, const size_t page, bool & dragging ) {
-                if ( box.width <= 0 || maximum == 0 ) {
-                    dragging = false;
-                    return false;
-                }
-                const int32_t trackTop = box.y + 50, trackBottom = box.y + box.height - 56;
-                const int32_t travel = std::max( 1, trackBottom - trackTop - 27 );
-                const int32_t thumbY = trackTop + static_cast<int32_t>( std::min( offset, maximum ) * static_cast<size_t>( travel ) / maximum );
-                const engine4heroes::Rect track{ box.x - 4, trackTop, box.width + 8, trackBottom - trackTop };
-                const engine4heroes::Rect thumb{ box.x - 4, thumbY, box.width + 8, 27 };
-                const engine4heroes::Point pointer = events.getMouseCursorPos();
-                size_t next = offset;
-                if ( !events.isMouseLeftButtonPressed() ) {
-                    // Letting go of the thumb is not a click on the track (it would move a page).
-                    if ( dragging )
-                        events.MouseClickLeft();
-                    dragging = false;
-                }
-                else if ( !dragging && events.isMouseLeftButtonPressedInArea( thumb ) )
-                    dragging = true;
-                if ( dragging ) {
-                    const int32_t along = std::clamp( pointer.y - trackTop - 13, 0, travel );
-                    next = ( static_cast<size_t>( along ) * maximum + static_cast<size_t>( travel ) / 2 ) / static_cast<size_t>( travel );
-                }
-                else if ( events.MouseClickLeft( track ) ) {
-                    next = pointer.y < thumbY ? ( offset > page ? offset - page : 0 ) : std::min( maximum, offset + page );
-                }
-                if ( next == offset )
-                    return false;
-                offset = next;
-                return true;
+            // A list's scroll bar (Game::ScrollInput, heroes4.exe t_scrollbar), as drawVerticalScrollbar lays it out
+            // (Up 50 px, Down 56 px, the 27 px thumb between; 4 px of slack each side), a page the rows shown, and
+            // the mouse wheel over `wheelArea`: the offset it moves to.
+            const auto listScroll = [&]( Game::ScrollInput & input, const engine4heroes::Rect & box, const size_t offset, const size_t maximum, const size_t page,
+                                         const engine4heroes::Rect & wheelArea ) {
+                input.setGeometry( { box.x - 4, box.y, box.width + 8, 50 }, { box.x - 4, box.y + box.height - 56, box.width + 8, 56 },
+                                   { box.x - 4, box.y + 50, box.width + 8, std::max( 0, box.height - 106 ) }, 27, true );
+                input.setRange( 0, static_cast<int32_t>( maximum ) );
+                input.setPage( static_cast<int32_t>( page ) );
+                input.setValue( static_cast<int32_t>( std::min( offset, maximum ) ) );
+                input.handle( events );
+                // A press on the bar ends there: its release is no click on the map or the lists.
+                const engine4heroes::Rect bar{ box.x - 4, box.y, box.width + 8, box.height };
+                if ( events.isMouseLeftButtonReleased() && ( bar & events.getMouseLeftButtonPressedPos() ) )
+                    events.MouseClickLeft();
+                int32_t next = input.value();
+                if ( events.isMouseWheelUpInArea( wheelArea ) )
+                    next = std::max( 0, next - 1 );
+                else if ( events.isMouseWheelDownInArea( wheelArea ) )
+                    next = std::min( static_cast<int32_t>( maximum ), next + 1 );
+                return static_cast<size_t>( next );
             };
             if ( const size_t maximumOffset = armyListMaximumOffset(); maximumOffset > 0 ) {
-                const engine4heroes::Rect & column = adventureFrame.heroList;
-                int32_t step = 0;
-                if ( events.isMouseWheelUpInArea( column ) || events.MouseClickLeft( { armyScrollBox.x, armyScrollBox.y, armyScrollBox.width, 50 } ) )
-                    step = -1;
-                else if ( events.isMouseWheelDownInArea( column )
-                          || events.MouseClickLeft( { armyScrollBox.x, armyScrollBox.y + armyScrollBox.height - 56, armyScrollBox.width, 56 } ) )
-                    step = 1;
-                size_t next = static_cast<size_t>( std::clamp<int64_t>( static_cast<int64_t>( armyListOffset ) + step, 0, static_cast<int64_t>( maximumOffset ) ) );
-                const bool tracked = step == 0 && scrollTrack( armyScrollBox, next, maximumOffset, ringRects().size(), armyThumbDragged );
-                if ( ( step != 0 || tracked ) && next != armyListOffset ) {
+                const size_t next = listScroll( armyScroll, armyScrollBox, armyListOffset, maximumOffset, ringRects().size(), adventureFrame.heroList );
+                if ( next != armyListOffset ) {
                     armyListOffset = next;
                     kingdom.armyListOffset = armyListOffset;
                     drawArmyList( true );
@@ -15608,17 +15669,8 @@ namespace Game
                 }
             }
             if ( townListMaximumOffset > 0 ) {
-                bool townListScrolled = false;
-                if ( events.isMouseWheelUpInArea( townListBox ) || events.MouseClickLeft( { townScrollBox.x, townScrollBox.y, townScrollBox.width, 50 } ) )
-                    townListScrolled = townSelectionScroll( -1 );
-                else if ( events.isMouseWheelDownInArea( townListBox ) || events.MouseClickLeft( { townScrollBox.x, townScrollBox.y + townScrollBox.height - 56, townScrollBox.width, 56 } ) )
-                    townListScrolled = townSelectionScroll( 1 );
-                else {
-                    size_t next = townListOffset;
-                    if ( scrollTrack( townScrollBox, next, townListMaximumOffset, townListVisible, townThumbDragged ) )
-                        townListScrolled = townSelectionScroll( static_cast<int32_t>( next ) - static_cast<int32_t>( townListOffset ) );
-                }
-                if ( townListScrolled ) {
+                const size_t next = listScroll( townScroll, townScrollBox, townListOffset, townListMaximumOffset, townListVisible, townListBox );
+                if ( next != townListOffset && townSelectionScroll( static_cast<int32_t>( next ) - static_cast<int32_t>( townListOffset ) ) ) {
                     drawTownSelections( true );
                     continue;
                 }
@@ -16503,6 +16555,14 @@ namespace Game
         canvas.fill( 0xFF000000u );
         preview.draw( canvas, true );
         engine4heroes::save( canvas, path );
+        // H4_PREVIEW_FRAMES=<n>: also the next n frames, as <path>.<i>.bmp - to check that the figures hold still.
+        if ( const char * frames = std::getenv( "H4_PREVIEW_FRAMES" ) )
+            for ( int32_t i = 1; i <= std::atoi( frames ); ++i ) {
+                preview.stepFrame();
+                canvas.fill( 0xFF000000u );
+                preview.draw( canvas, true );
+                engine4heroes::save( canvas, path + "." + std::to_string( i ) + ".bmp" );
+            }
         return true;
     }
 

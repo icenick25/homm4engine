@@ -829,7 +829,8 @@ namespace
             SDL_SetNumberProperty( windowProperties, SDL_PROP_WINDOW_CREATE_Y_NUMBER, _prevWindowPos.y );
             SDL_SetNumberProperty( windowProperties, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, resolutionInfo.screenWidth );
             SDL_SetNumberProperty( windowProperties, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, resolutionInfo.screenHeight );
-            SDL_SetBooleanProperty( windowProperties, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true );
+            // Not resizable: a window of another size than the game scales the picture and blurs it (keepWindowSharp).
+            SDL_SetBooleanProperty( windowProperties, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, false );
             SDL_SetBooleanProperty( windowProperties, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true );
 
             _window = SDL_CreateWindowWithProperties( windowProperties );
@@ -926,6 +927,47 @@ namespace
             _toggleVSync();
 
             return true;
+        }
+
+        // The game picture is scaled to the window (linearly) whenever the two differ, which blurs it, and that can
+        // happen behind the game's back: after Alt+Tab Windows may leave the display in its desktop mode while the
+        // game's window is still full-screen in the game's own mode, and a windowed game can be maximised, snapped
+        // or moved to a display with another scale. Changing the resolution rebuilt the window, which is why it was
+        // the only cure. Called on the window's focus, size and display events.
+        void keepWindowSharp() override
+        {
+            if ( _window == nullptr || _renderer == nullptr ) {
+                return;
+            }
+
+            const engine4heroes::Size wanted = engine4heroes::Display::instance().screenSize();
+            if ( wanted.width <= 0 || wanted.height <= 0 ) {
+                return;
+            }
+
+            if ( isFullScreen() ) {
+                // Only an exclusive mode can be lost; the desktop full-screen mode (nearest scaling, or no mode of
+                // the game's size) is meant to scale.
+                const SDL_DisplayMode * wantedMode = SDL_GetWindowFullscreenMode( _window );
+                const SDL_DisplayMode * current = SDL_GetCurrentDisplayMode( SDL_GetDisplayForWindow( _window ) );
+                if ( wantedMode != nullptr && current != nullptr && ( current->w != wantedMode->w || current->h != wantedMode->h ) ) {
+                    _setFullScreen( true, wanted );
+                    _retrieveWindowInfo();
+                }
+                return;
+            }
+
+            if ( ( SDL_GetWindowFlags( _window ) & SDL_WINDOW_MAXIMIZED ) != 0 ) {
+                SDL_RestoreWindow( _window );
+            }
+
+            int width = 0;
+            int height = 0;
+            if ( SDL_GetWindowSize( _window, &width, &height ) && ( width != wanted.width || height != wanted.height ) ) {
+                SDL_SetWindowSize( _window, wanted.width, wanted.height );
+                SDL_SyncWindow( _window );
+            }
+            _retrieveWindowInfo();
         }
 
         bool isMouseCursorActive() const override

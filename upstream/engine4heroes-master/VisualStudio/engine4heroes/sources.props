@@ -86,6 +86,7 @@
     <ClInclude Include="src\engine4heroes\game\game_town.h" />
     <ClInclude Include="src\engine4heroes\game\game_townscreen.h" />
     <ClInclude Include="src\engine4heroes\game\game_scrollmenu.h" />
+    <ClInclude Include="src\engine4heroes\game\game_scrollbar.h" />
     <ClInclude Include="src\engine4heroes\game\game_mainmenu_ui.h" />
     <ClInclude Include="src\engine4heroes\game\game_string.h" />
     <ClInclude Include="src\engine4heroes\game\resource_id.h" />

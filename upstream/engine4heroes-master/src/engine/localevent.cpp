@@ -295,6 +295,12 @@ namespace EventProcessing
             setEventProcessingState( SDL_EVENT_WINDOW_FOCUS_GAINED, true );
             setEventProcessingState( SDL_EVENT_WINDOW_FOCUS_LOST, true );
             setEventProcessingState( SDL_EVENT_WINDOW_RESIZED, true );
+            // Events after which the window may no longer match the game's size (keepWindowSharp).
+            setEventProcessingState( SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, true );
+            setEventProcessingState( SDL_EVENT_WINDOW_MAXIMIZED, true );
+            setEventProcessingState( SDL_EVENT_WINDOW_RESTORED, true );
+            setEventProcessingState( SDL_EVENT_WINDOW_DISPLAY_CHANGED, true );
+            setEventProcessingState( SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, true );
             setEventProcessingState( SDL_EVENT_KEY_DOWN, true );
             setEventProcessingState( SDL_EVENT_KEY_UP, true );
             // SDL_EVENT_TEXT_INPUT and SDL_EVENT_TEXT_EDITING are enabled and disabled by SDL_StartTextInput() and SDL_StopTextInput() functions.
@@ -451,6 +457,11 @@ namespace EventProcessing
                 case SDL_EVENT_WINDOW_FOCUS_GAINED:
                 case SDL_EVENT_WINDOW_FOCUS_LOST:
                 case SDL_EVENT_WINDOW_RESIZED:
+                case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+                case SDL_EVENT_WINDOW_MAXIMIZED:
+                case SDL_EVENT_WINDOW_RESTORED:
+                case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+                case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
                     if ( onWindowEvent( event.window ) ) {
                         updateDisplay = true;
                     }
@@ -882,12 +893,15 @@ namespace EventProcessing
                 return false;
             }
 
+            // Back in focus, resized, maximised, restored or on another display: the window must still match the
+            // game's size, or the picture is scaled and blurred (BaseRenderEngine::keepWindowSharp).
+            engine4heroes::engine().keepWindowSharp();
+
             if ( event.type == SDL_EVENT_WINDOW_FOCUS_GAINED ) {
                 LocalEvent::ResumeSounds();
-                return true;
             }
 
-            return ( event.type == SDL_EVENT_WINDOW_RESIZED );
+            return true;
         }
 
         static void onMouseMotionEvent( LocalEvent & eventHandler, const SDL_MouseMotionEvent & motion )

@@ -50,7 +50,7 @@ namespace
                                                                  { ImageId::FONT_PROSE_ANTIQUE_28, "font.prose_antique.28.h4d" },
                                                                  { ImageId::FONT_PROSE_ANTIQUE_30, "font.prose_antique.30.h4d" },
                                                                  { ImageId::FONT_PROSE_ANTIQUE_36, "font.prose_antique.36.h4d" },
-                                                                 { ImageId::FONT_SCRIPT_16, "font.script.16.h4d" },
+                                                                 { ImageId::FONT_SCRIPT_18, "font.script.18.h4d" },
                                                                  { ImageId::LAYERS_DIALOG_GENERIC, "layers.dialog.generic.h4d" },
                                                                 { ImageId::LAYERS_BUTTON_OK, "layers.button.ok.h4d" },
                                                                 { ImageId::LAYERS_BUTTON_CANCEL, "layers.button.cancel.h4d" },

@@ -132,9 +132,13 @@ namespace
             }
             break;
         case engine4heroes::FontSize::SCRIPT:
-            return Assets::getImage( ImageId::FONT_SCRIPT_16, character );
+            return Assets::getImage( ImageId::FONT_SCRIPT_18, character );
         case engine4heroes::FontSize::PROSE_12:
             return Assets::getImage( ImageId::FONT_PROSE_ANTIQUE_12, character );
+        case engine4heroes::FontSize::PROSE_22:
+            return Assets::getImage( ImageId::FONT_PROSE_ANTIQUE_22, character );
+        case engine4heroes::FontSize::PROSE_24:
+            return Assets::getImage( ImageId::FONT_PROSE_ANTIQUE_24, character );
         case engine4heroes::FontSize::PROSE_28:
             return Assets::getImage( ImageId::FONT_PROSE_ANTIQUE_28, character );
         case engine4heroes::FontSize::PROSE_30:
@@ -189,6 +193,8 @@ namespace
         case engine4heroes::FontSize::BUTTON_PRESSED:
         case engine4heroes::FontSize::SCRIPT:
         case engine4heroes::FontSize::PROSE_12:
+        case engine4heroes::FontSize::PROSE_22:
+        case engine4heroes::FontSize::PROSE_24:
         case engine4heroes::FontSize::PROSE_28:
         case engine4heroes::FontSize::PROSE_30:
             return 255;
@@ -395,6 +401,32 @@ namespace
 
 namespace engine4heroes
 {
+    FontSize fontForBoxHeight( const int32_t height )
+    {
+        // SMALL is .16 and NORMAL .20 in the GRAY colour the text boxes use.
+        if ( height <= 12 )
+            return FontSize::PROSE_12;
+        if ( height <= 14 )
+            return FontSize::DIALOG_CAPTION;
+        if ( height <= 16 )
+            return FontSize::SMALL;
+        if ( height <= 18 )
+            return FontSize::ADVENTURE_MESSAGE;
+        if ( height <= 20 )
+            return FontSize::NORMAL;
+        if ( height <= 23 )
+            return FontSize::PROSE_22;
+        if ( height <= 25 )
+            return FontSize::PROSE_24;
+        if ( height <= 27 )
+            return FontSize::LARGE;
+        if ( height <= 29 )
+            return FontSize::PROSE_28;
+        if ( height <= 30 )
+            return FontSize::PROSE_30;
+        return FontSize::TITLE;
+    }
+
     int32_t getFontHeight( const FontSize fontSize )
     {
         switch ( fontSize ) {
@@ -414,9 +446,13 @@ namespace engine4heroes
         case FontSize::BUTTON_PRESSED:
             return 15;
         case FontSize::SCRIPT:
-            return 16;
+            return 18;
         case FontSize::PROSE_12:
             return 12;
+        case FontSize::PROSE_22:
+            return 22;
+        case FontSize::PROSE_24:
+            return 24;
         case FontSize::PROSE_28:
             return 28;
         case FontSize::PROSE_30:
@@ -1479,9 +1515,13 @@ namespace engine4heroes
         case FontSize::BUTTON_PRESSED:
             return 8;
         case FontSize::SCRIPT:
-            return 5;
+            return 6;
         case FontSize::PROSE_12:
             return 3;
+        case FontSize::PROSE_22:
+            return 6;
+        case FontSize::PROSE_24:
+            return 7;
         case FontSize::PROSE_28:
             return 8;
         case FontSize::PROSE_30:

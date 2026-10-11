@@ -45,6 +45,7 @@
 #include "game_adventuremap.h"
 #include "game_assets.h"
 #include "game_mainmenu_ui.h"
+#include "game_scrollbar.h"
 #include "game_town.h"
 #include "h4d_file.h"
 #include "image.h"
@@ -1101,6 +1102,7 @@ namespace
             engine4heroes::save( display, isSaveMode ? "save-game-preview.png" : "load-game-preview.png" );
             return {};
         }
+        Game::ScrollInput listScroll; // the list's scroll bar
         while ( events.HandleEvents( true, true ) ) {
             const bool down = events.isMouseLeftButtonPressed();
             if ( down && !wasDown ) {
@@ -1118,13 +1120,17 @@ namespace
                 y = std::clamp( mouse.y - dragOffset.y, 0, std::max( 0, display.height() - background.height() ) );
             }
             if ( !down ) dragging = false;
+            // The list's scroll bar (heroes4.exe t_scrollbar): Up 50 px, Down 56 px, the 27 px thumb between.
             const auto rail = area( 16 );
-            if ( events.isMouseWheelUp() || events.MouseClickLeft( { rail.x, rail.y, 39, 50 } ) )
+            listScroll.setGeometry( { rail.x, rail.y, 39, 50 }, { rail.x, rail.y + rail.height - 56, 39, 56 }, { rail.x, rail.y + 50, 39, rail.height - 106 }, 27, true );
+            listScroll.setRange( 0, maxFirst );
+            listScroll.setValue( first );
+            listScroll.handle( events );
+            first = listScroll.value();
+            if ( events.isMouseWheelUp() )
                 first = std::max( 0, first - 1 );
-            if ( events.isMouseWheelDown() || events.MouseClickLeft( { rail.x, rail.y + rail.height - 56, 39, 56 } ) )
+            else if ( events.isMouseWheelDown() )
                 first = std::min( maxFirst, first + 1 );
-            if ( down && events.isMouseLeftButtonPressedInArea( { rail.x, rail.y + 50, 39, rail.height - 106 } ) )
-                first = std::clamp( ( events.getMouseCursorPos().y - rail.y - 63 ) * maxFirst / ( rail.height - 133 ), 0, maxFirst );
             for ( int32_t row = 0; row < 11 && first + row < static_cast<int32_t>( saves.size() ); ++row ) {
                 const auto marker = area( 4 + row );
                 if ( events.MouseClickLeft( { marker.x, marker.y - 2, 693, 34 } ) ) {
@@ -1444,6 +1450,8 @@ namespace
         engine4heroes::Button okayButton{ ImageId::LAYERS_BUTTON_OK, 3, 2 };
         bool dragging = false;
         bool mouseWasDown = false;
+        // The five sliders' mouse handling (heroes4.exe t_scrollbar): army, combat, enemy speed, music, effects volume.
+        std::array<Game::ScrollInput, 5> scrolls;
         engine4heroes::Point dragOffset;
         auto nextBackgroundFrame = std::chrono::steady_clock::now();
         const auto refreshBackground = [&]() {
@@ -1501,23 +1509,21 @@ namespace
                           dialogY + 290, display );
             drawOptionTextLeft( "VSync", dialogX + 550, dialogY + 298, display );
 
-            const auto drawSpeed = [&]( const char * label, const int32_t value, const int32_t minimum, const int32_t maximum, const int32_t titleX, const int32_t titleY,
+            const auto drawSpeed = [&]( const size_t index, const char * label, const int32_t value, const int32_t minimum, const int32_t maximum, const int32_t titleX, const int32_t titleY,
                                         const int32_t sliderX, const int32_t sliderY ) {
                 drawOptionTextLeft( label, dialogX + titleX + 12, dialogY + titleY + 7, display );
                 drawOptionTextLeft( std::to_string( value ), dialogX + titleX + 165, dialogY + titleY + 7, display );
-                const engine4heroes::Rect leftButtonArea{ dialogX + sliderX, dialogY + sliderY, 52, 41 };
-                const engine4heroes::Rect rightButtonArea{ dialogX + sliderX + 147, dialogY + sliderY, 56, 41 };
                 // horizontal_scroll: Up_ 7 Released, 6 Pressed, 5 Disabled; Down_ 3, 2, 1 (5 and 1 are the grey
                 // disabled arrows): pressed while held, disabled at their end of the range.
-                const int32_t leftButtonFrame = value <= minimum ? 5 : eventHandler.isMouseLeftButtonPressedAndHeldInArea( leftButtonArea ) ? 6 : 7;
-                const int32_t rightButtonFrame = value >= maximum ? 1 : eventHandler.isMouseLeftButtonPressedAndHeldInArea( rightButtonArea ) ? 2 : 3;
+                const int32_t leftButtonFrame = value <= minimum ? 5 : scrolls[index].pressedArrow( eventHandler ) < 0 ? 6 : 7;
+                const int32_t rightButtonFrame = value >= maximum ? 1 : scrolls[index].pressedArrow( eventHandler ) > 0 ? 2 : 3;
                 drawSlider( value, minimum, maximum, leftButtonFrame, rightButtonFrame, dialogX + sliderX, dialogY + sliderY, display );
             };
-            drawSpeed( "Army Speed", state.armySpeed, -2, 6, 111, 237, 110, 270 );
-            drawSpeed( "Combat Speed", state.combatSpeed, -2, 5, 113, 323, 110, 355 );
-            drawSpeed( "Enemy Speed", state.enemySpeed, -2, 5, 110, 409, 110, 441 );
-            drawSpeed( "Music Volume", state.musicVolume, 0, 100, 403, 322, 399, 355 );
-            drawSpeed( "Effects Volume", state.soundVolume, 0, 100, 399, 408, 399, 443 );
+            drawSpeed( 0, "Army Speed", state.armySpeed, -2, 6, 111, 237, 110, 270 );
+            drawSpeed( 1, "Combat Speed", state.combatSpeed, -2, 5, 113, 323, 110, 355 );
+            drawSpeed( 2, "Enemy Speed", state.enemySpeed, -2, 5, 110, 409, 110, 441 );
+            drawSpeed( 3, "Music Volume", state.musicVolume, 0, 100, 403, 322, 399, 355 );
+            drawSpeed( 4, "Effects Volume", state.soundVolume, 0, 100, 399, 408, 399, 443 );
 
             cancelButton.setPosition( dialogX + 29, dialogY + 488 );
             okayButton.setPosition( dialogX + 595, dialogY + 488 );
@@ -1526,10 +1532,6 @@ namespace
             display.render();
         };
 
-        const auto sliderValue = []( const int32_t mouseX, const int32_t controlX, const int32_t minimum, const int32_t maximum ) {
-            constexpr int32_t thumbHalfWidth = 14;
-            return std::clamp( minimum + ( mouseX - controlX - 52 - thumbHalfWidth ) * ( maximum - minimum ) / 67, minimum, maximum );
-        };
         redraw();
         if ( preview ) {
             engine4heroes::save( display, "options-popup-preview.png" );
@@ -1540,7 +1542,8 @@ namespace
             const bool mouseDown = eventHandler.isMouseLeftButtonPressed();
             if ( mouseDown && !mouseWasDown ) {
                 const auto mouse = eventHandler.getMouseCursorPos();
-                const std::array<engine4heroes::Rect, 18> controls{ { { dialogX + 100, dialogY + 91, 29, 29 },
+                // The sliders play their own sound (Game::ScrollInput, on an arrow press).
+                const std::array<engine4heroes::Rect, 13> controls{ { { dialogX + 100, dialogY + 91, 29, 29 },
                                                                         { dialogX + 100, dialogY + 123, 29, 29 },
                                                                         { dialogX + 100, dialogY + 155, 29, 29 },
                                                                         { dialogX + 216, dialogY + 91, 29, 29 },
@@ -1552,12 +1555,7 @@ namespace
                                                                         { dialogX + 377, dialogY + 177, 29, 29 },
                                                                         { dialogX + 377, dialogY + 214, 29, 29 },
                                                                         { dialogX + 377, dialogY + 253, 29, 29 },
-                                                                        { dialogX + 377, dialogY + 290, 29, 29 },
-                                                                        { dialogX + 110, dialogY + 270, 203, 41 },
-                                                                        { dialogX + 110, dialogY + 355, 203, 41 },
-                                                                        { dialogX + 110, dialogY + 441, 203, 41 },
-                                                                        { dialogX + 399, dialogY + 355, 203, 41 },
-                                                                        { dialogX + 399, dialogY + 443, 203, 41 } } };
+                                                                        { dialogX + 377, dialogY + 290, 29, 29 } } };
                 const bool isControl = std::any_of( controls.begin(), controls.end(), [&mouse]( const engine4heroes::Rect & area ) { return area & mouse; } )
                                        || eventHandler.isMouseCursorPosInArea( cancelButton.area() ) || eventHandler.isMouseCursorPosInArea( okayButton.area() );
                 if ( isControl )
@@ -1604,34 +1602,26 @@ namespace
             toggle( { dialogX + 377, dialogY + 290, 125, 29 }, state.highFps );
             toggle( { dialogX + 510, dialogY + 290, 136, 29 }, state.vsync );
 
-            const auto updateSlider = [&]( const engine4heroes::Rect & area, int32_t & value, const int32_t minimum, const int32_t maximum ) {
-                if ( eventHandler.isMouseLeftButtonPressedInArea( area ) ) {
-                    value = sliderValue( eventHandler.getMouseCursorPos().x, area.x - 52, minimum, maximum );
+            // Each slider: its left arrow (52 px), the 95 px track with the 28 px thumb, its right arrow (56 px).
+            const auto updateSliderButtons = [&]( const size_t index, const engine4heroes::Rect & sliderArea, int32_t & value, const int32_t minimum,
+                                                  const int32_t maximum ) {
+                Game::ScrollInput & scroll = scrolls[index];
+                scroll.setGeometry( { sliderArea.x, sliderArea.y, 52, sliderArea.height }, { sliderArea.x + 147, sliderArea.y, 56, sliderArea.height },
+                                    { sliderArea.x + 52, sliderArea.y, 95, sliderArea.height }, 28, false );
+                scroll.setRange( minimum, maximum );
+                scroll.setValue( value );
+                if ( scroll.handle( eventHandler, &changed ) ) {
+                    value = scroll.value();
                     changed = true;
                 }
             };
-            const auto updateSliderButtons = [&]( const engine4heroes::Rect & sliderArea, int32_t & value, const int32_t minimum, const int32_t maximum ) {
-                const engine4heroes::Rect leftButtonArea{ sliderArea.x, sliderArea.y, 52, sliderArea.height };
-                const engine4heroes::Rect rightButtonArea{ sliderArea.x + 147, sliderArea.y, 56, sliderArea.height };
-                if ( eventHandler.MouseClickLeft( leftButtonArea ) ) {
-                    value = std::max( minimum, value - 1 );
-                    changed = true;
-                }
-                else if ( eventHandler.MouseClickLeft( rightButtonArea ) ) {
-                    value = std::min( maximum, value + 1 );
-                    changed = true;
-                }
-                else {
-                    updateSlider( { sliderArea.x + 52, sliderArea.y, 95, sliderArea.height }, value, minimum, maximum );
-                }
-            };
-            updateSliderButtons( { dialogX + 110, dialogY + 270, 203, 41 }, state.armySpeed, -2, 6 );
-            updateSliderButtons( { dialogX + 110, dialogY + 355, 203, 41 }, state.combatSpeed, -2, 5 );
-            updateSliderButtons( { dialogX + 110, dialogY + 441, 203, 41 }, state.enemySpeed, -2, 5 );
+            updateSliderButtons( 0, { dialogX + 110, dialogY + 270, 203, 41 }, state.armySpeed, -2, 6 );
+            updateSliderButtons( 1, { dialogX + 110, dialogY + 355, 203, 41 }, state.combatSpeed, -2, 5 );
+            updateSliderButtons( 2, { dialogX + 110, dialogY + 441, 203, 41 }, state.enemySpeed, -2, 5 );
             const int32_t previousMusicVolume = state.musicVolume;
             const int32_t previousSoundVolume = state.soundVolume;
-            updateSliderButtons( { dialogX + 399, dialogY + 355, 203, 41 }, state.musicVolume, 0, 100 );
-            updateSliderButtons( { dialogX + 399, dialogY + 443, 203, 41 }, state.soundVolume, 0, 100 );
+            updateSliderButtons( 3, { dialogX + 399, dialogY + 355, 203, 41 }, state.musicVolume, 0, 100 );
+            updateSliderButtons( 4, { dialogX + 399, dialogY + 443, 203, 41 }, state.soundVolume, 0, 100 );
             if ( state.musicVolume != previousMusicVolume )
                 Music::setVolume( state.musicVolume );
             if ( state.soundVolume != previousSoundVolume )
@@ -2520,6 +2510,8 @@ namespace
         int32_t selected = scenarios.empty() ? -1 : 0;
         int32_t first = 0;
         int32_t descriptionScroll = 0;
+        Game::ScrollInput descriptionScrollInput; // the description box's arrows
+        Game::ScrollInput listScroll; // the scenario list's scroll bar
         constexpr int32_t rowCount = 10;
         int32_t maxFirst{};
         bool dragging = false;
@@ -2861,12 +2853,14 @@ namespace
                 first = std::max( 0, first - 1 );
             if ( events.isMouseWheelDownInArea( { scrollRailX, scrollRailY, scrollCapWidth, scrollTrackTotalHeight } ) )
                 first = std::min( maxFirst, first + 1 );
-            if ( events.MouseClickLeft( { scrollRailX, scrollRailY, scrollCapWidth, scrollTopHeight } ) )
-                first = std::max( 0, first - 1 );
-            if ( events.MouseClickLeft( { scrollRailX, scrollRailY + scrollTopHeight + scrollMiddleHeight, scrollCapWidth, scrollBottomHeight } ) )
-                first = std::min( maxFirst, first + 1 );
-            if ( events.isMouseLeftButtonPressedInArea( { scrollRailX, scrollRailY + scrollTopHeight, scrollCapWidth, scrollMiddleHeight } ) && maxFirst > 0 )
-                first = std::clamp( ( events.getMouseCursorPos().y - scrollRailY - scrollTopHeight ) * maxFirst / scrollThumbTravel, 0, maxFirst );
+            // The list's scroll bar (heroes4.exe t_scrollbar): arrows on press and held, a page on the track, the thumb dragged.
+            listScroll.setGeometry( { scrollRailX, scrollRailY, scrollCapWidth, scrollTopHeight },
+                                    { scrollRailX, scrollRailY + scrollTopHeight + scrollMiddleHeight, scrollCapWidth, scrollBottomHeight },
+                                    { scrollRailX, scrollRailY + scrollTopHeight, scrollCapWidth, scrollMiddleHeight }, scrollMiddleHeight - scrollThumbTravel, true );
+            listScroll.setRange( 0, maxFirst );
+            listScroll.setValue( first );
+            listScroll.handle( events );
+            first = listScroll.value();
 
             // Description box scrolling: recompute how many lines the current description wraps
             // into (same wrap width as rendering) so wheel/drag input can be clamped correctly.
@@ -2901,10 +2895,14 @@ namespace
                         descriptionScroll = std::max( 0, descriptionScroll - 1 );
                     if ( events.isMouseWheelDownInArea( descScrollArea ) )
                         descriptionScroll = std::min( descMaxScroll, descriptionScroll + 1 );
-                    if ( events.MouseClickLeft( { descScrollRailX, descScrollRailY, descScrollCapWidth, descScrollTopHeight } ) )
-                        descriptionScroll = std::max( 0, descriptionScroll - 1 );
-                    if ( events.MouseClickLeft( { descScrollRailX, descScrollRailY + descScrollTopHeight, descScrollCapWidth, descScrollBottomHeight } ) )
-                        descriptionScroll = std::min( descMaxScroll, descriptionScroll + 1 );
+                    // Its two arrows (no track): on press and held, as every scroll bar's.
+                    descriptionScrollInput.setGeometry( { descScrollRailX, descScrollRailY, descScrollCapWidth, descScrollTopHeight },
+                                                        { descScrollRailX, descScrollRailY + descScrollTopHeight, descScrollCapWidth, descScrollBottomHeight },
+                                                        { descScrollRailX, descScrollRailY + descScrollTopHeight, descScrollCapWidth, 0 }, 0, true );
+                    descriptionScrollInput.setRange( 0, descMaxScroll );
+                    descriptionScrollInput.setValue( descriptionScroll );
+                    descriptionScrollInput.handle( events );
+                    descriptionScroll = descriptionScrollInput.value();
                 }
             }
 
@@ -3201,7 +3199,12 @@ namespace Game
         const engine4heroes::Rect leftArrow{ x + bar.x, y + bar.y, 52, 41 };
         const engine4heroes::Rect rightArrow{ x + bar.x + bar.width - 56, y + bar.y, 56, 41 };
         const engine4heroes::Rect track{ x + bar.x + 52, y + bar.y, std::max( 28, bar.width - 52 - 56 ), 40 };
-        const auto thumbX = [&]() { return track.x + ( maximum > minimum ? ( dest - minimum ) * ( track.width - 28 ) / ( maximum - minimum ) : 0 ); };
+        Game::ScrollInput scroll; // heroes4.exe's t_scrollbar handling
+        scroll.setGeometry( leftArrow, rightArrow, track, 28, false );
+        scroll.setRange( minimum, maximum );
+        scroll.setPage( page );
+        scroll.setValue( dest );
+        const auto thumbX = [&]() { return track.x + scroll.thumbOffset(); };
 
         const auto redraw = [&]() {
             engine4heroes::Copy( snapshot, display );
@@ -3233,8 +3236,8 @@ namespace Game
             }
             // The arrows as the options sliders: pressed while held, disabled at their end of the range
             // (Up_ 7 Released, 6 Pressed, 5 Disabled; Down_ 3, 2, 1).
-            const uint32_t leftLook = dest <= minimum ? 5 : eventHandler.isMouseLeftButtonPressedAndHeldInArea( leftArrow ) ? 6 : 7;
-            const uint32_t rightLook = dest >= maximum ? 1 : eventHandler.isMouseLeftButtonPressedAndHeldInArea( rightArrow ) ? 2 : 3;
+            const uint32_t leftLook = dest <= minimum ? 5 : scroll.pressedArrow( eventHandler ) < 0 ? 6 : 7;
+            const uint32_t rightLook = dest >= maximum ? 1 : scroll.pressedArrow( eventHandler ) > 0 ? 2 : 3;
             engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, leftLook ), display, leftArrow.x, leftArrow.y );
             for ( int32_t tx = track.x; tx < track.x + track.width; tx += 95 ) {
                 const engine4heroes::Sprite & piece = Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 0 );
@@ -3252,8 +3255,6 @@ namespace Game
             engine4heroes::Copy( snapshot, display );
             return dest;
         }
-        bool draggingThumb = false;
-        int32_t lastArrowHeld = 0;
         while ( eventHandler.HandleEvents( true, true ) ) {
             // The figures move on: only a box whose picture changed is redrawn.
             if ( paintBox ) {
@@ -3264,48 +3265,10 @@ namespace Game
                         display.render( area );
                 }
             }
-            bool changed = false;
-            const engine4heroes::Point mouse = eventHandler.getMouseCursorPos();
-            const bool leftDown = ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_MASK( SDL_BUTTON_LEFT ) ) != 0;
-            if ( eventHandler.MouseClickLeft( leftArrow ) && dest > minimum ) {
-                --dest;
+            bool changed = false; // also when an arrow's pressed look changes
+            if ( scroll.handle( eventHandler, &changed ) ) {
+                dest = scroll.value();
                 changed = true;
-            }
-            else if ( eventHandler.MouseClickLeft( rightArrow ) && dest < maximum ) {
-                ++dest;
-                changed = true;
-            }
-            if ( leftDown && eventHandler.isMouseLeftButtonPressedInArea( track ) ) {
-                const int32_t thumb = thumbX();
-                if ( !draggingThumb && ( mouse.x < thumb || mouse.x >= thumb + 28 ) && eventHandler.MouseClickLeft( track ) ) {
-                    // A click beside the thumb moves it a page.
-                    dest = std::clamp( dest + ( mouse.x < thumb ? -page : page ), minimum, maximum );
-                    changed = true;
-                }
-                else if ( mouse.x >= thumb && mouse.x < thumb + 28 ) {
-                    draggingThumb = true;
-                }
-            }
-            if ( draggingThumb ) {
-                if ( !leftDown ) {
-                    draggingThumb = false;
-                }
-                else if ( maximum > minimum ) {
-                    const int32_t wanted = minimum + ( ( mouse.x - track.x - 14 ) * ( maximum - minimum ) + ( track.width - 28 ) / 2 ) / std::max( 1, track.width - 28 );
-                    const int32_t clamped = std::clamp( wanted, minimum, maximum );
-                    if ( clamped != dest ) {
-                        dest = clamped;
-                        changed = true;
-                    }
-                }
-            }
-            {
-                // An arrow pressed or let go changes its look.
-                const int32_t arrowHeld = eventHandler.isMouseLeftButtonPressedAndHeldInArea( leftArrow ) ? 1 : eventHandler.isMouseLeftButtonPressedAndHeldInArea( rightArrow ) ? 2 : 0;
-                if ( arrowHeld != lastArrowHeld ) {
-                    lastArrowHeld = arrowHeld;
-                    changed = true;
-                }
             }
             changed |= okayButton.setReleaseIndex( eventHandler.isMouseCursorPosInArea( okayButton.area() ) ? 1 : 3 );
             changed |= cancelButton.setReleaseIndex( eventHandler.isMouseCursorPosInArea( cancelButton.area() ) ? 1 : 3 );

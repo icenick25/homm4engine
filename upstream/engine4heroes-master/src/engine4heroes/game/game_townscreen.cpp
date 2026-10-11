@@ -43,6 +43,7 @@
 #include "cursor.h"
 #include "game_assets.h"
 #include "game_mainmenu.h"
+#include "game_scrollbar.h"
 #include "game_scrollmenu.h"
 #include "game_spells.h"
 #include "game_town.h"
@@ -274,7 +275,8 @@ namespace
         static std::map<std::string, std::vector<Piece>> cache;
         static const std::map<std::string, std::string> kinds{ { "buy_button", "buy" },     { "cancel_button", "cancel" }, { "close_button", "close" },
                                                                { "ok_button", "ok" },       { "purchase_all_button", "max" }, { "max_button", "max" },
-                                                               { "castle_close_button", "ok" }, { "sell_button", "buy" } };
+                                                               { "castle_close_button", "ok" }, { "sell_button", "buy" },
+                                                               { "guild_close_button", "mage_guild.close" } };
         const auto kind = kinds.find( name );
         if ( kind == kinds.end() )
             return nullptr;
@@ -481,6 +483,17 @@ namespace
                 pieces.push_back( std::move( piece ) );
             }
             view.layout = makeLayout( std::move( pieces ) );
+            // The close button (heroes4.exe 0x007606F2: a t_button of "button.mage_guild.close", art cache 0x00ABDFA0, at the marker's top left):
+            // its 82x47 art from there, which is also where it takes clicks - not the 36x27 marker.
+            for ( Button & b : view.layout.buttons )
+                if ( b.name == "close_button" ) {
+                    b.name = "guild_close_button";
+                    if ( const std::vector<Piece> * art = standAloneButton( b.name ) )
+                        for ( const Piece & look : *art ) {
+                            b.area.width = std::max( b.area.width, look.sprite.width() );
+                            b.area.height = std::max( b.area.height, look.sprite.height() );
+                        }
+                }
             view.offsetX = 0;
             view.offsetY = 0;
             return true;
@@ -1317,6 +1330,29 @@ namespace
         return value < 0 ? "-" + digits : digits;
     }
 
+    // An amount for a small tag: as withCommas below a million, then in millions with three digits at most ("1.23M",
+    // "12.3M", "123M"), rounded down. A deliberate difference (user request, 2026-10-11): heroes4.exe writes the
+    // whole number, which outgrows the town panel's 59 px material tags.
+    std::string shortAmount( const int32_t value )
+    {
+        const int64_t magnitude = value < 0 ? -static_cast<int64_t>( value ) : static_cast<int64_t>( value );
+        if ( magnitude < 1000000 )
+            return withCommas( value );
+        const int64_t millions = magnitude / 1000000;
+        const int64_t rest = magnitude % 1000000;
+        std::string text = std::to_string( millions );
+        const int32_t decimals = millions < 10 ? 2 : millions < 100 ? 1 : 0;
+        if ( decimals > 0 ) {
+            std::string fraction = std::to_string( rest / ( decimals == 2 ? 10000 : 100000 ) );
+            fraction.insert( 0, static_cast<size_t>( decimals ) - fraction.size(), '0' );
+            while ( !fraction.empty() && fraction.back() == '0' )
+                fraction.pop_back();
+            if ( !fraction.empty() )
+                text += "." + fraction;
+        }
+        return ( value < 0 ? "-" : "" ) + text + "M";
+    }
+
     // A creature name as a title ("halflings" -> "Halflings"): the table keeps most in lower case.
     std::string titleCase( std::string text )
     {
@@ -1547,10 +1583,12 @@ namespace
                 engine4heroes::Blit( frame->sprite, output, frame->sprite.x() + dx, frame->sprite.y() + dy );
             if ( const Piece * bar = barFor( cell.state ) )
                 engine4heroes::Blit( bar->sprite, output, bar->sprite.x() + dx, bar->sprite.y() + dy );
+            // The name in prose_antique.18 - a deliberate difference (user request, 2026-10-11): heroes4.exe (FUN_005A67A0)
+            // gives the 32 px building_text box the font for half its height, .16, which reads small on the bars.
             if ( label != nullptr )
                 if ( const Game::Town::BuildingInfo * info = Game::Town::buildingInfo( factionIndex, cell.building ) )
                     drawCentred( info->name, { label->sprite.x() + dx, label->sprite.y() + dy, label->sprite.width(), label->sprite.height() },
-                                 engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, output );
+                                 engine4heroes::FontSize::ADVENTURE_MESSAGE, engine4heroes::FontColor::GRAY, output );
             const bool crossed = cell.state == Game::Town::BuildState::NotAllowed || cell.state == Game::Town::BuildState::Requirements
                                  || cell.state == Game::Town::BuildState::CannotAfford;
             if ( crossed && cross != nullptr )
@@ -1656,7 +1694,9 @@ namespace
         int32_t minimum{ 0 };
         int32_t maximum{ 0 };
         int32_t value{ 0 };
-        bool dragging{ false };
+        // The mouse handling (heroes4.exe t_scrollbar): arrows act on press and repeat while held, a page on the
+        // track, the thumb dragged.
+        Game::ScrollInput input;
         // The arrows grey out at their end of the range. The recruit dialog's never do: heroes4.exe shows
         // both green at 1 of 1 (user screenshot, 2026-10-02).
         bool greyEnds{ true };
@@ -1683,9 +1723,9 @@ namespace
         void draw( engine4heroes::Image & output, const LocalEvent * events = nullptr ) const
         {
             const engine4heroes::Rect t = track();
-            const auto held = [events]( const engine4heroes::Rect & area ) { return events != nullptr && events->isMouseLeftButtonPressedAndHeldInArea( area ); };
-            const uint32_t leftLook = greyEnds && value <= minimum ? 5 : held( leftArrow() ) ? 6 : 7;
-            const uint32_t rightLook = greyEnds && value >= maximum ? 1 : held( rightArrow() ) ? 2 : 3;
+            const auto held = [this, events]( const int32_t arrow ) { return events != nullptr && input.pressedArrow( *events ) == arrow; };
+            const uint32_t leftLook = greyEnds && value <= minimum ? 5 : held( -1 ) ? 6 : 7;
+            const uint32_t rightLook = greyEnds && value >= maximum ? 1 : held( 1 ) ? 2 : 3;
             engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, leftLook ), output, bar.x, bar.y );
             for ( int32_t tx = t.x; tx < t.x + t.width; tx += 95 ) {
                 const engine4heroes::Sprite & piece = Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 0 );
@@ -1695,32 +1735,19 @@ namespace
             engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_CONTROL_HORIZONTAL_SCROLL, 4 ), output, thumbX(), t.y + 2 );
         }
         // True when the value changed.
-        bool handle( LocalEvent & events )
+        bool dragging() const
         {
-            const int32_t before = value;
-            const engine4heroes::Point mouse = events.getMouseCursorPos();
-            const bool leftDown = events.isMouseLeftButtonPressed();
-            const engine4heroes::Rect t = track();
-            if ( events.MouseClickLeft( leftArrow() ) )
-                value = std::max( minimum, value - 1 );
-            else if ( events.MouseClickLeft( rightArrow() ) )
-                value = std::min( maximum, value + 1 );
-            if ( leftDown && events.isMouseLeftButtonPressedInArea( t ) ) {
-                const int32_t thumb = thumbX();
-                const int32_t page = std::max( 1, ( maximum - minimum + 4 ) / 5 );
-                if ( !dragging && ( mouse.x < thumb || mouse.x >= thumb + 28 ) && events.MouseClickLeft( t ) )
-                    value = std::clamp( value + ( mouse.x < thumb ? -page : page ), minimum, maximum );
-                else if ( mouse.x >= thumb && mouse.x < thumb + 28 )
-                    dragging = true;
-            }
-            if ( dragging ) {
-                if ( !leftDown )
-                    dragging = false;
-                else if ( maximum > minimum )
-                    value = std::clamp( minimum + ( ( mouse.x - t.x - 14 ) * ( maximum - minimum ) + ( t.width - 28 ) / 2 ) / std::max( 1, t.width - 28 ), minimum,
-                                        maximum );
-            }
-            return value != before;
+            return input.dragging();
+        }
+        // True when the value changed; `looksChanged` (when given) is set when an arrow's pressed look changes.
+        bool handle( LocalEvent & events, bool * looksChanged = nullptr )
+        {
+            input.setGeometry( leftArrow(), rightArrow(), track(), 28, false );
+            input.setRange( minimum, maximum );
+            input.setValue( value );
+            const bool changed = input.handle( events, looksChanged );
+            value = input.value();
+            return changed;
         }
     };
 
@@ -1899,7 +1926,6 @@ namespace
             creatureBox = engine4heroes::Rect{ box->sprite.x() + view.offsetX, box->sprite.y() + view.offsetY, box->sprite.width(), box->sprite.height() };
         int32_t chosen = 0;
         engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
-        int32_t lastArrowHeld = 0;
         while ( events.HandleEvents( true, true ) ) {
             if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() )
                 break;
@@ -1916,7 +1942,9 @@ namespace
                 chosen = slider.value;
                 break;
             }
-            bool changed = slider.handle( events );
+            bool changed = false; // also when an arrow's pressed look changes
+            if ( slider.handle( events, &changed ) )
+                changed = true;
             for ( const auto & [area, id] : portalRings ) {
                 if ( id == portalTown->townPortalCreature || !clickSound( events, area ) )
                     continue;
@@ -1931,12 +1959,6 @@ namespace
                 slider.minimum = std::min( 1, slider.maximum );
                 slider.value = slider.maximum;
                 preview = Game::creaturePreviewPainter( creature->id );
-                changed = true;
-            }
-            // An arrow pressed or let go changes its look.
-            const int32_t arrowHeld = events.isMouseLeftButtonPressedAndHeldInArea( slider.leftArrow() ) ? 1 : events.isMouseLeftButtonPressedAndHeldInArea( slider.rightArrow() ) ? 2 : 0;
-            if ( arrowHeld != lastArrowHeld ) {
-                lastArrowHeld = arrowHeld;
                 changed = true;
             }
             engine4heroes::Rect hover{ -1, -1, 0, 0 };
@@ -2969,6 +2991,30 @@ namespace Game
             engine4heroes::Blit( thumb->sprite, output, x + thumb->sprite.x(), thumbY );
         }
 
+        // The mouse on a vertical_scroll bar in `box`, as drawTownListScrollbar draws it (Up 50 px, Down 56 px, the
+        // thumb between), moving `offset` within 0 .. `maximum` (heroes4.exe t_scrollbar, Game::ScrollInput), and the
+        // mouse wheel (over `wheelArea` when given, else anywhere). True when the offset moved; `looksChanged` (when
+        // given) is set when an arrow's pressed look changes.
+        bool handleVerticalScroll( Game::ScrollInput & input, const engine4heroes::Rect & box, size_t & offset, const size_t maximum, LocalEvent & events,
+                                   const std::optional<engine4heroes::Rect> & wheelArea = std::nullopt, bool * looksChanged = nullptr )
+        {
+            static const std::vector<Piece> art = loadPieces( "layers.control.vertical_scroll.h4d" );
+            const Piece * thumb = findPiece( art, "thumb" );
+            input.setGeometry( { box.x, box.y, box.width, 50 }, { box.x, box.y + box.height - 56, box.width, 56 },
+                               { box.x, box.y + 50, box.width, std::max( 0, box.height - 106 ) }, thumb != nullptr ? thumb->sprite.height() : 0, true );
+            input.setRange( 0, static_cast<int32_t>( maximum ) );
+            input.setValue( static_cast<int32_t>( std::min( offset, maximum ) ) );
+            input.handle( events, looksChanged );
+            int32_t value = input.value();
+            if ( wheelArea ? events.isMouseWheelUpInArea( *wheelArea ) : events.isMouseWheelUp() )
+                value = std::max( 0, value - 1 );
+            else if ( wheelArea ? events.isMouseWheelDownInArea( *wheelArea ) : events.isMouseWheelDown() )
+                value = std::min( static_cast<int32_t>( maximum ), value + 1 );
+            const bool moved = static_cast<size_t>( value ) != offset;
+            offset = static_cast<size_t>( value );
+            return moved;
+        }
+
         struct TownListView
         {
             const TownContext * context{ nullptr };
@@ -3057,8 +3103,8 @@ namespace Game
                                                                                          "sulfur_number", "mercury_number", "gems_number" };
                 for ( size_t m = 0; m < numbers.size(); ++m )
                     if ( const Piece * tag = panel.find( numbers[m] ) )
-                        // 2 px above the tag's centre (user request, 2026-09-27).
-                        drawCentred( withCommas( ( *materials )[m] ), { tag->rect().x, tag->rect().y - 2, tag->rect().width, tag->rect().height },
+                        // 2 px above the tag's centre (user request, 2026-09-27); shortened from a million (shortAmount).
+                        drawCentred( shortAmount( ( *materials )[m] ), { tag->rect().x, tag->rect().y - 2, tag->rect().width, tag->rect().height },
                                      engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, output );
             }
             if ( town != nullptr )
@@ -3066,9 +3112,12 @@ namespace Game
             drawTownList( output, panel, list, events );
 
             if ( const Piece * title = panel.find( "town_name" ) ) {
-                // Dark writing on the parchment scroll, like every other scroll's text.
-                const engine4heroes::Text text{ name.empty() ? std::string( townName( faction ) ) : name, { engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY } };
+                // Dark writing on the parchment scroll, like every other scroll's text, in the font heroes4.exe gives
+                // the box's height (FUN_008AC0C0 -> FUN_00875BC0: the 23 px Town_Name of the 1280 / 1024 layouts gets
+                // prose_antique.22, the 800 layout's 27 px one .26).
                 const engine4heroes::Rect r = title->rect();
+                const engine4heroes::Text text{ name.empty() ? std::string( townName( faction ) ) : name,
+                                                { engine4heroes::fontForBoxHeight( r.height ), engine4heroes::FontColor::GRAY } };
                 text.draw( r.x + ( r.width - text.width() ) / 2, r.y + ( r.height - text.height() ) / 2 + 2, output );
             }
         }
@@ -3629,7 +3678,7 @@ namespace Game
         int32_t mode = lists[0].empty() ? 1 : 0;
         std::array<int32_t, 2> selected{ 0, 0 };
         std::array<int32_t, 2> offsets{ 0, 0 };
-        bool scrollDragging = false;
+        Game::ScrollInput scrollInput; // the location list's scrollbar (heroes4.exe t_scrollbar)
         TownArmy caravan{};
         std::array<TownArmy, 2> rows{};
         bool twoRows = false;
@@ -4100,27 +4149,14 @@ namespace Game
             }
             // The scrollbar: the arrows a row at a time, the track a page (4 rows), the thumb dragged.
             if ( scrollable && maximumOffset() > 0 ) {
-                const engine4heroes::Point mouse = events.getMouseCursorPos();
-                const engine4heroes::Rect trackArea{ scrollX, trackTop, upArea.width, trackBottom - trackTop };
-                const int32_t before = currentOffset();
-                if ( clickSound( events, upArea ) )
-                    currentOffset() = std::max( 0, currentOffset() - 1 );
-                else if ( clickSound( events, downArea ) )
-                    currentOffset() = std::min( maximumOffset(), currentOffset() + 1 );
-                else if ( events.isMouseLeftButtonPressedInArea( trackArea ) ) {
-                    const int32_t top = thumbY();
-                    if ( mouse.y >= top && mouse.y < top + thumb->sprite.height() )
-                        scrollDragging = true;
-                    else if ( !scrollDragging && events.MouseClickLeft( trackArea ) )
-                        currentOffset() = std::clamp( currentOffset() + ( mouse.y < top ? -visible : visible ), 0, maximumOffset() );
+                scrollInput.setGeometry( upArea, downArea, { scrollX, trackTop, upArea.width, trackBottom - trackTop }, thumb->sprite.height(), true );
+                scrollInput.setRange( 0, maximumOffset() );
+                scrollInput.setPage( visible );
+                scrollInput.setValue( currentOffset() );
+                if ( scrollInput.handle( events, &changed ) ) {
+                    currentOffset() = scrollInput.value();
+                    changed = true;
                 }
-                if ( scrollDragging ) {
-                    if ( !events.isMouseLeftButtonPressed() )
-                        scrollDragging = false;
-                    else if ( thumbTravel > 0 )
-                        currentOffset() = std::clamp( ( ( mouse.y - trackTop - thumb->sprite.height() / 2 ) * maximumOffset() + thumbTravel / 2 ) / thumbTravel, 0, maximumOffset() );
-                }
-                changed = changed || currentOffset() != before;
             }
             engine4heroes::Rect hover{ -1, -1, 0, 0 };
             for ( const Button & b : view.layout.buttons )
@@ -4233,7 +4269,7 @@ namespace Game
         const int32_t trackBottom = downArea.y;
         const int32_t thumbTravel = scrollable ? std::max( 0, trackBottom - trackTop - thumb->sprite.height() ) : 0;
         int32_t offset = 0;
-        bool scrollDragging = false;
+        Game::ScrollInput scrollInput; // the caravans' scrollbar (heroes4.exe t_scrollbar)
         const int32_t maximumOffset = std::max( 0, static_cast<int32_t>( caravans.size() ) - visible );
         const auto thumbY = [&]() { return trackTop + ( maximumOffset > 0 ? offset * thumbTravel / maximumOffset : 0 ); };
 
@@ -4361,27 +4397,14 @@ namespace Game
             else if ( events.isMouseWheelDown() && offset < maximumOffset )
                 ++offset;
             if ( scrollable && maximumOffset > 0 ) {
-                const engine4heroes::Point mouse = events.getMouseCursorPos();
-                const engine4heroes::Rect trackArea{ scrollX, trackTop, upArea.width, trackBottom - trackTop };
-                if ( clickSound( events, upArea ) )
-                    offset = std::max( 0, offset - 1 );
-                else if ( clickSound( events, downArea ) )
-                    offset = std::min( maximumOffset, offset + 1 );
-                else if ( events.isMouseLeftButtonPressedInArea( trackArea ) ) {
-                    const int32_t top = thumbY();
-                    if ( mouse.y >= top && mouse.y < top + thumb->sprite.height() )
-                        scrollDragging = true;
-                    else if ( !scrollDragging && events.MouseClickLeft( trackArea ) )
-                        offset = std::clamp( offset + ( mouse.y < top ? -visible : visible ), 0, maximumOffset );
-                }
-                if ( scrollDragging ) {
-                    if ( !events.isMouseLeftButtonPressed() )
-                        scrollDragging = false;
-                    else if ( thumbTravel > 0 )
-                        offset = std::clamp( ( ( mouse.y - trackTop - thumb->sprite.height() / 2 ) * maximumOffset + thumbTravel / 2 ) / thumbTravel, 0, maximumOffset );
-                }
+                scrollInput.setGeometry( upArea, downArea, { scrollX, trackTop, upArea.width, trackBottom - trackTop }, thumb->sprite.height(), true );
+                scrollInput.setRange( 0, maximumOffset );
+                scrollInput.setPage( visible );
+                scrollInput.setValue( offset );
+                if ( scrollInput.handle( events, &changed ) )
+                    offset = scrollInput.value();
             }
-            changed = offset != before;
+            changed = changed || offset != before;
             engine4heroes::Rect hover{ -1, -1, 0, 0 };
             for ( const std::optional<engine4heroes::Rect> & area : { closeArea, std::optional<engine4heroes::Rect>( upArea ), std::optional<engine4heroes::Rect>( downArea ) } )
                 if ( area && events.isMouseCursorPosInArea( *area ) )
@@ -4605,7 +4628,7 @@ namespace Game
             return;
         engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
         bool lastHeld = false;
-        bool scrollDragging = false;
+        Game::ScrollInput scrollInput; // the caravans' scrollbar (heroes4.exe t_scrollbar)
         while ( events.HandleEvents( true, true ) ) {
             if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) )
                 break;
@@ -4649,25 +4672,12 @@ namespace Game
             else if ( events.isMouseWheelDown() && offset < maximumOffset() )
                 ++offset;
             if ( scrollable && maximumOffset() > 0 ) {
-                const engine4heroes::Point mouse = events.getMouseCursorPos();
-                const engine4heroes::Rect trackArea{ scrollX, trackTop, upArea.width, trackBottom - trackTop };
-                if ( clickSound( events, upArea ) )
-                    offset = std::max( 0, offset - 1 );
-                else if ( clickSound( events, downArea ) )
-                    offset = std::min( maximumOffset(), offset + 1 );
-                else if ( events.isMouseLeftButtonPressedInArea( trackArea ) ) {
-                    const int32_t top = thumbY();
-                    if ( mouse.y >= top && mouse.y < top + thumb->sprite.height() )
-                        scrollDragging = true;
-                    else if ( !scrollDragging && events.MouseClickLeft( trackArea ) )
-                        offset = std::clamp( offset + ( mouse.y < top ? -visible : visible ), 0, maximumOffset() );
-                }
-                if ( scrollDragging ) {
-                    if ( !events.isMouseLeftButtonPressed() )
-                        scrollDragging = false;
-                    else if ( thumbTravel > 0 )
-                        offset = std::clamp( ( ( mouse.y - trackTop - thumb->sprite.height() / 2 ) * maximumOffset() + thumbTravel / 2 ) / thumbTravel, 0, maximumOffset() );
-                }
+                scrollInput.setGeometry( upArea, downArea, { scrollX, trackTop, upArea.width, trackBottom - trackTop }, thumb->sprite.height(), true );
+                scrollInput.setRange( 0, maximumOffset() );
+                scrollInput.setPage( visible );
+                scrollInput.setValue( offset );
+                if ( scrollInput.handle( events, &changed ) )
+                    offset = scrollInput.value();
             }
             changed = changed || offset != before;
             engine4heroes::Rect hover{ -1, -1, 0, 0 };
@@ -4960,7 +4970,7 @@ namespace Game
         const std::vector<engine4heroes::Rect> listRows = townListRows( panel );
         const size_t listMaximum = context.townList.size() > listRows.size() ? context.townList.size() - listRows.size() : 0;
         size_t townListOffset = 0;
-        bool listThumbDragged = false; // the town list scroll bar's thumb is held
+        Game::ScrollInput listScroll; // the town list's scroll bar (heroes4.exe t_scrollbar)
         if ( context.townListCurrent >= 0 && !listRows.empty() && static_cast<size_t>( context.townListCurrent ) >= listRows.size() )
             townListOffset = std::min( listMaximum, static_cast<size_t>( context.townListCurrent ) + 1 - listRows.size() );
         // Opened from the list: it stays where it was while the shown town is in view (user request,
@@ -5784,45 +5794,19 @@ namespace Game
                                                         listRows.back().y + listRows.back().height - listRows.front().y };
                     const Piece * bar = panel.find( "scrollbar" );
                     const engine4heroes::Rect barArea = bar != nullptr ? bar->rect() : engine4heroes::Rect{ 0, 0, 0, 0 };
-                    // The thumb drags (the list follows it along the track) and a click beside it
-                    // moves a page, as the adventure map's lists (scrollTrack); the track and thumb as
-                    // drawTownListScrollbar lays them out (Up 50 px, Down 56 px, Thumb 27 px).
+                    // The scroll bar as drawTownListScrollbar lays it out (Up 50 px, Down 56 px, the thumb between),
+                    // a page the rows shown; the wheel over the list.
                     if ( bar != nullptr ) {
-                        const int32_t trackTop = barArea.y + 50, trackBottom = barArea.y + barArea.height - 56;
-                        const int32_t travel = std::max( 1, trackBottom - trackTop - 27 );
-                        const int32_t thumbY = trackTop + static_cast<int32_t>( std::min( townListOffset, listMaximum ) * static_cast<size_t>( travel ) / listMaximum );
-                        const engine4heroes::Rect track{ barArea.x, trackTop, barArea.width, trackBottom - trackTop };
-                        const engine4heroes::Rect thumb{ barArea.x, thumbY, barArea.width, 27 };
-                        const engine4heroes::Point pointer = events.getMouseCursorPos();
-                        const size_t page = listRows.size();
-                        size_t next = townListOffset;
-                        if ( !events.isMouseLeftButtonPressed() ) {
-                            if ( listThumbDragged )
-                                events.MouseClickLeft(); // letting go of the thumb is not a click on the track
-                            listThumbDragged = false;
-                        }
-                        else if ( !listThumbDragged && events.isMouseLeftButtonPressedInArea( thumb ) )
-                            listThumbDragged = true;
-                        if ( listThumbDragged ) {
-                            const int32_t along = std::clamp( pointer.y - trackTop - 13, 0, travel );
-                            next = ( static_cast<size_t>( along ) * listMaximum + static_cast<size_t>( travel ) / 2 ) / static_cast<size_t>( travel );
-                        }
-                        else if ( events.MouseClickLeft( track ) )
-                            next = pointer.y < thumbY ? ( townListOffset > page ? townListOffset - page : 0 ) : std::min( listMaximum, townListOffset + page );
-                        if ( next != townListOffset ) {
-                            townListOffset = next;
+                        listScroll.setPage( static_cast<int32_t>( listRows.size() ) );
+                        if ( handleVerticalScroll( listScroll, barArea, townListOffset, listMaximum, events, listArea, &handled ) )
                             handled = true;
-                        }
                     }
-                    int32_t step = 0;
-                    if ( events.isMouseWheelUpInArea( listArea ) || ( bar != nullptr && clickSound( events, { barArea.x, barArea.y, barArea.width, 50 } ) ) )
-                        step = -1;
-                    else if ( events.isMouseWheelDownInArea( listArea )
-                              || ( bar != nullptr && clickSound( events, { barArea.x, barArea.y + barArea.height - 56, barArea.width, 56 } ) ) )
-                        step = 1;
-                    const size_t next = static_cast<size_t>( std::clamp<int64_t>( static_cast<int64_t>( townListOffset ) + step, 0, static_cast<int64_t>( listMaximum ) ) );
-                    if ( next != townListOffset ) {
-                        townListOffset = next;
+                    else if ( events.isMouseWheelUpInArea( listArea ) && townListOffset > 0 ) {
+                        --townListOffset;
+                        handled = true;
+                    }
+                    else if ( events.isMouseWheelDownInArea( listArea ) && townListOffset < listMaximum ) {
+                        ++townListOffset;
                         handled = true;
                     }
                 }
@@ -5909,6 +5893,11 @@ namespace Game
         return path;
     }
 
+    std::string shortMaterialAmount( const int32_t amount )
+    {
+        return shortAmount( amount );
+    }
+
     void setObjectDialogPreview( const std::string & path )
     {
         objectDialogPreviewPath() = path;
@@ -5958,6 +5947,7 @@ namespace Game
         const size_t maximumOffset = destinations.size() > 3 ? destinations.size() - 3 : 0;
         const std::optional<engine4heroes::Rect> bar = maximumOffset > 0 ? areaOf( "slide_bar" ) : std::nullopt;
         size_t offset = 0;
+        Game::ScrollInput scroll; // the slide bar (heroes4.exe t_scrollbar)
         size_t selected = 0;
 
         engine4heroes::Image under;
@@ -6028,18 +6018,8 @@ namespace Game
                     changed = true;
                 }
             }
-            if ( bar ) {
-                const engine4heroes::Rect up{ bar->x, bar->y, bar->width, 50 };
-                const engine4heroes::Rect down{ bar->x, bar->y + bar->height - 56, bar->width, 56 };
-                if ( ( events.MouseClickLeft( up ) || events.isMouseWheelUp() ) && offset > 0 ) {
-                    --offset;
-                    changed = true;
-                }
-                if ( ( events.MouseClickLeft( down ) || events.isMouseWheelDown() ) && offset < maximumOffset ) {
-                    ++offset;
-                    changed = true;
-                }
-            }
+            if ( bar && handleVerticalScroll( scroll, *bar, offset, maximumOffset, events, std::nullopt, &changed ) )
+                changed = true;
             engine4heroes::Rect hover{ -1, -1, 0, 0 };
             for ( const Button & b : view.layout.buttons )
                 if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
@@ -6700,7 +6680,7 @@ namespace Game
                     changed = true;
                 }
             }
-            if ( slider.maximum > 0 && slider.handle( events ) )
+            if ( slider.maximum > 0 && slider.handle( events, &changed ) )
                 changed = true;
             if ( const Button * max = view.layout.button( "max_button" ); max != nullptr && clickSound( events, buttonArea( *max ) ) ) {
                 slider.value = slider.maximum;
@@ -6723,13 +6703,7 @@ namespace Game
             for ( const Button & b : view.layout.buttons )
                 if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
                     hover = buttonArea( b );
-            // The slider's arrows press like buttons (Slider::draw): pressing one only changes the
-            // value on release, so its Pressed look needs a redraw of its own.
-            if ( slider.maximum > 0 )
-                for ( const engine4heroes::Rect & arrow : { slider.leftArrow(), slider.rightArrow() } )
-                    if ( events.isMouseCursorPosInArea( arrow ) )
-                        hover = arrow;
-            const bool held = events.isMouseLeftButtonPressedInArea( hover ) || slider.dragging;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover ) || slider.dragging();
             if ( changed || !( hover == lastHover ) || held != lastHeld ) {
                 lastHover = hover;
                 lastHeld = held;
@@ -7077,7 +7051,7 @@ namespace Game
         const engine4heroes::Rect listArea = viewsArea ? *viewsArea : engine4heroes::Rect{ viewOrigin.x, viewOrigin.y, 711, 457 };
         engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
         bool lastHeld = false;
-        bool thumbDragged = false;
+        Game::ScrollInput listScroll; // the list's scroll bar (heroes4.exe t_scrollbar)
         KingdomOverviewChoice chosen;
         while ( events.HandleEvents( true, true ) ) {
             if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) || events.MouseClickRight() )
@@ -7092,7 +7066,6 @@ namespace Game
                 if ( const Button * b = view.layout.button( name ); b != nullptr && clickSound( events, buttonArea( *b ) ) ) {
                     shown = to;
                     offset = 0;
-                    thumbDragged = false;
                     changed = true;
                 }
             if ( shown == Shown::Towns ) {
@@ -7127,36 +7100,16 @@ namespace Game
             if ( maximumOffset() > 0 ) {
                 const size_t maximum = maximumOffset();
                 const std::optional<engine4heroes::Rect> bar = areaOf( "scrollbar" );
+                // The scroll bar as drawTownListScrollbar lays it out, a page the rows shown; the wheel over the list.
                 size_t next = offset;
                 if ( bar ) {
-                    // The thumb drags (the list follows it along the track) and a click beside it moves a
-                    // page; track and thumb as drawTownListScrollbar lays them out (Up 50, Down 56, Thumb 27).
-                    const int32_t trackTop = bar->y + 50, trackBottom = bar->y + bar->height - 56;
-                    const int32_t travel = std::max( 1, trackBottom - trackTop - 27 );
-                    const int32_t thumbY = trackTop + static_cast<int32_t>( std::min( offset, maximum ) * static_cast<size_t>( travel ) / maximum );
-                    const engine4heroes::Rect track{ bar->x, trackTop, bar->width, trackBottom - trackTop };
-                    const engine4heroes::Rect thumb{ bar->x, thumbY, bar->width, 27 };
-                    const engine4heroes::Point pointer = events.getMouseCursorPos();
-                    if ( !events.isMouseLeftButtonPressed() ) {
-                        if ( thumbDragged )
-                            events.MouseClickLeft(); // letting go of the thumb is not a click on the track
-                        thumbDragged = false;
-                    }
-                    else if ( !thumbDragged && events.isMouseLeftButtonPressedInArea( thumb ) )
-                        thumbDragged = true;
-                    if ( thumbDragged ) {
-                        const int32_t along = std::clamp( pointer.y - trackTop - 13, 0, travel );
-                        next = ( static_cast<size_t>( along ) * maximum + static_cast<size_t>( travel ) / 2 ) / static_cast<size_t>( travel );
-                    }
-                    else if ( events.MouseClickLeft( track ) )
-                        next = pointer.y < thumbY ? ( offset > rowsShown() ? offset - rowsShown() : 0 ) : std::min( maximum, offset + rowsShown() );
+                    listScroll.setPage( static_cast<int32_t>( rowsShown() ) );
+                    handleVerticalScroll( listScroll, *bar, next, maximum, events, listArea, &changed );
                 }
-                int32_t step = 0;
-                if ( events.isMouseWheelUpInArea( listArea ) || ( bar && clickSound( events, { bar->x, bar->y, bar->width, 50 } ) ) )
-                    step = -1;
-                else if ( events.isMouseWheelDownInArea( listArea ) || ( bar && clickSound( events, { bar->x, bar->y + bar->height - 56, bar->width, 56 } ) ) )
-                    step = 1;
-                next = static_cast<size_t>( std::clamp<int64_t>( static_cast<int64_t>( next ) + step, 0, static_cast<int64_t>( maximum ) ) );
+                else if ( events.isMouseWheelUpInArea( listArea ) && next > 0 )
+                    --next;
+                else if ( events.isMouseWheelDownInArea( listArea ) && next < maximum )
+                    ++next;
                 if ( next != offset ) {
                     offset = next;
                     changed = true;
@@ -8475,6 +8428,7 @@ namespace Game
             return {};
 
         HireHeroChoice choice;
+        Game::ScrollInput heroScroll; // the hero scroll bar (heroes4.exe t_scrollbar)
         engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
         bool lastHeld = false;
         while ( events.HandleEvents( true, true ) ) {
@@ -8506,14 +8460,8 @@ namespace Game
             // FUN_00747720: the scroll bar walks through the class's heroes of that sex.
             const size_t count = heroesOf( selected, state[selected].gender ).size();
             size_t & index = state[selected].index;
-            if ( ( clickSound( events, upArrow ) || events.isMouseWheelUpInArea( bar ) ) && index > 0 ) {
-                --index;
+            if ( handleVerticalScroll( heroScroll, bar, index, count > 0 ? count - 1 : 0, events, bar, &changed ) )
                 changed = true;
-            }
-            else if ( ( clickSound( events, downArrow ) || events.isMouseWheelDownInArea( bar ) ) && index + 1 < count ) {
-                ++index;
-                changed = true;
-            }
             engine4heroes::Rect hover{ -1, -1, 0, 0 };
             for ( const engine4heroes::Rect & area : { buyArea, closeArea, upArrow, downArrow, maleBox, femaleBox } )
                 if ( events.isMouseCursorPosInArea( area ) )

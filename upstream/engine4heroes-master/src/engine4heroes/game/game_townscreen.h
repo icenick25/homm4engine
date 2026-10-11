@@ -324,6 +324,10 @@ namespace Game
     // returns -1 at once (--preview-object-dialogs).
     void setObjectDialogPreview( const std::string & path );
 
+    // A material amount for a small tag: whole below a million ("15,000"), then "1.23M" / "12.3M" / "123M" (rounded down; a
+    // deliberate difference, heroes4.exe writes the whole number).
+    std::string shortMaterialAmount( int32_t amount );
+
     // The marketplace (heroes4.exe FUN_006C3940 / FUN_006C3B40, layers.dialog.marketplace): sell one
     // material for another at worth[sold] / (worth[bought] x factor) - gold 1, wood and ore 125, the
     // rest 250 (0x0098C3A0) - in whole units; factor 2 at a Trading Post, 3 in a town or from the

@@ -49,11 +49,14 @@ namespace engine4heroes
         // These are special fonts designed only for buttons. Use WHITE font color for Good Interface and GRAY for Evil Interface.
         BUTTON_RELEASED,
         BUTTON_PRESSED,
-        // The script face (font.script.16): the mage guild's flavor text (heroes4.exe screenshots, 2026-10-03).
+        // The script face, font.script.18: the mage guild spell page's flavor text (heroes4.exe FUN_007617E0 makes its window
+        // with the font at 0x00ABDF18, loaded from "script.18").
         SCRIPT,
-        // font.prose_antique.12 / .28 / .30, which heroes4.exe's font-for-height table (FUN_00875BC0) gives 12, 28
-        // and 30 px text boxes - the army right-click window's count strips and title (ADVENTURE_MAP.md 61).
+        // More font.prose_antique sizes (.12, .22, .24, .28, .30), as heroes4.exe's font-for-height table picks them
+        // (FUN_00875BC0, fontForBoxHeight).
         PROSE_12,
+        PROSE_22,
+        PROSE_24,
         PROSE_28,
         PROSE_30,
     };
@@ -132,6 +135,11 @@ namespace engine4heroes
     };
 
     int32_t getFontHeight( const FontSize fontSize );
+
+    // The font heroes4.exe gives a text box of this height (FUN_00875BC0: the first entry of its table at 0x00A84798 at
+    // least that tall - 12 .12, 14 .14, 16 .16, 18 .18, 20 .20, 23 .22, 25 .24, 27 .26, 29 .28, 30 .30, then .32 / .34,
+    // drawn here with .36; smaller boxes get the "small fonts", drawn here with .12). UI.md "Fonts".
+    FontSize fontForBoxHeight( const int32_t height );
 
     class TextBase
     {

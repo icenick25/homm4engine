@@ -148,6 +148,13 @@ namespace engine4heroes
             return 0;
         }
 
+        // Puts the window back to the game's size when something outside the game changed it (the picture is
+        // otherwise scaled to the window, and blurred).
+        virtual void keepWindowSharp()
+        {
+            // Do nothing
+        }
+
         virtual Point getWindowPos() const
         {
             return { -1, -1 };
