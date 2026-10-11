@@ -730,6 +730,38 @@ int main( int argc, char ** argv )
                 std::cout << name << "\n";
             return EXIT_SUCCESS;
         }
+        if ( ( argc == 3 || argc == 4 ) && std::string( argv[1] ) == "--dump-table" ) {
+            // <resource> [substring]: a text table's rows (u32 row count; per row a u16 cell count and u16-length
+            // cells), one per line with the cells tab-separated - only rows containing the substring when given.
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            const std::vector<uint8_t> data = Assets::getRawResource( argv[2] );
+            size_t at = 4;
+            const auto u16 = [&data, &at]() {
+                if ( at + 2 > data.size() )
+                    return 0;
+                const int value = data[at] | ( data[at + 1] << 8 );
+                at += 2;
+                return value;
+            };
+            const uint32_t count = data.size() >= 4 ? ( data[0] | ( data[1] << 8 ) | ( data[2] << 16 ) | ( static_cast<uint32_t>( data[3] ) << 24 ) ) : 0;
+            for ( uint32_t row = 0; row < count && at < data.size(); ++row ) {
+                const int columns = u16();
+                std::string line;
+                for ( int column = 0; column < columns; ++column ) {
+                    const int length = u16();
+                    if ( at + static_cast<size_t>( length ) > data.size() )
+                        break;
+                    line += ( column == 0 ? "" : "\t" ) + std::string( reinterpret_cast<const char *>( data.data() + at ), static_cast<size_t>( length ) );
+                    at += static_cast<size_t>( length );
+                }
+                if ( argc == 3 || line.find( argv[3] ) != std::string::npos )
+                    std::cout << line << "\n";
+            }
+            return EXIT_SUCCESS;
+        }
         if ( argc == 6 && std::string( argv[1] ) == "--compare-tiles" ) {
             // <map.h4c> <tiles.bin> <rows.bin> <stride>: compares the parsed tiles against a
             // read-only capture of heroes4.exe's tile array (68-byte records, first dword = tile

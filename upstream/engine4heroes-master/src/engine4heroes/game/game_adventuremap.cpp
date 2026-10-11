@@ -2252,6 +2252,9 @@ namespace
         // The played army's sight radius as updateSight last found it: the screen draws its circle moving with it
         // between tiles.
         int32_t playedSightRadius{ 0 };
+        // Armies the player ran into while they were hidden (a walk stops in front of one): shown from then on
+        // (level, row, col of their TileGrid tile).
+        std::set<std::array<int32_t, 3>> discoveredArmies;
         std::map<int32_t, std::vector<std::vector<uint8_t>>> fineSight;
         // The team whose shroud a colour sees (player +0x2B8); a colour not in the game is its own team.
         int32_t teamOf( const size_t colour ) const
@@ -6131,7 +6134,7 @@ namespace Game
         };
         const auto armyShownOn = [&]( const int32_t level, const int32_t row, const int32_t col, const uint8_t player ) {
             const int32_t team = kingdom.teamOf( heroPlayer );
-            if ( !shroudEnabled() || ( player < 6 && kingdom.teamOf( player ) == team ) )
+            if ( !shroudEnabled() || ( player < 6 && kingdom.teamOf( player ) == team ) || kingdom.discoveredArmies.count( { level, row, col } ) != 0 )
                 return true;
             // A stealthy army only in sight, where the tile's scouting level is up to its stealth (FUN_00526110).
             const int32_t stealth = armyStealth( level, row, col );
@@ -6140,6 +6143,23 @@ namespace Game
             return kingdom.sightAt( team, level, row, col ) != Kingdom::SIGHT_UNSEEN;
         };
         const auto armyShown = [&]( const int32_t row, const int32_t col, const uint8_t player ) { return armyShownOn( viewLevel, row, col, player ); };
+        // The tiles of armies the player cannot see: they do not block the pointer or the path finder, so nothing gives
+        // them away; a walk that would step onto one stops in front of it instead (discoveredArmies).
+        std::unordered_set<TileCoord, TileCoordHash> hiddenArmyAt;
+        const auto updateHiddenArmies = [&]() {
+            for ( const TileCoord & tile : hiddenArmyAt )
+                occupied.insert( tile );
+            hiddenArmyAt.clear();
+            for ( const H4Map::Hero & hero : map.heroes )
+                if ( hero.level == viewLevel && !armyShown( hero.row, hero.col, hero.player ) )
+                    hiddenArmyAt.insert( TileCoord{ hero.row, hero.col } );
+            for ( const H4Map::ArmyStack & army : map.armies )
+                if ( army.level == viewLevel && !army.creatures.empty() && !armyShown( army.row, army.col, army.player ) )
+                    hiddenArmyAt.insert( TileCoord{ army.row, army.col } );
+            for ( const TileCoord & tile : hiddenArmyAt )
+                occupied.erase( tile );
+        };
+        updateHiddenArmies();
         // Skip the hero's own army record, which is on its START tile: the hero is drawn separately
         // wherever it has walked to. Skipping its current tile instead left the start-tile army
         // drawn as a second, frozen hero after re-entering this screen (settings dialog, level
@@ -6402,6 +6422,7 @@ namespace Game
             if ( std::vector<bool> shown = armiesShown(); shown != armiesSeen ) {
                 armiesSeen = std::move( shown );
                 armiesSeenChanged = true;
+                updateHiddenArmies();
             }
         };
 
@@ -10108,6 +10129,20 @@ namespace Game
             const auto enterObjectIfNext = [&]() {
                 if ( pendingPath.empty() )
                     return false;
+                // The next step is onto an army the player could not see: the walk stops in front of it, and it is
+                // shown from now on (heroes4.exe interrupts a move that runs into a hidden army).
+                if ( hiddenArmyAt.count( pendingPath.front() ) != 0 ) {
+                    const TileCoord found = pendingPath.front();
+                    heroFacing = facingOf( found.row - heroRow, found.col - heroCol );
+                    kingdom.discoveredArmies.insert( { viewLevel, found.row, found.col } );
+                    std::cout << "Ran into a hidden army at " << found.row << "," << found.col << std::endl;
+                    pendingPath.clear();
+                    buildArrowScene( pendingPath );
+                    armiesSeen = armiesShown();
+                    armiesSeenChanged = true;
+                    updateHiddenArmies();
+                    return true;
+                }
                 // The next step is onto another of the player's armies: stop and meet it.
                 if ( const auto other = friendAt.find( pendingPath.front() ); other != friendAt.end() ) {
                     heroFacing = facingOf( pendingPath.front().row - heroRow, pendingPath.front().col - heroCol );
@@ -10188,7 +10223,7 @@ namespace Game
                 if ( pendingPath.empty() || stopRequested )
                     return true;
                 const TileCoord & next = pendingPath.front();
-                if ( friendAt.count( next ) != 0 || visitableAt.count( next ) != 0 )
+                if ( friendAt.count( next ) != 0 || visitableAt.count( next ) != 0 || hiddenArmyAt.count( next ) != 0 )
                     return true;
                 if ( heroPlayer >= kingdom.heroes.size() )
                     return false;
@@ -11988,6 +12023,368 @@ namespace Game
             engine4heroes::Copy( snapshot, display );
             display.render();
         };
+        // The army right-click window (heroes4.exe dialog.army_right_click, FUN_0053FCE0 -> FUN_0053A1C0;
+        // ADVENTURE_MAP.md 61): a right click on an army on the map shows its seven stacks and the selected one's
+        // name, alignment, abilities or skills and statistics, as much as the viewer's scouting tells (`detail`,
+        // FUN_004FAF40: -1 not in sight, 0..4 the best Scouting mastery of the viewer's heroes in reach, 4 for one's
+        // own team). Below Advanced Scouting the numbers are words ("few", "several", ...); a hero's skills and
+        // experience show from Master on. ❓ Not yet: the battle estimate (Expert, FUN_00712860 - shown in the
+        // Stealth line), the Army and Town buttons (Grandmaster's enemy screens).
+        // `form`: 0 the word ("few"), 1 with its article ("a few", "scores of"), 2 with "the" (strings.text <word>.creatures,
+        // <word>.a.creatures, <word>.the.creatures; FUN_00657D00).
+        const auto countWord = []( const int32_t count, const int32_t form = 0 ) {
+            static constexpr std::array<std::pair<int32_t, const char *>, 9> words{
+                { { 5, "few" }, { 10, "several" }, { 20, "band" }, { 50, "dozens" }, { 100, "scores" }, { 250, "company" }, { 500, "hundreds" }, { 1000, "host" }, { 2500, "legion" } } };
+            const char * word = "thousands";
+            for ( const auto & [below, name] : words )
+                if ( count < below ) {
+                    word = name;
+                    break;
+                }
+            const std::string & text = Game::Town::stringsText( std::string( word ) + ( form == 1 ? ".a" : form == 2 ? ".the" : "" ) + ".creatures" );
+            return text.empty() ? std::string( word ) : text;
+        };
+        // How much the played team learns about the army standing on (row, col) of the shown level, owned by `player`.
+        const auto armyDetail = [&]( const int32_t row, const int32_t col, const uint8_t player ) {
+            const int32_t team = kingdom.teamOf( heroPlayer );
+            if ( !shroudEnabled() || ( player < 6 && kingdom.teamOf( player ) == team ) )
+                return 4;
+            if ( kingdom.sightAt( team, viewLevel, row, col ) != Kingdom::SIGHT_VISIBLE )
+                return -1;
+            int32_t best = -1;
+            const auto consider = [&]( const H4Map::Hero & hero, const int32_t heroRow_, const int32_t heroCol_, const Kingdom::HeroState * state ) {
+                const double distance = std::hypot( static_cast<double>( heroRow_ - row ), static_cast<double>( heroCol_ - col ) );
+                if ( distance <= heroSight( hero, state ) )
+                    best = std::max( best, heroMastery( hero, state, 2 ) );
+            };
+            for ( size_t i = 0; i < map.heroes.size(); ++i ) {
+                const H4Map::Hero & hero = map.heroes[i];
+                if ( hero.level != viewLevel || hero.player >= 6 || kingdom.teamOf( hero.player ) != team )
+                    continue;
+                if ( heroPlayed && i == kingdom.activeHero )
+                    consider( hero, heroRow, heroCol, heroPlayer < kingdom.heroes.size() ? &kingdom.heroes[heroPlayer] : nullptr );
+                else
+                    consider( hero, hero.row, hero.col, i < kingdom.parked.size() && kingdom.parked[i].started ? &kingdom.parked[i] : nullptr );
+            }
+            return best;
+        };
+        std::string armyViewCapture; // set by the "@troops" capture: the window is saved there and closed
+        const auto showArmyView = [&]( const std::array<ArmySlotInfo, 7> & slots, const uint8_t owner, const int32_t detail ) {
+            const std::map<std::string, engine4heroes::Sprite> layout = layerByName( "layers.dialog.army_right_click.h4d" );
+            const auto background = layout.find( "background" );
+            if ( background == layout.end() )
+                return;
+            const int32_t ox = ( display.width() - background->second.width() ) / 2, oy = ( display.height() - background->second.height() ) / 2;
+            const auto part = [&layout]( const char * name ) -> const engine4heroes::Sprite * {
+                std::string key = name;
+                std::transform( key.begin(), key.end(), key.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                const auto found = layout.find( key );
+                return found == layout.end() ? nullptr : &found->second;
+            };
+            const auto area = [&]( const char * name ) {
+                const engine4heroes::Sprite * piece = part( name );
+                return piece == nullptr ? engine4heroes::Rect{ 0, 0, 0, 0 } : engine4heroes::Rect{ ox + piece->x(), oy + piece->y(), piece->width(), piece->height() };
+            };
+            const auto blitPart = [&]( const char * name ) {
+                if ( const engine4heroes::Sprite * piece = part( name ) )
+                    engine4heroes::Blit( *piece, display, ox + piece->x(), oy + piece->y() );
+            };
+            const auto writeCentred = [&]( const engine4heroes::Rect & box, const std::string & text, const engine4heroes::FontSize size ) {
+                if ( box.width <= 0 || text.empty() )
+                    return;
+                const engine4heroes::Text line{ text, { size, engine4heroes::FontColor::GRAY } };
+                line.draw( box.x + ( box.width - line.width() ) / 2, box.y + ( box.height - line.height() ) / 2, display );
+            };
+            // A text window left as heroes4.exe makes it (FUN_008859F0 without +0xC4 set): the text from the box's top left.
+            const auto writeLeft = [&]( const engine4heroes::Rect & box, const std::string & text, const engine4heroes::FontSize size ) {
+                if ( box.width <= 0 || text.empty() )
+                    return;
+                engine4heroes::Text{ text, { size, engine4heroes::FontColor::GRAY } }.draw( box.x, box.y, display );
+            };
+            // The title by owner (strings.text right_click_title.*).
+            std::string title;
+            if ( owner >= 6 )
+                title = Game::Town::stringsText( "right_click_title.neutral_army" );
+            else if ( owner == heroPlayer )
+                title = Game::Town::stringsText( "right_click_title.your_army" );
+            else {
+                static constexpr std::array<const char *, 6> colours{ "Red", "Blue", "Green", "Orange", "Purple", "Teal" };
+                title = Game::Town::stringsText( "right_click_title.other_army" );
+                const size_t at = title.find( "%Color" );
+                if ( at != std::string::npos )
+                    title.replace( at, 6, colours[owner] );
+            }
+            // The rings (heroes4.exe FUN_0064E450, the window's creature row, style 0): layers.creature_rings' left,
+            // middle x5, right (the (row, column) table at 0x009850A0), each piece's art from the slot point and the
+            // next point its width further right; the portrait at the "portrait" marker and the count in
+            // "number_text" (the strip under the ring), both relative to the piece.
+            static const std::map<std::string, engine4heroes::Sprite> rowArt = layerByName( "layers.creature_rings.h4d" );
+            const auto rowPiece = [&]( const std::string & name ) -> const engine4heroes::Sprite * {
+                const auto found = rowArt.find( name );
+                return found == rowArt.end() ? nullptr : &found->second;
+            };
+            const engine4heroes::Sprite * rowPortrait = rowPiece( "portrait" );
+            const engine4heroes::Sprite * rowNumber = rowPiece( "number_text" );
+            if ( rowPortrait == nullptr || rowNumber == nullptr )
+                return;
+            std::vector<CreatureRingPlace> rings;
+            {
+                int32_t x = 0;
+                for ( size_t i = 0; i < 7; ++i ) {
+                    const std::string name = i == 0 ? "left" : i == 6 ? "right" : "middle";
+                    const engine4heroes::Sprite * piece = rowPiece( name );
+                    if ( piece == nullptr )
+                        break;
+                    rings.push_back( { piece, rowPiece( name + "_highlight" ), x, 0 } );
+                    x += piece->width();
+                }
+            }
+            const engine4heroes::Rect circles = area( "creature_circles" );
+            const auto ringRect = [&]( const size_t i ) {
+                const CreatureRingPlace & place = rings[i];
+                return engine4heroes::Rect{ circles.x + place.x - place.piece->x() + rowPortrait->x(), circles.y + place.y - place.piece->y() + rowPortrait->y(),
+                                            rowPortrait->width(), rowPortrait->height() };
+            };
+            int32_t selected = -1;
+            for ( size_t i = 0; i < slots.size() && selected < 0; ++i )
+                if ( !slots[i].empty() )
+                    selected = static_cast<int32_t>( i );
+            if ( selected < 0 )
+                return;
+            // The check mark, as heroes4.exe's window shows it (its art comes from the "shared" button set, FUN_0053B9B0).
+            const std::vector<engine4heroes::Sprite> closeArt = loadLayers( "layers.button.ok.h4d" ); // Disabled, Highlighted, Pressed, Released
+            const engine4heroes::Rect closeMarker = area( "Close_Button" );
+            const engine4heroes::Rect closeArea{ closeMarker.x + ( closeMarker.width - ( closeArt.size() >= 4 ? closeArt[3].width() : closeMarker.width ) ) / 2,
+                                                 closeMarker.y + ( closeMarker.height - ( closeArt.size() >= 4 ? closeArt[3].height() : closeMarker.height ) ) / 2,
+                                                 closeArt.size() >= 4 ? closeArt[3].width() : closeMarker.width, closeArt.size() >= 4 ? closeArt[3].height() : closeMarker.height };
+            engine4heroes::Image snapshot;
+            engine4heroes::Copy( display, snapshot );
+            const auto heroOf = [&]( const ArmySlotInfo & slot ) -> const H4Map::Hero * {
+                return slot.heroIndex >= 0 && static_cast<size_t>( slot.heroIndex ) < map.heroes.size() ? &map.heroes[static_cast<size_t>( slot.heroIndex )] : nullptr;
+            };
+            const auto stateOf = [&]( const ArmySlotInfo & slot ) -> const Kingdom::HeroState * {
+                if ( slot.heroIndex < 0 )
+                    return nullptr;
+                if ( heroPlayed && static_cast<size_t>( slot.heroIndex ) == kingdom.activeHero )
+                    return heroPlayer < kingdom.heroes.size() ? &kingdom.heroes[heroPlayer] : nullptr;
+                const size_t index = static_cast<size_t>( slot.heroIndex );
+                return index < kingdom.parked.size() && kingdom.parked[index].started ? &kingdom.parked[index] : nullptr;
+            };
+            const auto paint = [&]() {
+                engine4heroes::Copy( snapshot, display );
+                engine4heroes::Blit( background->second, display, ox + background->second.x(), oy + background->second.y() );
+                // The title centred (+0xC4 = 1) in the font for its 28 px box (FUN_00875BC0: prose_antique.28).
+                writeCentred( area( "Title" ), title, engine4heroes::FontSize::PROSE_28 );
+                // The stacks: the portrait under its ring piece (the ring's "_highlight" look for the selected one).
+                for ( size_t i = 0; i < rings.size(); ++i ) {
+                    const CreatureRingPlace & place = rings[i];
+                    const int32_t originX = circles.x + place.x - place.piece->x(), originY = circles.y + place.y - place.piece->y();
+                    const ArmySlotInfo & s = slots[i];
+                    if ( !s.empty() ) {
+                        const engine4heroes::Sprite * portrait = s.hero ? slotHeroPortrait( s ) : creatureIcon( s.creature );
+                        if ( portrait != nullptr && !portrait->empty() )
+                            engine4heroes::Blit( *portrait, display, originX + rowPortrait->x(), originY + rowPortrait->y() );
+                    }
+                    const engine4heroes::Sprite & ring = static_cast<int32_t>( i ) == selected && place.highlight != nullptr ? *place.highlight : *place.piece;
+                    engine4heroes::Blit( ring, display, originX + ring.x(), originY + ring.y() );
+                }
+                for ( size_t i = 0; i < rings.size(); ++i ) {
+                    const ArmySlotInfo & s = slots[i];
+                    if ( s.empty() )
+                        continue;
+                    const CreatureRingPlace & place = rings[i];
+                    const int32_t originX = circles.x + place.x - place.piece->x(), originY = circles.y + place.y - place.piece->y();
+                    if ( s.hero ) {
+                        drawHeroInset( display, originX, originY );
+                        continue;
+                    }
+                    // The count in the number_text strip under the ring, centred from the strip's top (FUN_0064F3C0):
+                    // below Advanced Scouting its word in prose_antique.12, else the number in the strip's own font
+                    // (its 30 px height: prose_antique.30).
+                    const engine4heroes::Text count{ detail < 1 ? countWord( s.count ) : std::to_string( s.count ),
+                                                     { detail < 1 ? engine4heroes::FontSize::PROSE_12 : engine4heroes::FontSize::PROSE_30, engine4heroes::FontColor::GRAY } };
+                    count.draw( originX + rowNumber->x() + ( rowNumber->width() - count.width() ) / 2, originY + rowNumber->y(), display );
+                }
+                // The selected stack (FUN_0053E6B0, FUN_0053EEB0, FUN_0053EA60).
+                const ArmySlotInfo & slot = slots[static_cast<size_t>( selected )];
+                std::map<std::string, std::string> values;
+                std::string levelLine, alignment;
+                std::vector<const engine4heroes::Sprite *> icons;
+                if ( slot.hero ) {
+                    const H4Map::Hero * hero = heroOf( slot );
+                    const Kingdom::HeroState * state = stateOf( slot );
+                    const int32_t level = levelOfExperience( std::max( state != nullptr ? state->experience : 0, hero != nullptr ? experienceForLevel( hero->startLevel ) : 0 ) );
+                    if ( hero != nullptr ) {
+                        levelLine = heroDisplayName( *hero, map.gameSeed ) + ", Level " + std::to_string( level )
+                                    + ( hero->mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[hero->mainClass] : std::string() );
+                        if ( hero->mainClass < 11 )
+                            alignment = alignmentNames[hero->mainClass < 10 ? hero->mainClass / 2 : 5];
+                        // Its first five skills from Master Scouting on.
+                        if ( detail >= 3 ) {
+                            const std::vector<std::pair<int32_t, int32_t>> ordered = panelSkillOrder( state != nullptr && state->skillsSet ? state->skills : startingSkills( *hero ) );
+                            for ( size_t i = 0; i < ordered.size() && icons.size() < 5; ++i ) {
+                                const std::map<std::string, engine4heroes::Sprite> & set = skillIcons[static_cast<size_t>( primarySkillOf( ordered[i].first ) )];
+                                const auto icon = set.find( skillKeywords[static_cast<size_t>( ordered[i].first )] );
+                                if ( icon != set.end() )
+                                    icons.push_back( &icon->second );
+                            }
+                            if ( state != nullptr )
+                                values["Experience_Text"] = formatMaterial( state->experience );
+                        }
+                    }
+                    // 🟡 As the army screen works a hero's statistics out (its skills and bonuses).
+                    const std::vector<std::pair<int32_t, int32_t>> all
+                        = state != nullptr && state->skillsSet ? state->skills : hero != nullptr ? startingSkills( *hero ) : std::vector<std::pair<int32_t, int32_t>>{};
+                    const int32_t melee = masteryOf( all, 12 ), archery = masteryOf( all, 13 ), combat = masteryOf( all, 1 );
+                    static constexpr std::array<int32_t, 6> meleeAttack{ 10, 15, 20, 30, 40, 40 };
+                    static constexpr std::array<int32_t, 6> rangedAttack{ 7, 10, 15, 20, 30, 30 };
+                    static constexpr std::array<int32_t, 6> defense{ 10, 15, 20, 30, 40, 60 };
+                    const int32_t attackBonus = state != nullptr ? state->damage : 0;
+                    const int32_t defenseBonus = state != nullptr ? state->defense : 0;
+                    values["Melee_Attack_Text"] = std::to_string( meleeAttack[static_cast<size_t>( melee + 1 )] + attackBonus );
+                    values["Ranged_Attack_Text"] = archery < 0 ? "N/A" : std::to_string( rangedAttack[static_cast<size_t>( archery + 1 )] + attackBonus );
+                    values["Melee_Defense_Text"] = values["Ranged_Defense_Text"] = std::to_string( defense[static_cast<size_t>( combat + 1 )] + defenseBonus );
+                    values["Hit_Points_Text"] = std::to_string( ( 100 * ( ( 100 * level - 100 ) / 10 + 100 ) ) / 100 );
+                    values["Damage_Text"] = std::to_string( 16 + ( 16 * level - 16 ) / 10 ) + "-" + std::to_string( 24 + ( 24 * level - 24 ) / 10 );
+                    values["Speed_Text"] = std::to_string( std::max( 1, 6 + ( state != nullptr ? state->speed : 0 ) ) );
+                    values["Shots_Text"] = archery < 0 ? "N/A" : std::to_string( archery > 3 ? 24 : 12 );
+                    Kingdom::HeroState shown = state != nullptr ? *state : Kingdom::HeroState{};
+                    shown.skills = all;
+                    values["Spell_Points_Text"] = std::to_string( shown.currentSpellPoints() );
+                    values["Movement_Text"] = std::to_string( shown.dailyMovement() / 100 );
+                }
+                else {
+                    // FUN_0053E6B0: the stack's name, capitalised (FUN_0074F600) - below Advanced Scouting form 2, the bare
+                    // plural ("Zombies", heroes4.exe screenshot 2026-10-11), else with its number ("12 zombies").
+                    levelLine = detail < 1 ? creatureName( slot.creature, true ) : std::to_string( slot.count ) + " " + creatureName( slot.creature, slot.count != 1 );
+                    if ( !levelLine.empty() )
+                        levelLine[0] = static_cast<char>( std::toupper( static_cast<unsigned char>( levelLine[0] ) ) );
+                    for ( const char * ability : creatureAbilities( slot.creature ) ) {
+                        const auto icon = abilityIcons.find( ability );
+                        if ( icon != abilityIcons.end() && icons.size() < 5 )
+                            icons.push_back( &icon->second );
+                    }
+                    if ( const std::vector<std::string> * row = creatureRow( slot.creature ) ) {
+                        alignment = row->size() > 6 ? ( *row )[6] : std::string();
+                        if ( !alignment.empty() )
+                            alignment[0] = static_cast<char>( std::toupper( static_cast<unsigned char>( alignment[0] ) ) );
+                        values["Hit_Points_Text"] = ( *row )[7];
+                        values["Damage_Text"] = ( *row )[8] + "-" + ( *row )[9];
+                        values["Melee_Attack_Text"] = values["Ranged_Attack_Text"] = ( *row )[10];
+                        values["Melee_Defense_Text"] = values["Ranged_Defense_Text"] = ( *row )[11];
+                        values["Movement_Text"] = ( *row )[12];
+                        values["Speed_Text"] = ( *row )[13];
+                        values["Shots_Text"] = ( *row )[14];
+                        values["Spell_Points_Text"] = ( *row )[15];
+                    }
+                }
+                values["Morale_Text"] = std::to_string( slot.bonusTotal( 1 ) );
+                values["Luck_Text"] = std::to_string( slot.bonusTotal( 0 ) );
+                // FUN_0053EEB0 fills the statistics only from Master Scouting (detail >= 3); below, the boxes stay empty.
+                const bool statistics = detail >= 3;
+                if ( !statistics )
+                    values.clear();
+                // Level and Alignment: left-aligned in the font for their 17 px boxes (prose_antique.18, FUN_0053C480).
+                writeLeft( area( "Level" ), levelLine, engine4heroes::FontSize::ADVENTURE_MESSAGE );
+                writeLeft( area( "Alignment" ), alignment, engine4heroes::FontSize::ADVENTURE_MESSAGE );
+                blitPart( "Skills_Frame" );
+                for ( size_t i = 0; i < icons.size(); ++i ) {
+                    const engine4heroes::Rect cell = area( ( "Skill_" + std::to_string( i + 1 ) ).c_str() );
+                    engine4heroes::Blit( *icons[i], display, cell.x + ( cell.width - icons[i]->width() ) / 2, cell.y + ( cell.height - icons[i]->height() ) / 2 );
+                }
+                for ( const char * icon : { "Damage", "Hit_Points", "Melee_Attack", "Melee_Defense", "Ranged_Attack", "Ranged_Defense", "Speed", "Movement", "Spell_Points",
+                                            "Shots", "Experience" } )
+                    blitPart( icon );
+                // The statistics centred in font 14 (FUN_0053C480: FUN_00875BC0( 14 ), +0xC4 = 1).
+                for ( const auto & [box, text] : values )
+                    writeCentred( area( box.c_str() ), text, engine4heroes::FontSize::DIALOG_CAPTION );
+                for ( const auto & [marker, icon] : { std::pair<const char *, std::string>{ "Morale", std::to_string( std::clamp( slot.bonusTotal( 1 ), -10, 10 ) ) + " morale" },
+                                                      { "Luck", std::to_string( std::clamp( slot.bonusTotal( 0 ), -10, 10 ) ) + " luck" } } ) {
+                    const engine4heroes::Rect r = area( marker );
+                    const auto found = moraleIcons.find( icon );
+                    if ( found != moraleIcons.end() )
+                        engine4heroes::Blit( found->second, display, r.x + ( r.width - found->second.width() ) / 2, r.y + ( r.height - found->second.height() ) / 2 );
+                }
+                if ( closeArt.size() >= 4 )
+                    engine4heroes::Blit( closeArt[3], display, closeArea.x, closeArea.y );
+                display.render();
+            };
+            paint();
+            if ( !armyViewCapture.empty() ) { // the "@troops" capture: the window saved, then closed
+                engine4heroes::save( display, armyViewCapture );
+                engine4heroes::Copy( snapshot, display );
+                return;
+            }
+            int32_t shownClose = 3;
+            bool rightWasDown = true; // the right press that opened the window
+            while ( events.HandleEvents( true, true ) ) {
+                const engine4heroes::Point mouse = events.getMouseCursorPos();
+                const bool rightDown = ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_MASK( SDL_BUTTON_RIGHT ) ) != 0;
+                if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) || events.MouseClickLeft( closeArea )
+                     || ( rightDown && !rightWasDown ) )
+                    break;
+                rightWasDown = rightDown;
+                const int32_t closeState = events.isMouseLeftButtonPressedAndHeldInArea( closeArea ) ? 2 : ( closeArea & mouse ) ? 1 : 3;
+                if ( closeArt.size() >= 4 && closeState != shownClose ) {
+                    shownClose = closeState;
+                    engine4heroes::Blit( closeArt[static_cast<size_t>( closeState )], display, closeArea.x, closeArea.y );
+                    display.render( closeArea );
+                }
+                for ( size_t i = 0; i < rings.size(); ++i )
+                    if ( !slots[i].empty() && static_cast<int32_t>( i ) != selected && events.MouseClickLeft( ringRect( i ) ) ) {
+                        selected = static_cast<int32_t>( i );
+                        paint();
+                        shownClose = 3;
+                    }
+            }
+            engine4heroes::Copy( snapshot, display );
+            display.render();
+        };
+        // The army on a tile of the shown level, if the player can see one there: its window (showArmyView). True when shown.
+        const auto openArmyViewAt = [&]( const TileCoord & tile ) {
+            // The played army: where it stands now.
+            if ( !idle && viewLevel == heroLevel && tile.row == heroRow && tile.col == heroCol ) {
+                std::array<ArmySlotInfo, 7> slots = army;
+                for ( ArmySlotInfo & slot : slots )
+                    if ( slot.hero && slot.heroIndex < 0 && heroPlayed )
+                        slot.heroIndex = static_cast<int32_t>( kingdom.activeHero );
+                showArmyView( slots, heroPlayer, 4 );
+                return true;
+            }
+            for ( size_t i = 0; i < map.heroes.size(); ++i ) {
+                const H4Map::Hero & hero = map.heroes[i];
+                if ( hero.level != viewLevel || hero.row != tile.row || hero.col != tile.col || ( heroPlayed && i == kingdom.activeHero ) )
+                    continue;
+                if ( !armyShown( hero.row, hero.col, hero.player ) )
+                    return false;
+                Kingdom::HeroState filled;
+                const Kingdom::HeroState * state = i < kingdom.parked.size() && kingdom.parked[i].started && kingdom.parked[i].armyFilled ? &kingdom.parked[i] : nullptr;
+                if ( state == nullptr ) {
+                    fillArmy( filled, &hero, nullptr );
+                    state = &filled;
+                }
+                showArmyView( state->army, hero.player, armyDetail( hero.row, hero.col, hero.player ) );
+                return true;
+            }
+            for ( size_t i = 0; i < map.armies.size(); ++i ) {
+                const H4Map::ArmyStack & stack = map.armies[i];
+                if ( stack.hasHero || stack.level != viewLevel || stack.row != tile.row || stack.col != tile.col || stack.creatures.empty()
+                     || ( playingArmy && i == *kingdom.activeArmy ) )
+                    continue;
+                if ( !armyShown( stack.row, stack.col, stack.player ) )
+                    return false;
+                Kingdom::HeroState filled;
+                const auto parked = kingdom.parkedArmies.find( i );
+                const Kingdom::HeroState * state = parked != kingdom.parkedArmies.end() && parked->second.armyFilled ? &parked->second : nullptr;
+                if ( state == nullptr ) {
+                    fillArmy( filled, nullptr, &stack );
+                    state = &filled;
+                }
+                showArmyView( state->army, stack.player, armyDetail( stack.row, stack.col, stack.player ) );
+                return true;
+            }
+            return false;
+        };
         // A played army without a hero whose last stack was dismissed is gone: its record leaves
         // the map (no creatures, no level, so nothing draws, blocks or lists it) and another of the
         // player's armies is played - the first hero, else the next heroless army. True when the
@@ -12635,10 +13032,19 @@ namespace Game
                 }
             }
             // "@army" captures the army screen, on the slot "@slot<n>" chose.
-            if ( captureCorner.find( "@army" ) != std::string::npos )
+            // "@troops:<row>,<col>" captures the army window of the army on that tile (showArmyView).
+            if ( const size_t at = captureCorner.find( "@troops:" ); at != std::string::npos ) {
+                const char * spec = captureCorner.c_str() + at + 8;
+                const char * comma = std::strchr( spec, ',' );
+                armyViewCapture = capturePath;
+                if ( comma == nullptr || !openArmyViewAt( TileCoord{ std::atoi( spec ), std::atoi( comma + 1 ) } ) )
+                    std::cout << "No army to show there" << std::endl;
+                armyViewCapture.clear();
+            }
+            if ( captureCorner.find( "@army" ) != std::string::npos && captureCorner.find( "@troops:" ) == std::string::npos )
                 showArmyScreen( capturePath );
             if ( captureCorner.find( "@help:" ) == std::string::npos && captureCorner.find( "@split:" ) == std::string::npos
-                 && captureCorner.find( "@army" ) == std::string::npos )
+                 && captureCorner.find( "@army" ) == std::string::npos && captureCorner.find( "@troops:" ) == std::string::npos )
                 engine4heroes::save( display, capturePath );
 
             // "Does the per-rectangle animation repaint leave damage?" After the ticks, the view
@@ -14120,6 +14526,11 @@ namespace Game
                     lastPointer = pointer;
                     pointerStill = std::chrono::steady_clock::now();
                     balloonDone = false;
+                }
+                // A right click on an army on the map: its window (ADVENTURE_MAP.md 61).
+                if ( rightPressed && ( viewport & pointer ) && openArmyViewAt( screenToTile( pointer ) ) ) {
+                    rightWasHeld = true; // the press that closed the window
+                    continue;
                 }
                 if ( rightPressed && !( viewport & pointer ) ) {
                     const PanelHelp help = panelHelpAt( pointer );

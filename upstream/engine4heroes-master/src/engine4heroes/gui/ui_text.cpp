@@ -133,6 +133,12 @@ namespace
             break;
         case engine4heroes::FontSize::SCRIPT:
             return Assets::getImage( ImageId::FONT_SCRIPT_16, character );
+        case engine4heroes::FontSize::PROSE_12:
+            return Assets::getImage( ImageId::FONT_PROSE_ANTIQUE_12, character );
+        case engine4heroes::FontSize::PROSE_28:
+            return Assets::getImage( ImageId::FONT_PROSE_ANTIQUE_28, character );
+        case engine4heroes::FontSize::PROSE_30:
+            return Assets::getImage( ImageId::FONT_PROSE_ANTIQUE_30, character );
         case engine4heroes::FontSize::BUTTON_RELEASED:
             switch ( fontType.color ) {
             case engine4heroes::FontColor::WHITE:
@@ -182,6 +188,9 @@ namespace
         case engine4heroes::FontSize::BUTTON_RELEASED:
         case engine4heroes::FontSize::BUTTON_PRESSED:
         case engine4heroes::FontSize::SCRIPT:
+        case engine4heroes::FontSize::PROSE_12:
+        case engine4heroes::FontSize::PROSE_28:
+        case engine4heroes::FontSize::PROSE_30:
             return 255;
         default:
             // Did you add a new font size? Please add implementation.
@@ -406,6 +415,12 @@ namespace engine4heroes
             return 15;
         case FontSize::SCRIPT:
             return 16;
+        case FontSize::PROSE_12:
+            return 12;
+        case FontSize::PROSE_28:
+            return 28;
+        case FontSize::PROSE_30:
+            return 30;
         default:
             assert( 0 ); // Did you add a new font size? Please add implementation.
             break;
@@ -1465,6 +1480,12 @@ namespace engine4heroes
             return 8;
         case FontSize::SCRIPT:
             return 5;
+        case FontSize::PROSE_12:
+            return 3;
+        case FontSize::PROSE_28:
+            return 8;
+        case FontSize::PROSE_30:
+            return 8;
         default:
             // Did you add a new font size? Please add implementation.
             assert( 0 );

@@ -51,6 +51,11 @@ namespace engine4heroes
         BUTTON_PRESSED,
         // The script face (font.script.16): the mage guild's flavor text (heroes4.exe screenshots, 2026-10-03).
         SCRIPT,
+        // font.prose_antique.12 / .28 / .30, which heroes4.exe's font-for-height table (FUN_00875BC0) gives 12, 28
+        // and 30 px text boxes - the army right-click window's count strips and title (ADVENTURE_MAP.md 61).
+        PROSE_12,
+        PROSE_28,
+        PROSE_30,
     };
 
     enum class FontColor : uint8_t
