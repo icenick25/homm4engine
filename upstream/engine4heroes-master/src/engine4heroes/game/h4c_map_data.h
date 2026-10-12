@@ -41,6 +41,40 @@
 // rather than silently guessing and corrupting the rest of the parse.
 namespace H4Map
 {
+    // One map script command or expression (MAP_SCRIPTING.md 3 / 4), as the map stores it: its name
+    // ("seq", "give_artifact", "has_artifact", ">=", ...), the target byte of a target script (-1 for
+    // none; H4TargetHero / Army / Player / Artifact in the editor reference), its numbers and texts in
+    // file order, its artifacts (code, spell; 0xFFFF without one) and its sub-commands or
+    // sub-expressions in file order (an "if"'s condition, then, else; a "combat"'s victorious, defeated).
+    struct ScriptNode
+    {
+        std::string name;
+        int32_t target{ -1 };
+        std::vector<int64_t> values;
+        std::vector<std::string> texts;
+        std::vector<std::pair<uint16_t, uint16_t>> artifacts;
+        std::vector<ScriptNode> children;
+    };
+
+    // A seer's hut, quest gate or quest guard's quest (H4Quest; heroes4.exe t_quest_site, ADVENTURE_MAP.md 56g):
+    // its texts, the script run on every visit, the requirement tested against the visitor and, for the
+    // hut and the guard, the completion text and reward script (and the hut's text once it is done).
+    struct Quest
+    {
+        std::string siteName;
+        std::string log;
+        std::string proposal;
+        std::string progress;
+        std::string completion;
+        std::string empty;
+        ScriptNode triggered;
+        ScriptNode requirement;
+        ScriptNode reward;
+        // In play: per player (bit), visited (+0x94) and completed (+0x80).
+        uint8_t visited{ 0 };
+        uint8_t completed{ 0 };
+    };
+
     // A single terrain-blend record attached to a tile, as stored in the .h4c file. The exact
     // semantics of these fields (how they select one of a terrain resource's 100 frames) are
     // under active investigation - see open-engine/local/h4-modding-reference/README.md.
@@ -220,9 +254,22 @@ namespace H4Map
         uint8_t owner{ 6 };
         // A sign's or ocean bottle's text (H4MessageObject), or another message object's custom text.
         std::string message;
+        // A seer's hut's, quest gate's or quest guard's quest (empty for every other object).
+        std::optional<Quest> quest;
         // A mine's, garrison's or abandoned mine's custom guards (H4GarrisonObject), as (creature id,
         // count). Empty when the map sets none.
         std::vector<std::pair<uint16_t, uint16_t>> guards;
+        // A creature bank's guards (heroes4.exe t_creature_bank, table.creature_banks; ADVENTURE_MAP.md 62):
+        // per table stack the creature id, its count and the growth carried in 256ths of a creature
+        // (+0xA4 pairs). Set up once by Game::Town::initializeCreatureBanks.
+        struct BankStack
+        {
+            int32_t creature{ -1 };
+            int32_t count{ 0 };
+            int32_t growth{ 0 };
+        };
+        std::vector<BankStack> bankStacks;
+        bool bankReady{ false };
         // A town's garrison has a hero in it (H4CastleInfo's custom garrison); its creatures are in
         // `guards`. Either one means taking the town is a fight (ADVENTURE_MAP.md 48).
         bool garrisonHero{ false };
@@ -253,6 +300,7 @@ namespace H4Map
         // the creature's weekly growth each day it is owned (FUN_0043CDB0).
         int32_t dwellingPopulation{ -1 };
         // A town's own name from the map (H4CastleInfo); empty when the map leaves it to the game.
+        // Game::assignTownNames also names portals, portal exits and ferries here (their picker's names).
         std::string townName;
         // A town's buildings (H4CastleInfo, heroes4.exe FUN_00417C10; TOWN_SCREEN.md 4a): bit N is
         // t_town_building N. With custom buildings the map gives the built and the allowed mask;
@@ -505,6 +553,9 @@ namespace H4Map
     MaterialSite mineSite( const std::string & objectName );
     MaterialSite veinSite( const std::string & objectName );
     MaterialSite weeklyGeneratorSite( const std::string & objectName );
+    // An abandoned mine's material by its minor type ("abandoned_sawmill" -> wood, ...; textKey the minor
+    // type, whose "Name" row names it); else by the model name ("mine.Abandoned.Gold R"), else gold.
+    MaterialSite abandonedMineSite( const std::string & minorType, const std::string & objectName );
     // The mine a vein becomes once paid for ("mine.Vein.Wood Pile R" -> "mine.Sawmill R").
     std::string mineOfVein( const std::string & veinName );
 
@@ -541,6 +592,12 @@ namespace H4Map
     MapData parseFullMap( const std::filesystem::path & h4cPath, uint32_t gameSeed );
     // As above, for a game started from the setup screen with that screen's choices.
     MapData parseFullMap( const std::filesystem::path & h4cPath, uint32_t gameSeed, const StartOptions & options );
+
+    // Every artifact the maps can hold, as "artifacts.<kind>.<Name>" names.
+    std::vector<std::string> artifactNames();
+    // The table.artifacts keyword of heroes4.exe's artifact number `code` (as map scripts give it); nullptr
+    // for a number no artifact has.
+    const char * artifactKeywordForCode( int32_t code );
 
     // Maps a tile's terrainCode to the ImageId that renders it (see
     // open-engine/local/h4-modding-reference/all-terrain-assets/README.md for the code -> family

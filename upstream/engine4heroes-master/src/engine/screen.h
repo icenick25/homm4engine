@@ -173,7 +173,7 @@ namespace engine4heroes
             // Do nothing.
         }
 
-        virtual void render( const Display & /*unused*/, const Rect & /*unused*/ )
+        virtual void render( const Image & /*unused*/, const Rect & /*unused*/ )
         {
             // Do nothing.
         }
@@ -256,6 +256,13 @@ namespace engine4heroes
             _postprocessing = postprocessing;
         }
 
+        // Movable windows (Game::WindowLayer): given the frame drawn, the picture to show instead, the
+        // display's size (nullptr: the frame itself).
+        void setCompositor( std::function<const Image *( const Image & )> compositor )
+        {
+            _compositor = std::move( compositor );
+        }
+
         void release(); // to release all allocated resources. Should be used at the end of the application
 
         Size screenSize() const
@@ -271,6 +278,7 @@ namespace engine4heroes
         std::unique_ptr<Cursor> _cursor;
         PreRenderProcessing _preprocessing{ nullptr };
         PostRenderProcessing _postprocessing{ nullptr };
+        std::function<const Image *( const Image & )> _compositor;
 
         // Previous area drawn on the screen.
         Rect _prevRoi;

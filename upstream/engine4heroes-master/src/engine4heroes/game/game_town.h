@@ -209,6 +209,13 @@ namespace Game::Town
     // One day for an owned dwelling (FUN_0043CDB0): `growth` fourteenths more - half its creature's weekly
     // growth a week. 🟡 An unowned one grows its guards instead (FUN_00640220), not done yet.
     void dwellingNewDay( H4Map::PlacedObject & dwelling );
+    // Every creature bank's guards (heroes4.exe t_creature_bank, placed by FUN_00649710; ADVENTURE_MAP.md 62):
+    // the table.creature_banks row of its minor type - each stack's initial count - grown by a random 0-35
+    // days (one draw of the game's LCG % 36; the engine's from the game seed and the object). Once per game.
+    void initializeCreatureBanks( H4Map::MapData & map );
+    // One day for a creature bank (FUN_00649880 -> FUN_0064AE30): each stack grows by its "Per Day" in 256ths
+    // of a creature. 🟡 heroes4.exe scales the step by the game's difficulty (FUN_007F4520), taken as 1 here.
+    void creatureBankNewDay( H4Map::PlacedObject & bank );
     // The same for one town object; `lcg` is the random sequence the one-dwelling pick draws from.
     void initializeTown( H4Map::PlacedObject & town, uint32_t & lcg );
 

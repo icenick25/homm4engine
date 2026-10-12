@@ -24,6 +24,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <iostream>
 #include <bitset>
 #include <limits>
 #include <optional>
@@ -799,6 +800,102 @@ namespace Game::Town
             if ( count > 0 )
                 dwelling.guards.emplace_back( static_cast<uint16_t>( id ), static_cast<uint16_t>( count ) );
         }
+    }
+
+    namespace
+    {
+        // table.creature_banks.h4d: two heading rows, then per bank its keyword and up to three (initial
+        // count, per day, creature keyword) stacks, then its treasure columns.
+        struct BankRow
+        {
+            struct Stack
+            {
+                int32_t creature{ -1 };
+                int32_t initial{ 0 };
+                double perDay{ 0.0 };
+            };
+            std::vector<Stack> stacks;
+        };
+        const std::map<std::string, BankRow> & creatureBankTable()
+        {
+            static const std::map<std::string, BankRow> table = []() {
+                std::map<std::string, BankRow> result;
+                const std::vector<uint8_t> data = Assets::getRawResource( "table.creature_banks.h4d" );
+                size_t at = 4;
+                const auto u16 = [&data, &at]() {
+                    if ( at + 2 > data.size() )
+                        return 0;
+                    const int value = data[at] | ( data[at + 1] << 8 );
+                    at += 2;
+                    return value;
+                };
+                const uint32_t count = data.size() >= 4 ? ( data[0] | ( data[1] << 8 ) | ( data[2] << 16 ) | ( static_cast<uint32_t>( data[3] ) << 24 ) ) : 0;
+                for ( uint32_t row = 0; row < count && at < data.size(); ++row ) {
+                    const int columns = u16();
+                    std::vector<std::string> cells;
+                    for ( int column = 0; column < columns; ++column ) {
+                        const int length = u16();
+                        if ( at + static_cast<size_t>( length ) > data.size() )
+                            break;
+                        cells.emplace_back( reinterpret_cast<const char *>( data.data() + at ), static_cast<size_t>( length ) );
+                        at += static_cast<size_t>( length );
+                    }
+                    if ( row < 2 || cells.size() < 4 || cells[0].empty() )
+                        continue;
+                    BankRow bank;
+                    for ( size_t first = 1; first + 2 < cells.size() && first <= 7; first += 3 ) {
+                        const CreatureInfo * creature = creatureInfo( lowerCase( cells[first + 2] ) );
+                        if ( creature == nullptr || creature->id < 0 )
+                            continue;
+                        bank.stacks.push_back( { creature->id, std::atoi( cells[first].c_str() ), std::atof( cells[first + 1].c_str() ) } );
+                    }
+                    result[lowerCase( cells[0] )] = std::move( bank );
+                }
+                return result;
+            }();
+            return table;
+        }
+
+        // FUN_0064AE30: `days` of growth for each stack, in 256ths; whole creatures join the stack.
+        void growBank( H4Map::PlacedObject & bank, const int32_t days )
+        {
+            const auto row = creatureBankTable().find( lowerCase( bank.minorType ) );
+            if ( row == creatureBankTable().end() )
+                return;
+            for ( size_t i = 0; i < bank.bankStacks.size() && i < row->second.stacks.size(); ++i ) {
+                H4Map::PlacedObject::BankStack & stack = bank.bankStacks[i];
+                stack.growth += static_cast<int32_t>( row->second.stacks[i].perDay * 256.0 * days );
+                stack.count += stack.growth >> 8;
+                stack.growth &= 0xFF;
+            }
+        }
+    }
+
+    void initializeCreatureBanks( H4Map::MapData & map )
+    {
+        for ( size_t i = 0; i < map.objects.size(); ++i ) {
+            H4Map::PlacedObject & bank = map.objects[i];
+            if ( bank.majorType != "creature_bank" || bank.bankReady )
+                continue;
+            bank.bankReady = true;
+            const auto row = creatureBankTable().find( lowerCase( bank.minorType ) );
+            if ( row == creatureBankTable().end() ) {
+                std::cout << "Creature bank " << bank.name << " (" << bank.minorType << "): not in table.creature_banks" << std::endl;
+                continue;
+            }
+            for ( const BankRow::Stack & stack : row->second.stacks )
+                bank.bankStacks.push_back( { stack.creature, stack.initial, 0 } );
+            // 🟡 heroes4.exe draws the days from its global LCG; the engine from the game seed and the object.
+            uint32_t lcg = map.gameSeed ^ ( static_cast<uint32_t>( i ) * 0x9E3779B9u ) ^ 0x62616E6Bu; // "bank"
+            lcg = lcg * 0x343FDu + 0x269EC3u;
+            growBank( bank, static_cast<int32_t>( ( lcg >> 16 ) & 0x7FFFu ) % 36 );
+        }
+    }
+
+    void creatureBankNewDay( H4Map::PlacedObject & bank )
+    {
+        // Looted banks grow too (heroes4.exe: after the +0xCC wait the guards come back); the engine has no looting yet.
+        growBank( bank, 1 );
     }
 
     void dwellingNewDay( H4Map::PlacedObject & dwelling )

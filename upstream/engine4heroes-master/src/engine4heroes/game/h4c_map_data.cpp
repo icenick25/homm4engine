@@ -31,6 +31,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -93,6 +94,7 @@ namespace
     }
 
     void skipItemArtifact( ROStreamBuf & in );
+    std::pair<uint16_t, uint16_t> readItemArtifact( ROStreamBuf & in );
     bool parseCombatSlots( ROStreamBuf & in, H4Map::Hero * outHero, std::vector<std::pair<uint16_t, uint16_t>> * outCreatures,
                            std::vector<uint8_t> * outSlots = nullptr, int8_t * outHeroSlot = nullptr );
 
@@ -112,174 +114,188 @@ namespace
     // reference lowercases only the owns_* / is_dead-style ones, which are lower case anyway).
     // Anything it does not list is a bare command with no fields: true, false, day, dow, week,
     // month, wom (day of week / week of month), ...
+    // `out` (optional) receives it as a node (H4Map::ScriptNode): its name, target, numbers, texts,
+    // artifacts and sub-expressions in file order.
+    void parseLogicalScriptCommand( ROStreamBuf & in, H4Map::ScriptNode * out )
+    {
+        H4Map::ScriptNode node;
+        node.name = readString16( in );
+        const std::string & command = node.name;
+        const auto child = [&in, &node]() {
+            node.children.emplace_back();
+            parseLogicalScriptCommand( in, &node.children.back() );
+        };
+        if ( isBinaryOperator( command ) ) {
+            child();
+            child();
+        }
+        else if ( isUnaryOperator( command ) )
+            child();
+        else if ( command == "var" || command == "is_dead" || command == "is_imprisoned" )
+            node.texts.push_back( readString16( in ) ); // H4TextScript: variable / hero name
+        else if ( command == "lit" )
+            node.values.push_back( static_cast<int32_t>( readU32( in ) ) ); // H4Literal
+        else if ( command == "rand" ) {
+            node.values.push_back( static_cast<int32_t>( readU32( in ) ) ); // H4RandomScript: lower bound
+            node.values.push_back( static_cast<int32_t>( readU32( in ) ) ); // upper bound
+        }
+        else if ( command == "creatures" ) {
+            node.target = static_cast<uint8_t>( in.get() ); // H4NumberOfCreaturesScript: target, creature code
+            node.values.push_back( readU16( in ) );
+        }
+        else if ( command == "mastery" || command == "has_alignment" || command == "materials" || command == "is_alignment" || command == "is_color" ) {
+            node.target = static_cast<uint8_t>( in.get() ); // H4MasteryScript / H4CheckMaterials: target, skill / selection
+            node.values.push_back( static_cast<uint8_t>( in.get() ) );
+        }
+        else if ( command == "total_creatures" || command == "total_heroes" || command == "exp_level" || command == "player" || command == "is_computer"
+                  || command == "is_human" || command == "is_eliminated" )
+            node.target = static_cast<uint8_t>( in.get() ); // H4TargetScript: target
+        else if ( command == "owns_town" || command == "owns_hero" || command == "has_hero" ) {
+            node.target = static_cast<uint8_t>( in.get() ); // H4ConditionText: target, then a name
+            node.texts.push_back( readString16( in ) );
+        }
+        else if ( command == "has_artifact" ) {
+            node.target = static_cast<uint8_t>( in.get() ); // H4HasArtifact: target, target array (0 army / hero, 1 player)
+            node.values.push_back( static_cast<uint8_t>( in.get() ) );
+            node.artifacts.push_back( readItemArtifact( in ) );
+        }
+        else if ( command == "give_skill?" ) {
+            node.target = static_cast<uint8_t>( in.get() ); // H4CanGiveSkill: target, skill, mastery
+            node.values.push_back( static_cast<uint8_t>( in.get() ) );
+            node.values.push_back( static_cast<uint8_t>( in.get() ) );
+        }
+        if ( out != nullptr )
+            *out = std::move( node );
+    }
+
     void skipLogicalScriptCommand( ROStreamBuf & in )
     {
-        const std::string command = readString16( in );
-        if ( isBinaryOperator( command ) ) {
-            skipLogicalScriptCommand( in );
-            skipLogicalScriptCommand( in );
-            return;
-        }
-        if ( isUnaryOperator( command ) ) {
-            skipLogicalScriptCommand( in );
-            return;
-        }
-        if ( command == "var" || command == "is_dead" || command == "is_imprisoned" ) {
-            skipString16( in ); // H4TextScript: variable / hero name
-            return;
-        }
-        if ( command == "lit" ) {
-            readU32( in ); // H4Literal
-            return;
-        }
-        if ( command == "rand" ) {
-            in.skip( 8 ); // H4RandomScript: lower, upper bound
-            return;
-        }
-        if ( command == "creatures" ) {
-            in.skip( 3 ); // H4NumberOfCreaturesScript: target, creature code (u16)
-            return;
-        }
-        if ( command == "mastery" || command == "has_alignment" || command == "materials" || command == "is_alignment" || command == "is_color" ) {
-            in.skip( 2 ); // H4MasteryScript / H4CheckMaterials: target, skill / selection
-            return;
-        }
-        if ( command == "total_creatures" || command == "total_heroes" || command == "exp_level" || command == "player" || command == "is_computer"
-             || command == "is_human" || command == "is_eliminated" ) {
-            in.get(); // H4TargetScript: target
-            return;
-        }
-        if ( command == "owns_town" || command == "owns_hero" || command == "has_hero" ) {
-            in.get(); // H4ConditionText: target, then a name
-            skipString16( in );
-            return;
-        }
-        if ( command == "has_artifact" ) {
-            in.skip( 2 ); // H4HasArtifact: target array, player
-            skipItemArtifact( in );
-            return;
-        }
-        if ( command == "give_skill?" ) {
-            in.skip( 3 ); // H4CanGiveSkill: target, skill, mastery
-            return;
-        }
+        parseLogicalScriptCommand( in, nullptr );
     }
 
     // One action script - H4ScriptUtil.parseScripts, one branch per class, in its order (which
     // matters: "give_artifact" is an artifact script before anything else can claim it). Every
     // class that extends H4TargetScript starts with a one-byte target. Anything not listed has no
     // fields (no_op, rem_this, rem_event, ...), which is the reference's own default case.
-    void skipScriptCommand( ROStreamBuf & in )
+    // `out` (optional) receives it as a node, as parseLogicalScriptCommand's.
+    void parseScriptCommand( ROStreamBuf & in, H4Map::ScriptNode * out )
     {
-        const std::string original = readString16( in );
+        H4Map::ScriptNode node;
+        node.name = readString16( in );
+        const std::string original = node.name;
         const std::string command = toLower( original );
-        const auto skipTargetAndText = [&in]() {
-            in.get();
-            skipString16( in );
+        const auto action = [&in, &node]() {
+            node.children.emplace_back();
+            parseScriptCommand( in, &node.children.back() );
         };
+        const auto expression = [&in, &node]() {
+            node.children.emplace_back();
+            parseLogicalScriptCommand( in, &node.children.back() );
+        };
+        const auto target = [&in, &node]() { node.target = static_cast<uint8_t>( in.get() ); };
         if ( command == "seq" ) {
             const uint16_t numCommands = readU16( in );
             for ( uint16_t i = 0; i < numCommands; ++i )
-                skipScriptCommand( in );
-            return;
+                action();
         }
-        if ( command == "if" ) {
-            skipLogicalScriptCommand( in );
-            skipScriptCommand( in ); // then
-            skipScriptCommand( in ); // else
-            return;
+        else if ( command == "if" ) {
+            expression();
+            action(); // then
+            action(); // else
         }
-        if ( command == "ask" ) {
-            skipString16( in ); // the question
-            skipScriptCommand( in ); // yes
-            skipScriptCommand( in ); // no
-            return;
+        else if ( command == "ask" ) {
+            node.texts.push_back( readString16( in ) ); // the question
+            action(); // yes
+            action(); // no
         }
-        if ( command == "gosub" || command == "detonate" ) {
-            skipString16( in ); // H4TextList: the event / marker name
-            return;
-        }
-        if ( command == "text" ) {
-            skipString16( in );
+        else if ( command == "gosub" || command == "detonate" )
+            node.texts.push_back( readString16( in ) ); // H4TextList: the event / marker name
+        else if ( command == "text" ) {
+            node.texts.push_back( readString16( in ) );
             const uint16_t numSubActions = readU16( in );
             for ( uint16_t i = 0; i < numSubActions; ++i )
-                skipScriptCommand( in );
-            return;
+                action();
         }
-        if ( command == "set_bool" || command == "set_num" ) {
-            skipString16( in ); // variable name
-            skipLogicalScriptCommand( in );
-            return;
+        else if ( command == "set_bool" || command == "set_num" ) {
+            node.texts.push_back( readString16( in ) ); // variable name
+            expression();
         }
-        if ( command == "dec_damage" || command == "dec_max_hp" || command == "dec_speed" || command == "dec_max_mana" || command == "inc_damage"
-             || command == "inc_max_hp" || command == "inc_speed" || command == "inc_max_mana" ) {
-            in.skip( 4 ); // H4PermanentStat: target, amount (u16), permanent
-            return;
+        else if ( command == "dec_damage" || command == "dec_max_hp" || command == "dec_speed" || command == "dec_max_mana" || command == "inc_damage"
+                  || command == "inc_max_hp" || command == "inc_speed" || command == "inc_max_mana" ) {
+            target(); // H4PermanentStat: target, amount (u16), permanent
+            node.values.push_back( readU16( in ) );
+            node.values.push_back( static_cast<uint8_t>( in.get() ) );
         }
-        if ( command == "inc_exp" ) {
-            in.skip( 5 ); // H4IntStatScript: target, amount (u32)
-            return;
+        else if ( command == "inc_exp" ) {
+            target(); // H4IntStatScript: target, amount (u32)
+            node.values.push_back( readU32( in ) );
         }
-        if ( command == "give_skill" ) {
-            in.skip( 3 ); // target, skill, mastery
-            return;
+        else if ( command == "give_skill" ) {
+            target(); // target, skill, mastery
+            node.values.push_back( static_cast<uint8_t>( in.get() ) );
+            node.values.push_back( static_cast<uint8_t>( in.get() ) );
         }
-        if ( command == "give_spell" ) {
-            in.skip( 3 ); // target, spell (u16)
-            return;
+        else if ( command == "give_spell" || command == "dec_mana" || command == "inc_mana" || command == "inc_skill" ) {
+            target(); // target, spell / amount (u16)
+            node.values.push_back( readU16( in ) );
         }
-        if ( command == "dec_mana" || command == "inc_mana" || command == "inc_skill" ) {
-            in.skip( 3 ); // H4ShortStatScript: target, amount (u16)
-            return;
+        else if ( command == "dec_luck" || command == "dec_morale" || command == "inc_luck" || command == "inc_morale" || command == "inc_move"
+                  || command == "inc_level" ) {
+            target(); // H4ByteStatScript: target, amount
+            node.values.push_back( static_cast<uint8_t>( in.get() ) );
         }
-        if ( command == "dec_luck" || command == "dec_morale" || command == "inc_luck" || command == "inc_morale" || command == "inc_move"
-             || command == "inc_level" ) {
-            in.skip( 2 ); // H4ByteStatScript: target, amount
-            return;
-        }
-        if ( command.find( "artifact" ) != std::string::npos ) {
-            in.get(); // H4ArtifactScript: target, then a list of artifacts
+        else if ( command.find( "artifact" ) != std::string::npos ) {
+            target(); // H4ArtifactScript: target, then a list of artifacts
             const uint16_t numArtifacts = readU16( in );
             for ( uint16_t i = 0; i < numArtifacts; ++i )
-                skipItemArtifact( in );
-            return;
+                node.artifacts.push_back( readItemArtifact( in ) );
         }
-        if ( command.find( "creature" ) != std::string::npos ) {
-            in.skip( 5 ); // H4GiveCreatureScript: target, creature code, amount
-            return;
+        else if ( command.find( "creature" ) != std::string::npos ) {
+            target(); // H4GiveCreatureScript: target, creature code, amount
+            node.values.push_back( readU16( in ) );
+            node.values.push_back( readU16( in ) );
         }
-        if ( command.find( "_material" ) != std::string::npos ) {
-            in.skip( 1 + 7 * 4 ); // H4MaterialsScript: player, then the seven materials (u32 each)
-            return;
+        else if ( command.find( "_material" ) != std::string::npos ) {
+            target(); // H4MaterialsScript: player, then the seven materials (u32 each)
+            for ( int i = 0; i < 7; ++i )
+                node.values.push_back( static_cast<int32_t>( readU32( in ) ) );
         }
-        if ( command == "set_vc_text" || command == "set_lc_text" || command == "set_l_msg" || command == "set_v_msg" ) {
-            skipTargetAndText(); // H4ConditionText
-            return;
+        else if ( command == "set_vc_text" || command == "set_lc_text" || command == "set_l_msg" || command == "set_v_msg" ) {
+            target(); // H4ConditionText
+            node.texts.push_back( readString16( in ) );
         }
-        if ( command.find( "clear_" ) != std::string::npos || command == "disable_vc" || command == "enable_vc" || command == "lose" || command == "win"
-             || command == "change_owner" || command == "build" ) {
-            in.get(); // H4TargetPlayerScript / H4TargetColorScript / H4TargetBuildingScript
-            return;
-        }
+        else if ( command.find( "clear_" ) != std::string::npos || command == "disable_vc" || command == "enable_vc" || command == "lose" || command == "win"
+                  || command == "change_owner" || command == "build" )
+            target(); // H4TargetPlayerScript / H4TargetColorScript / H4TargetBuildingScript
         // The reference compares these three without lowercasing.
-        if ( original == "combat" ) {
-            in.get(); // target
-            parseCombatSlots( in, nullptr, nullptr ); // the army fought
-            skipScriptCommand( in ); // victorious
-            skipScriptCommand( in ); // defeated
-            return;
+        else if ( original == "combat" ) {
+            target();
+            std::vector<std::pair<uint16_t, uint16_t>> creatures;
+            parseCombatSlots( in, nullptr, &creatures ); // the army fought
+            for ( const auto & [creature, count] : creatures ) {
+                node.values.push_back( creature );
+                node.values.push_back( count );
+            }
+            action(); // victorious
+            action(); // defeated
         }
-        if ( original == "inc_pop" || original == "dec_pop" ) {
-            in.skip( 3 ); // H4DwellingScript: dwelling, amount (u16)
-            return;
+        else if ( original == "inc_pop" || original == "dec_pop" ) {
+            node.values.push_back( static_cast<uint8_t>( in.get() ) ); // H4DwellingScript: dwelling, amount (u16)
+            node.values.push_back( readU16( in ) );
         }
-        if ( isBinaryOperator( original ) ) {
-            skipLogicalScriptCommand( in );
-            skipLogicalScriptCommand( in );
-            return;
+        else if ( isBinaryOperator( original ) ) {
+            expression();
+            expression();
         }
-        if ( isUnaryOperator( original ) )
-            skipLogicalScriptCommand( in );
+        else if ( isUnaryOperator( original ) )
+            expression();
+        if ( out != nullptr )
+            *out = std::move( node );
+    }
+
+    void skipScriptCommand( ROStreamBuf & in )
+    {
+        parseScriptCommand( in, nullptr );
     }
 
     // H4Event always reads a 4-byte heading then exactly one script command.
@@ -372,9 +388,15 @@ namespace
     // H4ItemArtifact: a code, plus a second short only for scroll(166)/parchment(124) codes.
     void skipItemArtifact( ROStreamBuf & in )
     {
+        readItemArtifact( in );
+    }
+
+    // H4ItemArtifact: the artifact code, and the spell of a parchment (124) or scroll (166); 0xFFFF without one.
+    std::pair<uint16_t, uint16_t> readItemArtifact( ROStreamBuf & in )
+    {
         const uint16_t code = readU16( in );
-        if ( code == 166 || code == 124 )
-            readU16( in );
+        const uint16_t spell = code == 166 || code == 124 ? readU16( in ) : uint16_t{ 0xFFFF };
+        return { code, spell };
     }
 
     // H4ArtifactSet: 14 fixed equipment slots (each a presence flag + optional item), then a
@@ -566,31 +588,28 @@ namespace
         }
     }
 
-    // H4Quest: seers_hut/quest_gate/quest_guard. The "requirement" condition script uses a
-    // different command dispatch table (H4ScriptUtil.parseLogicalScripts) that we have not ported
-    // any entries for, so any quest with a real (non-trivial) requirement stops here for now.
-    void skipQuestRequirementScript( ROStreamBuf & in )
+    // H4Quest: seers_hut/quest_gate/quest_guard - its texts and scripts (H4Map::Quest). The
+    // requirement is a logical script (parseLogicalScriptCommand), the others action scripts.
+    void skipQuestObject( ROStreamBuf & in, const std::string & majorType, H4Map::PlacedObject * out = nullptr )
     {
-        skipLogicalScriptCommand( in );
-    }
-
-    void skipQuestObject( ROStreamBuf & in, const std::string & majorType )
-    {
-        skipString16( in ); // site name
-        skipString16( in ); // quest log
-        skipString16( in ); // proposal text
-        skipString16( in ); // progress text
+        H4Map::Quest quest;
+        quest.siteName = readString16( in );
+        quest.log = readString16( in );
+        quest.proposal = readString16( in );
+        quest.progress = readString16( in );
         readU16( in ); // triggered scripts lead short
-        skipScriptCommand( in ); // triggered script (1 command)
+        parseScriptCommand( in, &quest.triggered ); // triggered script (1 command)
         readU16( in ); // requirement lead short
-        skipQuestRequirementScript( in );
+        parseLogicalScriptCommand( in, &quest.requirement );
         if ( majorType == "quest_guard" || majorType == "seers_hut" ) {
-            skipString16( in ); // completion text
+            quest.completion = readString16( in );
             readU16( in ); // completion scripts lead short
-            skipScriptCommand( in ); // completion script (1 command)
+            parseScriptCommand( in, &quest.reward ); // completion script (1 command)
             if ( majorType == "seers_hut" )
-                skipString16( in ); // empty text
+                quest.empty = readString16( in );
         }
+        if ( out != nullptr )
+            out->quest = std::move( quest );
     }
 
     // H4RandomAltar: a "random_teacher" placeholder (skill/spell-teaching structure).
@@ -817,7 +836,7 @@ namespace
             return;
         }
         if ( majorType == "seers_hut" || majorType == "quest_gate" || majorType == "quest_guard" ) {
-            skipQuestObject( in, majorType );
+            skipQuestObject( in, majorType, out );
             return;
         }
         if ( majorType == "random_teacher" ) {
@@ -871,9 +890,18 @@ namespace
             // Only when the object says it has settings: the Gathering Storm editor wrote none
             // (editable properties type 0), and the reference, which always reads them, misreads
             // every Gathering Storm map with a conservatory. SKILLS.md / MAP_SCRIPTING.md.
+            // Kept in townSpellsMay / townSpellsMust (none given: anything may, nothing must; the stock,
+            // ADVENTURE_MAP.md 56e).
             if ( props.editablePropertiesType == 0 )
                 return;
-            in.skip( 1 + 24 + 1 + 24 );
+            in.get(); // start byte (2)
+            std::vector<uint8_t> may = in.getRaw( 24 );
+            in.get(); // start byte (2)
+            std::vector<uint8_t> must = in.getRaw( 24 );
+            if ( out != nullptr ) {
+                out->townSpellsMay = std::move( may );
+                out->townSpellsMust = std::move( must );
+            }
             if ( majorType == "random_conservatory" )
                 skipLinkageObject( in, out );
             return;
@@ -1961,6 +1989,29 @@ namespace H4Map
         return {};
     }
 
+    MaterialSite abandonedMineSite( const std::string & minorType, const std::string & objectName )
+    {
+        // table.adventure object's abandoned_mine minor types (each with its "Name" row).
+        static const std::array<std::pair<const char *, MaterialSite>, 7> sites{ { { "abandoned_gold_mine", { MATERIAL_GOLD, "abandoned_gold_mine" } },
+                                                                                  { "abandoned_sawmill", { MATERIAL_WOOD, "abandoned_sawmill" } },
+                                                                                  { "abandoned_ore_pit", { MATERIAL_ORE, "abandoned_ore_pit" } },
+                                                                                  { "abandoned_crystal_mine", { MATERIAL_CRYSTAL, "abandoned_crystal_mine" } },
+                                                                                  { "abandoned_sulfur_mine", { MATERIAL_SULFUR, "abandoned_sulfur_mine" } },
+                                                                                  { "abandoned_alchemists_lab", { MATERIAL_MERCURY, "abandoned_alchemists_lab" } },
+                                                                                  { "abandoned_gem_mine", { MATERIAL_GEMS, "abandoned_gem_mine" } } } };
+        const std::string minor = toLower( minorType );
+        for ( const auto & [key, site] : sites )
+            if ( minor == key )
+                return site;
+        const std::string name = toLower( objectName );
+        static const std::array<std::pair<const char *, size_t>, 6> byName{
+            { { "sawmill", 1 }, { "ore", 2 }, { "crystal", 3 }, { "sulfur", 4 }, { "alchemist", 5 }, { "gem", 6 } } };
+        for ( const auto & [key, index] : byName )
+            if ( name.find( key ) != std::string::npos )
+                return sites[index].second;
+        return sites[0].second;
+    }
+
     MaterialSite veinSite( const std::string & objectName )
     {
         const std::string name = toLower( objectName );
@@ -2971,5 +3022,78 @@ namespace H4Map
         default:
             return ImageId::NONE;
         }
+    }
+
+    std::vector<std::string> artifactNames()
+    {
+        std::vector<std::string> names;
+        for ( const ArtifactInfo & artifact : artifactTable() )
+            names.emplace_back( artifact.name );
+        return names;
+    }
+
+    const char * artifactKeywordForCode( const int32_t code )
+    {
+        // heroes4.exe's artifact numbers (t_artifact_type; the editor reference's H4Artifact, whose keywords are
+        // table.artifacts' Keyword column). Numbers not listed are not used.
+        static const std::map<int32_t, const char *> keywords{
+
+            { 0, "adamantine_armor" }, { 1, "adamantine_shield" }, { 2, "amulet_of_fear" }, { 3, "amulet_of_the_undertaker" },
+            { 4, "ankh_of_life" }, { 5, "apprentices_handbook" }, { 6, "archmages_spellbook" }, { 7, "armor_of_chaos" },
+            { 8, "armor_of_darkness" }, { 9, "armor_of_light" }, { 10, "armor_of_order" }, { 11, "arms_of_legion" },
+            { 12, "arrow_of_slaying" }, { 13, "arrow_of_stunning" }, { 14, "axe" }, { 15, "axe_of_legends" },
+            { 16, "badge_of_courage" }, { 17, "bag_of_gold" }, { 19, "binding_liquid" }, { 21, "barbarian_throwing_club" },
+            { 23, "boots_of_levitation" }, { 24, "boots_of_speed" }, { 25, "bow_of_the_white_stag" }, { 26, "brazier_of_sulfur" },
+            { 27, "breastplate_of_regeneration" }, { 28, "brimstone_breastplate" }, { 29, "caduceus" }, { 30, "cap_of_knowledge" },
+            { 31, "cape_of_protection" }, { 32, "cart_of_lumber" }, { 33, "cart_of_ore" }, { 34, "centaurs_spear" },
+            { 36, "chainmail" }, { 41, "circlet_of_wisdom" }, { 42, "cloak_of_confusion" }, { 43, "cloud_of_despair" },
+            { 44, "compass" }, { 45, "cowl_of_resistance" }, { 46, "crest_of_valor" }, { 47, "crossbow" },
+            { 50, "crown_of_the_mind" }, { 51, "crystal_of_light" }, { 52, "crystal_of_memory" }, { 53, "cube_of_crystals" },
+            { 55, "davids_sling" }, { 56, "demon_slayer" }, { 57, "demonary" }, { 58, "dragon_scale_armor" },
+            { 59, "dragon_scale_shield" }, { 60, "druids_chain" }, { 61, "dwarven_hammer" }, { 62, "dwarven_shield" },
+            { 64, "elven_chainmail" }, { 65, "emerald_longbow" }, { 66, "equestrians_gloves" }, { 68, "fireproof_boots" },
+            { 69, "fizbin_of_misfortune" }, { 70, "flaming_arrow" }, { 71, "flaming_sword" }, { 72, "flask_of_mercury" },
+            { 73, "four_leaf_clover" }, { 74, "gamblers_deck" }, { 75, "giant_slayer" }, { 76, "gias_gems" },
+            { 77, "golden_plate_mail" }, { 78, "greater_ring_of_vulnerability" }, { 79, "greatsword" }, { 80, "gryphonhearts_plate_mail" },
+            { 81, "guildmasters_compendium" }, { 82, "halberd_of_speed" }, { 83, "hawkins_bow_of_speed" }, { 84, "head_of_legion" },
+            { 85, "helm_of_command" }, { 86, "helm_of_power" }, { 87, "helm_of_vision" }, { 88, "hideous_mask" },
+            { 90, "holy_water" }, { 91, "horseshoe" }, { 94, "journeymans_notebook" }, { 95, "kreegan_fire" },
+            { 96, "leather_armor" }, { 99, "legs_of_legion" }, { 100, "leprechauns_ring" }, { 101, "lesser_ring_of_vulnerability" },
+            { 102, "lions_shield_of_courage" }, { 103, "logbook_of_the_master_sailor" }, { 104, "longbow" }, { 105, "longsword" },
+            { 106, "mages_robe" }, { 107, "mages_staff" }, { 108, "magic_amplifier" }, { 110, "mantle_of_spell_turning" },
+            { 111, "marantheas_mug" }, { 112, "masters_journal" }, { 113, "medal_of_honor" }, { 114, "mind_shield" },
+            { 115, "minotaurs_battleax" }, { 116, "mirror_of_spell_turning" }, { 117, "monks_mace" }, { 118, "mullichs_helm_of_leadership" },
+            { 119, "necklace_of_charm" }, { 120, "neeners_invulnerable_cloak" }, { 121, "ogs_sandals" }, { 123, "breeze_the_falcon" },
+            { 124, "parchment" }, { 125, "nomad_blackbow" }, { 126, "plate_mail" }, { 127, "poison_arrow" },
+            { 128, "poison_ring" }, { 129, "potion_of_cold" }, { 130, "potion_of_endurance" }, { 131, "potion_of_fire_resistance" },
+            { 132, "potion_of_healing" }, { 133, "potion_of_health" }, { 134, "potion_of_luck" }, { 135, "potion_of_mana" },
+            { 136, "potion_of_mirth" }, { 137, "potion_of_precognition" }, { 138, "potion_of_quickness" }, { 139, "potion_of_resistance" },
+            { 140, "potion_of_restoration" }, { 141, "potion_of_speed" }, { 142, "potion_of_strength" }, { 143, "purse_of_gold" },
+            { 144, "purse_of_pennypinching" }, { 146, "deadwood_staff" }, { 150, "ring_of_elementals" }, { 151, "ring_of_health" },
+            { 152, "ring_of_permanency" }, { 153, "ring_of_protection" }, { 154, "ring_of_regeneration" }, { 155, "ring_of_speed" },
+            { 156, "ring_of_strength" }, { 158, "robe_of_the_guardian" }, { 161, "sack_of_gold" }, { 163, "sandwalker_sandals" },
+            { 165, "scale_mail_of_strength" }, { 166, "scroll" }, { 167, "seamans_hat" }, { 169, "shackles_of_war" },
+            { 170, "shield" }, { 171, "shield_of_chaos" }, { 172, "shield_of_darkness" }, { 173, "shield_of_light" },
+            { 174, "shield_of_order" }, { 176, "snipers_crossbow" }, { 177, "snowshoes" }, { 178, "soul_stealer" },
+            { 179, "spiders_silk_arrow" }, { 180, "staads_scarab_of_summoning" }, { 181, "staff_of_death" }, { 182, "staff_of_enchantment" },
+            { 183, "staff_of_power" }, { 184, "staff_of_summoning" }, { 185, "staff_of_the_witch_king" }, { 186, "statesmans_medal" },
+            { 187, "statue_of_legion" }, { 188, "steadfast_shield" }, { 189, "supreme_crown_of_the_magi" }, { 190, "surefooted_boots" },
+            { 191, "swamp_boots" }, { 192, "sword_of_swiftness" }, { 193, "sword_of_the_gods" }, { 194, "tavins_sling" },
+            { 195, "telescope" }, { 196, "throwing_spear" }, { 197, "thunder_hammer" }, { 198, "tome_of_chaos" },
+            { 199, "tome_of_death" }, { 200, "tome_of_life" }, { 201, "tome_of_nature" }, { 202, "tome_of_order" },
+            { 203, "torso_of_legion" }, { 204, "tynans_dagger_of_despair" }, { 205, "unnatural_armor" }, { 206, "unnatural_shield" },
+            { 207, "valders_bow_of_sloth" }, { 209, "vial_of_acid" }, { 210, "vial_of_blinding_smoke" }, { 211, "vial_of_choking_gas" },
+            { 212, "vial_of_poison" }, { 214, "victory_banner" }, { 215, "wand_of_animate_dead" }, { 216, "wand_of_bless" },
+            { 217, "wand_of_curse" }, { 218, "wand_of_fire" }, { 219, "wand_of_fireball" }, { 220, "wand_of_haste" },
+            { 221, "wand_of_healing" }, { 222, "wand_of_ice" }, { 223, "wand_of_illusion" }, { 224, "wand_of_weakness" },
+            { 225, "warding_robe" }, { 226, "warlords_ring" }, { 227, "winged_sandals" }, { 228, "wizards_ring" },
+            { 229, "true_gryphonheart_blade" }, { 230, "false_gryphonheart_blade" }, { 231, "grail" }, { 232, "cloak_of_darkness" },
+            { 233, "ring_of_light" }, { 234, "tiger_armor" }, { 235, "tiger_helm" }, { 236, "frost_hammer" },
+            { 237, "harmonic_chainmail" }, { 238, "necklace_of_muses" }, { 239, "aiffes_mandolin" }, { 240, "necklace_of_balance" },
+            { 241, "flame_of_chaos" }, { 242, "ice_scales" }, { 243, "archmages_hat" }, { 244, "staff_of_disruption" },
+            { 245, "wayfaring_boots" }, { 246, "ring_of_flares" },
+        };
+        const auto found = keywords.find( code );
+        return found == keywords.end() ? nullptr : found->second;
     }
 }

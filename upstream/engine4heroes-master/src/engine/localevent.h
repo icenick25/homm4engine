@@ -217,6 +217,57 @@ public:
         _globalKeyDownEventHook = std::move( hook );
     }
 
+    // Movable windows (Game::WindowLayer). A mouse motion or button event at its screen position, as the
+    // pointer filter sees it before anything else does.
+    struct PointerEvent
+    {
+        bool motion{ false };
+        bool pressed{ false }; // a button event: pressed or released
+        bool leftButton{ false };
+        engine4heroes::Point position;
+    };
+    enum class PointerVerdict : uint8_t
+    {
+        DELIVER,
+        // Not seen by anyone.
+        SWALLOW,
+        // Not seen, and the button press under way ends without a release (no click).
+        SWALLOW_AND_DROP_PRESS
+    };
+    void setPointerFilter( std::function<PointerVerdict( const PointerEvent & )> filter )
+    {
+        _pointerFilter = std::move( filter );
+    }
+
+    // Subtracted from every mouse position delivered from now on (a moved window's own coordinates).
+    void setPointerOffset( const engine4heroes::Point offset )
+    {
+        _pointerOffset = offset;
+    }
+
+    const engine4heroes::Point & getPointerOffset() const
+    {
+        return _pointerOffset;
+    }
+
+    // Told every area a left press or click is tested against (what a window's controls take).
+    void setAreaQueryHook( std::function<void( const engine4heroes::Rect & )> hook )
+    {
+        _areaQueryHook = std::move( hook );
+    }
+
+    // Called at the end of every HandleEvents, after the events are taken in and before rendering.
+    void setAfterEventsHook( std::function<void()> hook )
+    {
+        _afterEventsHook = std::move( hook );
+    }
+
+    // HandleEvents calls so far.
+    uint64_t getEventRound() const
+    {
+        return _eventRound;
+    }
+
     // Return false when event handling should be stopped, true otherwise.
     bool HandleEvents( const bool sleepAfterEventProcessing = true, const bool allowExit = false );
 
@@ -263,6 +314,7 @@ public:
 
     bool isMouseLeftButtonPressedInArea( const engine4heroes::Rect & area ) const
     {
+        noteArea( area );
         return isMouseLeftButtonPressed() && ( area & _mousePressLeftPos );
     }
 
@@ -288,6 +340,7 @@ public:
 
     bool isMouseLeftButtonReleasedInArea( const engine4heroes::Rect & area ) const
     {
+        noteArea( area );
         return isMouseLeftButtonReleased() && ( area & _mouseReleaseLeftPos );
     }
 
@@ -489,6 +542,18 @@ private:
 
     std::function<engine4heroes::Rect( const int32_t, const int32_t )> _globalMouseMotionEventHook;
     std::function<void( const engine4heroes::Key, const int32_t )> _globalKeyDownEventHook;
+
+    std::function<PointerVerdict( const PointerEvent & )> _pointerFilter;
+    engine4heroes::Point _pointerOffset;
+    std::function<void( const engine4heroes::Rect & )> _areaQueryHook;
+    std::function<void()> _afterEventsHook;
+    uint64_t _eventRound{ 0 };
+
+    void noteArea( const engine4heroes::Rect & area ) const
+    {
+        if ( _areaQueryHook )
+            _areaQueryHook( area );
+    }
 
     engine4heroes::Rect _mouseCursorRenderArea;
 

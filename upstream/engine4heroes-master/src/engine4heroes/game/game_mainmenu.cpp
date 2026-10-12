@@ -46,7 +46,9 @@
 #include "game_assets.h"
 #include "game_mainmenu_ui.h"
 #include "game_scrollbar.h"
+#include "game_spells.h"
 #include "game_town.h"
+#include "game_window_layer.h"
 #include "h4d_file.h"
 #include "image.h"
 #include "image_tool.h"
@@ -436,7 +438,8 @@ namespace
             }
             return result;
         }();
-        const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( artifact ) );
+        // A parchment or scroll carries its spell after a '|' (spellArtifact).
+        const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( artifact.substr( 0, artifact.find( '|' ) ) ) );
         if ( model == nullptr )
             return nullptr;
         const auto row = rows.find( looseKey( model->minorType ) );
@@ -445,8 +448,9 @@ namespace
 
     // An artifact's icon from the layers.icons.artifacts.* sets, whose images are named after the
     // artifact (its keyword, name or model name, spelt loosely).
-    engine4heroes::Sprite findArtifactIcon( const std::string & artifact )
+    engine4heroes::Sprite findArtifactIcon( const std::string & spellArtifact )
     {
+        const std::string artifact = spellArtifact.substr( 0, spellArtifact.find( '|' ) ); // a parchment's spell does not change its icon
         std::vector<std::string> wanted{ looseKey( artifact.substr( artifact.rfind( '.' ) + 1 ) ) };
         if ( const ArtifactText * text = findArtifactText( artifact ) ) {
             wanted.push_back( looseKey( text->keyword ) );
@@ -665,6 +669,11 @@ namespace
     {
         auto & display = engine4heroes::Display::instance();
         auto & eventHandler = LocalEvent::Get();
+        // The message box moves (heroes4.exe t_basic_dialog; game_window_layer.h) - unless its caller keeps the
+        // screen behind it alive itself.
+        std::optional<Game::WindowLayer> windowLayer;
+        if ( !updateBackground )
+            windowLayer.emplace();
 
         engine4heroes::Image menuSnapshot;
         engine4heroes::Copy( display, menuSnapshot );
@@ -846,6 +855,11 @@ namespace
     {
         auto & display = engine4heroes::Display::instance();
         auto & eventHandler = LocalEvent::Get();
+        // The message box moves (heroes4.exe t_basic_dialog; game_window_layer.h) - unless its caller keeps the
+        // screen behind it alive itself.
+        std::optional<Game::WindowLayer> windowLayer;
+        if ( !updateBackground )
+            windowLayer.emplace();
 
         engine4heroes::Image menuSnapshot;
         engine4heroes::Copy( display, menuSnapshot );
@@ -3028,16 +3042,68 @@ namespace Game
         return text != nullptr ? text->keyword : std::string();
     }
 
+    std::string spellArtifact( const std::string & artifact, const int32_t spell )
+    {
+        return artifact.substr( 0, artifact.find( '|' ) ) + "|" + std::to_string( spell );
+    }
+
+    int32_t artifactSpell( const std::string & artifact )
+    {
+        const size_t bar = artifact.find( '|' );
+        return bar == std::string::npos ? -1 : std::atoi( artifact.c_str() + bar + 1 );
+    }
+
     int32_t artifactCost( const std::string & artifact )
     {
         const ArtifactText * text = findArtifactText( artifact );
-        return text != nullptr ? text->cost : 0;
+        const int32_t cost = text != nullptr ? text->cost : 0;
+        const int32_t spell = artifactSpell( artifact );
+        if ( text == nullptr || spell < 0 )
+            return cost;
+        // A parchment's or scroll's price (FUN_00548710 -> FUN_0085F2F0): the higher of its Cost and
+        // table.spell_artifact_costs' for its spell's level (Artifact type, Spell Level, Cost; FUN_0085F0C0, a level
+        // the table lacks: 500 for level 1, else twice the level below).
+        static const std::map<std::string, std::array<int32_t, 5>> costs = []() {
+            std::map<std::string, std::array<int32_t, 5>> result;
+            const std::vector<uint8_t> data = Assets::getRawResource( "table.spell_artifact_costs.h4d" );
+            if ( data.size() >= 4 ) {
+                ROStreamBuf stream( data );
+                const uint32_t count = stream.getLE32();
+                for ( uint32_t row = 0; row < count && !stream.fail(); ++row ) {
+                    const uint16_t cellCount = stream.getLE16();
+                    std::vector<std::string> cells;
+                    for ( uint16_t cell = 0; cell < cellCount && !stream.fail(); ++cell ) {
+                        const uint16_t length = stream.getLE16();
+                        cells.push_back( length == 0 ? std::string() : stream.getString( length ) );
+                    }
+                    const int32_t level = cells.size() >= 3 ? std::atoi( cells[1].c_str() ) : 0;
+                    if ( level >= 1 && level <= 5 )
+                        result[looseKey( cells[0] )][static_cast<size_t>( level - 1 )] = std::atoi( cells[2].c_str() );
+                }
+            }
+            for ( const char * type : { "parchment", "scroll" } ) {
+                std::array<int32_t, 5> & levels = result[type];
+                for ( size_t level = 0; level < levels.size(); ++level )
+                    if ( levels[level] == 0 )
+                        levels[level] = level == 0 ? 500 : levels[level - 1] * 2;
+            }
+            return result;
+        }();
+        const auto found = costs.find( looseKey( text->keyword ) );
+        if ( found == costs.end() )
+            return cost;
+        const int32_t level = std::clamp( Spells::info( spell ).level, 1, 5 );
+        return std::max( cost, found->second[static_cast<size_t>( level - 1 )] );
     }
 
     std::string artifactDisplayName( const std::string & artifact, const bool withArticle )
     {
         if ( const ArtifactText * text = findArtifactText( artifact ) ) {
-            const std::string & name = withArticle ? text->nameWithArticle : text->name;
+            std::string name = withArticle ? text->nameWithArticle : text->name;
+            // "Parchment of %spell_name".
+            if ( const int32_t spell = artifactSpell( artifact ); spell >= 0 )
+                for ( size_t at = name.find( "%spell_name" ); at != std::string::npos; at = name.find( "%spell_name" ) )
+                    name.replace( at, std::string( "%spell_name" ).size(), Spells::info( spell ).name );
             if ( !name.empty() )
                 return name;
         }
@@ -3142,6 +3208,8 @@ namespace Game
     {
         auto & display = engine4heroes::Display::instance();
         auto & eventHandler = LocalEvent::Get();
+        // The split dialog moves (heroes4.exe t_split_creatures_dialog; game_window_layer.h).
+        Game::WindowLayer windowLayer;
         // layers.dialog.split_creatures.h4d: frame (561x432), Background, title, left_box /
         // right_box (the two stacks), source_number / dest_number, scrollbar, ok_button,
         // cancel_button - all placed by their own offsets.

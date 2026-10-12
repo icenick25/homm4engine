@@ -743,7 +743,7 @@ namespace
             _windowedSize = {};
         }
 
-        void render( const engine4heroes::Display & display, const engine4heroes::Rect & roi ) override
+        void render( const engine4heroes::Image & display, const engine4heroes::Rect & roi ) override
         {
             if ( _surface == nullptr ) {
                 return;
@@ -1152,6 +1152,28 @@ namespace engine4heroes
         Rect temp( roi );
         if ( !getActiveArea( temp, width(), height() ) ) {
             return;
+        }
+
+        // A composed picture (moved windows over a live backdrop) goes on screen whole.
+        if ( _compositor ) {
+            if ( const Image * shown = _compositor( *this ) ) {
+                const Rect full{ 0, 0, width(), height() };
+                if ( _cursor->isVisible() && _cursor->isSoftwareEmulation() && !_cursor->_image.empty() ) {
+                    Image withCursor;
+                    Copy( *shown, withCursor );
+                    const Sprite & cursorImage = _cursor->_image;
+                    Blit( cursorImage, withCursor, cursorImage.x(), cursorImage.y() );
+                    _engine->render( withCursor, full );
+                }
+                else {
+                    _engine->render( *shown, full );
+                }
+                if ( _postprocessing ) {
+                    _postprocessing();
+                }
+                _prevRoi = full;
+                return;
+            }
         }
 
         if ( _cursor->isVisible() && _cursor->isSoftwareEmulation() && !_cursor->_image.empty() ) {

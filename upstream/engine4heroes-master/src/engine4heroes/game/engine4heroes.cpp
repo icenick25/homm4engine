@@ -1246,6 +1246,87 @@ int main( int argc, char ** argv )
                 return EXIT_FAILURE;
             return Game::shotCreaturePreview( argv[2], argv[3] ) ? EXIT_SUCCESS : EXIT_FAILURE;
         }
+        if ( argc == 4 && std::string( argv[1] ) == "--find-text" ) {
+            // <resource> <text>: every row of a text table (u32 row count, then per row a u16 cell count and
+            // u16-length cells - strings.text.h4d, table.*.h4d) with a cell containing the text, any case.
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            const std::vector<uint8_t> data = Assets::getRawResource( argv[2] );
+            std::string needle = argv[3];
+            std::transform( needle.begin(), needle.end(), needle.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+            size_t at = 4;
+            const auto u16 = [&data, &at]() {
+                if ( at + 2 > data.size() )
+                    return 0;
+                const int value = data[at] | ( data[at + 1] << 8 );
+                at += 2;
+                return value;
+            };
+            const uint32_t count = data.size() >= 4 ? ( data[0] | ( data[1] << 8 ) | ( data[2] << 16 ) | ( static_cast<uint32_t>( data[3] ) << 24 ) ) : 0;
+            for ( uint32_t row = 0; row < count && at < data.size(); ++row ) {
+                const int columns = u16();
+                std::vector<std::string> cells;
+                for ( int column = 0; column < columns; ++column ) {
+                    const int length = u16();
+                    if ( at + static_cast<size_t>( length ) > data.size() )
+                        break;
+                    cells.emplace_back( reinterpret_cast<const char *>( data.data() + at ), static_cast<size_t>( length ) );
+                    at += static_cast<size_t>( length );
+                }
+                std::string joined;
+                for ( const std::string & cell : cells )
+                    joined += ( joined.empty() ? "" : " | " ) + cell;
+                std::string lower = joined;
+                std::transform( lower.begin(), lower.end(), lower.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                if ( lower.find( needle ) != std::string::npos )
+                    std::cout << row << ": " << joined << std::endl;
+            }
+            return EXIT_SUCCESS;
+        }
+        if ( argc == 2 && std::string( argv[1] ) == "--building-help" ) {
+            // Every faction's buildings from 0x1B on (the special ones) with their help text (table.buildings).
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            for ( int32_t faction = 0; faction < 6; ++faction )
+                for ( int32_t b = 0; b < Game::Town::BUILDING_COUNT; ++b )
+                    if ( const Game::Town::BuildingInfo * info = Game::Town::buildingInfo( faction, b ); info != nullptr && Game::Town::factionHas( faction, b ) )
+                        std::cout << faction << " 0x" << std::hex << b << std::dec << " " << info->name << ": " << info->help << std::endl;
+            // The visit texts of the once-per-hero buildings (heroes4.exe FUN_00894EF0: "<prefix>one_hero" /
+            // "<prefix>several_heroes" in strings.text).
+            for ( const char * prefix : { "battle_academy.", "training_grounds.", "arena_of_honor.", "sacred_grove." } )
+                for ( const char * which : { "one_hero", "several_heroes" } )
+                    std::cout << prefix << which << ": " << Game::Town::stringsText( std::string( prefix ) + which ) << std::endl;
+            return EXIT_SUCCESS;
+        }
+        if ( argc == 2 && std::string( argv[1] ) == "--dwelling-growth" ) {
+            // Every creature's weekly growth and what an owned map dwelling of it adds in each of four weeks
+            // (Game::Town::dwellingNewDay: FUN_0043CDB0, `growth` fourteenths a day), counted in whole creatures.
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            for ( int32_t id = 0; id < 256; ++id ) {
+                const Game::Town::CreatureInfo * creature = Game::Town::creatureInfoById( id );
+                if ( creature == nullptr )
+                    continue;
+                H4Map::PlacedObject dwelling;
+                dwelling.dwellingPopulation = 0;
+                std::cout << creature->name << ": growth " << creature->growth << ", weeks:";
+                int32_t before = 0;
+                for ( int32_t week = 0; week < 4; ++week ) {
+                    for ( int32_t day = 0; day < 7; ++day )
+                        dwelling.dwellingPopulation += creature->growth;
+                    std::cout << " +" << dwelling.dwellingPopulation / 14 - before;
+                    before = dwelling.dwellingPopulation / 14;
+                }
+                std::cout << std::endl;
+            }
+            return EXIT_SUCCESS;
+        }
         if ( argc == 2 && std::string( argv[1] ) == "--check-creature-previews" ) {
             // Every creature id: does the animated preview (the army screen, the recruit and castle
             // windows, the split dialog - CreaturePreview) find its combat figure, and does that have
@@ -1458,7 +1539,8 @@ int main( int argc, char ** argv )
         }
         if ( ( argc == 3 || argc == 4 ) && std::string( argv[1] ) == "--town-names" ) {
             // <map.h4c> [game seed]: every town with the name the game shows - the map's own, or the
-            // one Game::assignTownNames draws from the faction's list (TOWN_SCREEN.md 1a).
+            // one Game::assignTownNames draws from the faction's list (TOWN_SCREEN.md 1a) - and every
+            // portal, portal exit and ferry with its drawn name.
             if ( !Assets::initializeResources() ) {
                 std::cerr << "Unable to initialize game resources." << std::endl;
                 return EXIT_FAILURE;
@@ -1470,10 +1552,57 @@ int main( int argc, char ** argv )
             Game::assignTownNames( map );
             for ( size_t i = 0; i < map.objects.size(); ++i ) {
                 const H4Map::PlacedObject & object = map.objects[i];
-                if ( object.majorType != "town" )
+                if ( object.townName.empty() )
                     continue;
                 std::cout << object.name << " at " << object.row + 1 << "," << object.col + 1 << " level " << object.level << ": \"" << object.townName << "\" ("
                           << ( own[i].empty() ? "random" : "map" ) << ")" << std::endl;
+            }
+            return EXIT_SUCCESS;
+        }
+        if ( argc >= 3 && std::string( argv[1] ) == "--quests" ) {
+            // <map.h4c>...: every seer's hut, quest gate and quest guard with its texts and scripts (H4Map::Quest),
+            // one script node a line: name [target] values "texts" {artifacts}.
+            const std::function<void( const H4Map::ScriptNode &, int )> show = [&show]( const H4Map::ScriptNode & node, const int depth ) {
+                std::cout << std::string( static_cast<size_t>( depth ) * 2 + 4, ' ' ) << node.name;
+                if ( node.target >= 0 )
+                    std::cout << " [" << node.target << "]";
+                for ( const int64_t value : node.values )
+                    std::cout << " " << value;
+                for ( const std::string & text : node.texts )
+                    std::cout << " \"" << text << "\"";
+                for ( const auto & [code, spell] : node.artifacts )
+                    std::cout << " {" << code << ( spell != 0xFFFF ? "/" + std::to_string( spell ) : std::string() ) << "}";
+                std::cout << std::endl;
+                for ( const H4Map::ScriptNode & child : node.children )
+                    show( child, depth + 1 );
+            };
+            for ( int i = 2; i < argc; ++i ) {
+                try {
+                    const H4Map::MapData map = H4Map::parseFullMap( argv[i] );
+                    for ( const H4Map::PlacedObject & object : map.objects ) {
+                        if ( !object.quest )
+                            continue;
+                        const H4Map::Quest & quest = *object.quest;
+                        std::cout << argv[i] << ": " << object.majorType << " at " << object.row + 1 << "," << object.col + 1 << " level " << object.level << " \""
+                                  << quest.siteName << "\"" << std::endl;
+                        for ( const auto & [label, text] : { std::pair<const char *, const std::string *>{ "log", &quest.log },
+                                                             { "proposal", &quest.proposal },
+                                                             { "progress", &quest.progress },
+                                                             { "completion", &quest.completion },
+                                                             { "empty", &quest.empty } } )
+                            if ( !text->empty() )
+                                std::cout << "  " << label << ": " << *text << std::endl;
+                        std::cout << "  triggered:" << std::endl;
+                        show( quest.triggered, 0 );
+                        std::cout << "  requirement:" << std::endl;
+                        show( quest.requirement, 0 );
+                        std::cout << "  reward:" << std::endl;
+                        show( quest.reward, 0 );
+                    }
+                }
+                catch ( const std::exception & error ) {
+                    std::cout << argv[i] << ": " << error.what() << std::endl;
+                }
             }
             return EXIT_SUCCESS;
         }

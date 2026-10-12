@@ -1229,6 +1229,8 @@ bool LocalEvent::HandleEvents( const bool sleepAfterEventProcessing /* = true */
     // We want to make sure that we do not slow down by going into sleep mode when it is not needed.
     const engine4heroes::Time eventProcessingTimer;
 
+    ++_eventRound;
+
     // Mouse area must be updated only once so we will use only the latest area for rendering.
     _mouseCursorRenderArea = {};
 
@@ -1251,6 +1253,10 @@ bool LocalEvent::HandleEvents( const bool sleepAfterEventProcessing /* = true */
 
     if ( _engine->isControllerValid() ) {
         ProcessControllerAxisMotion();
+    }
+
+    if ( _afterEventsHook ) {
+        _afterEventsHook();
     }
 
     // We can have more than one event which requires rendering. We must render only once and only when sleeping is expected.
@@ -1654,18 +1660,44 @@ void LocalEvent::onKeyboardEvent( const engine4heroes::Key key, const int32_t ke
 
 void LocalEvent::onMouseMotionEvent( engine4heroes::Point position )
 {
-    setStates( MOUSE_MOTION );
-    _mouseCursorPos = position;
-    _emulatedPointerPos.x = _mouseCursorPos.x;
-    _emulatedPointerPos.y = _mouseCursorPos.y;
-
+    // The cursor itself is drawn at its screen position.
     if ( _globalMouseMotionEventHook ) {
         _mouseCursorRenderArea = _globalMouseMotionEventHook( position.x, position.y );
     }
+
+    if ( _pointerFilter ) {
+        const PointerVerdict verdict = _pointerFilter( { true, false, false, position } );
+        if ( verdict == PointerVerdict::SWALLOW_AND_DROP_PRESS ) {
+            resetStates( MOUSE_PRESSED );
+            resetStates( DRAG_ONGOING );
+        }
+        if ( verdict != PointerVerdict::DELIVER ) {
+            return;
+        }
+    }
+
+    setStates( MOUSE_MOTION );
+    _mouseCursorPos = position - _pointerOffset;
+    _emulatedPointerPos.x = position.x;
+    _emulatedPointerPos.y = position.y;
 }
 
 void LocalEvent::onMouseButtonEvent( const bool isPressed, const MouseButtonType buttonType, engine4heroes::Point position )
 {
+    if ( _pointerFilter ) {
+        const PointerVerdict verdict = _pointerFilter( { false, isPressed, buttonType == MouseButtonType::MOUSE_BUTTON_LEFT, position } );
+        if ( verdict == PointerVerdict::SWALLOW_AND_DROP_PRESS ) {
+            resetStates( MOUSE_PRESSED );
+            resetStates( DRAG_ONGOING );
+        }
+        if ( verdict != PointerVerdict::DELIVER ) {
+            return;
+        }
+    }
+    _emulatedPointerPos.x = position.x;
+    _emulatedPointerPos.y = position.y;
+    position = position - _pointerOffset;
+
     if ( isPressed ) {
         _mouseButtonLongPressDelay.reset();
 
@@ -1681,8 +1713,6 @@ void LocalEvent::onMouseButtonEvent( const bool isPressed, const MouseButtonType
     _currentMouseButton = buttonType;
 
     _mouseCursorPos = position;
-    _emulatedPointerPos.x = _mouseCursorPos.x;
-    _emulatedPointerPos.y = _mouseCursorPos.y;
 
     if ( _actionStates & MOUSE_PRESSED ) {
         switch ( buttonType ) {
@@ -1746,6 +1776,8 @@ bool LocalEvent::MouseClickLeft()
 
 bool LocalEvent::MouseClickLeft( const engine4heroes::Rect & area )
 {
+    noteArea( area );
+
     if ( !( _actionStates & MOUSE_RELEASED ) ) {
         return false;
     }
@@ -1830,6 +1862,8 @@ bool LocalEvent::MouseClickRight( const engine4heroes::Rect & area )
 
 bool LocalEvent::MouseLongPressLeft( const engine4heroes::Rect & rt )
 {
+    noteArea( rt );
+
     if ( !( _actionStates & MOUSE_PRESSED ) ) {
         return false;
     }

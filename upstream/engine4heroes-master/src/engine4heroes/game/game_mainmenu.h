@@ -152,7 +152,13 @@ namespace Game
     // Its keyword in table.artifacts.h4d ("potion_of_luck", "chainmail"; empty without a row) and its
     // "Cost" column in gold (0 without a row).
     std::string artifactKeyword( const std::string & artifact );
+    // A parchment's or scroll's price is its spell level's (table.spell_artifact_costs) when higher.
     int32_t artifactCost( const std::string & artifact );
+    // A parchment or scroll with its spell: the artifact's name, '|', the spell id ("artifacts.tomes-books-manuals.
+    // Parchment|42"); artifactSpell gives the spell back, -1 for any other artifact. The other artifact helpers
+    // take such names ("Parchment of Bless").
+    std::string spellArtifact( const std::string & artifact, int32_t spell );
+    int32_t artifactSpell( const std::string & artifact );
     // Its 44 px icon (empty when there is none).
     engine4heroes::Sprite artifactIcon( const std::string & artifact );
     // Its "Pick Up Text" column: what the message says when a hero picks it up (empty if none).

@@ -213,6 +213,10 @@ namespace Game
         // (by MapData::heroes index). Empty: the town's equipment shop sells nothing.
         std::function<const engine4heroes::Sprite *( int32_t heroIndex )> heroPortraitLarge;
         std::function<void( int32_t heroIndex, const std::vector<std::string> & artifacts )> giveArtifacts;
+        // heroes4.exe's FUN_008961A0 after a change in the town (a building bought, a hero hired): the
+        // town's visit buildings work on the heroes and armies in it (Battle Academy, Arena of Honor...;
+        // TOWN_SCREEN.md "Visit buildings"). Empty: nothing.
+        std::function<void()> townVisit;
         // The Seminary / University (FUN_008B87A0 / FUN_008B88B0 -> FUN_0083D7F0): the course dialog over
         // the garrison and the army at the gate (null: none), titled `title`. Empty: none.
         std::function<void( const std::string & title, bool seminary, TownArmy & garrison, TownArmy * visitors )> learnSkills;
@@ -269,10 +273,10 @@ namespace Game
     // The destination picker of a one-way portal entrance or a two-way portal (heroes4.exe
     // FUN_006F8690 / FUN_006F89E0, layers.dialog.teleporter): the object's name and text, three
     // destinations at a time - each the map with its place marked and its name - a slide bar
-    // past three, OK and Cancel. Returns the chosen index, or -1 for Cancel.
-    // `plainSelection` (Redirect, TOWN_UI_PLAN.md B10f): the chosen name stays in the plain colour, not yellow.
+    // past three, OK and Cancel. Returns the chosen index, or -1 for Cancel; with one destination it
+    // returns it without a window. `smallMap` is stretched over each map window.
     int32_t showTeleporterDialog( const std::string & title, const std::string & text, const std::vector<TeleportDestination> & destinations,
-                                  const engine4heroes::Sprite & smallMap, bool plainSelection = false );
+                                  const engine4heroes::Sprite & smallMap );
 
     // One thing a skill teacher offers: its icon and the name under it.
     struct TeacherOffer
