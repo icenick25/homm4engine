@@ -1,0 +1,132 @@
+/***************************************************************************
+ *   engine4heroes: https://github.com/ihhub/engine4heroes                 *
+ *   Copyright (C) 2026                                                    *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU General Public License as published by  *
+ *   the Free Software Foundation; either version 2 of the License, or     *
+ *   (at your option) any later version.                                   *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU General Public License     *
+ *   along with this program; if not, write to the                         *
+ *   Free Software Foundation, Inc.,                                       *
+ *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
+ ***************************************************************************/
+
+#pragma once
+
+#include <cstdint>
+
+#include "combat_armies.h"
+#include "combat_battlefield.h"
+
+// Spell effects on a stack (COMBAT.md 18f, COMBAT_PLAN.md C10c): heroes4.exe keeps one slot per spell on each combat
+// creature (FUN_005F0220) with a duration counted in the stack's own turns, makes it lose turns under Blind, Stun, Terror,
+// Confusion, Wasp Swarm and Frozen (FUN_00567EF0 / FUN_005EF1A0), and tests who a spell can touch (FUN_005B3330) and whether
+// it is resisted (FUN_00575DC0).
+namespace CombatEffects
+{
+    // Spell ids (table.spells.h4d rows).
+    constexpr int32_t ACID = 0;
+    constexpr int32_t AGING = 1;
+    constexpr int32_t BERSERK = 6;
+    constexpr int32_t BIND_FLYER = 7;
+    constexpr int32_t BIND = 9;
+    constexpr int32_t BLESS = 0xA;
+    constexpr int32_t BLIND = 0xB;
+    constexpr int32_t BLOODLUST = 0xD;
+    constexpr int32_t CANCELLATION = 0xF;
+    constexpr int32_t CONFUSION = 0x15;
+    constexpr int32_t COWARDICE = 0x16;
+    constexpr int32_t CURSE = 0x17;
+    constexpr int32_t DESPAIR = 0x19;
+    constexpr int32_t DEFENDER = 0x1F;
+    constexpr int32_t UNHOLY_SONG = 0x22;
+    constexpr int32_t FORGETFULNESS = 0x2F;
+    constexpr int32_t FORTUNE = 0x30;
+    constexpr int32_t CHOKING_GAS = 0x32;
+    constexpr int32_t HASTE = 0x37;
+    constexpr int32_t SPIRITUAL_ARMOR = 0x3A;
+    constexpr int32_t MISFORTUNE = 0x66;
+    constexpr int32_t MORALE = 0x67;
+    constexpr int32_t SPEED = 0x68;
+    constexpr int32_t SLOW = 0x69;
+    constexpr int32_t BLUR = 0x6D;
+    constexpr int32_t PRAYER = 0x72;
+    constexpr int32_t PRECISION = 0x73;
+    constexpr int32_t DISRUPTING_RAY = 0x80;
+    constexpr int32_t FATIGUE = 0x8D;
+    constexpr int32_t SONG_OF_PEACE = 0x90;
+    constexpr int32_t SORROW = 0x91;
+    constexpr int32_t MIRTH = 0x94;
+    constexpr int32_t STONE_SKIN = 0x97;
+    constexpr int32_t HYPNOTIZE = 0x3E;
+    constexpr int32_t PANIC = 0x6B;
+    constexpr int32_t CHARM = 0x8A;
+    constexpr int32_t STONE_GAZE = 0x98;
+    constexpr int32_t DEVOUR = 0xBE;
+
+    // C10f: a mantis binds `target` (FUN_005F4A60) - its earlier binding released, the Bind effect on the target; `release`
+    // (FUN_005F49A0): the binder's link goes and its target loses Bind (when the binder moves, binds another or dies).
+    void bind( CombatArmies::Armies & armies, size_t binder, size_t target );
+    void release( CombatArmies::Armies & armies, size_t binder );
+    constexpr int32_t POISON = 0x6F;
+    constexpr int32_t STUN = 0x9A;
+    constexpr int32_t WASP_SWARM = 0xAE;
+    constexpr int32_t TERROR = 0xB4;
+    constexpr int32_t WEAKNESS = 0xB9;
+    constexpr int32_t FROZEN = 0xBA;
+
+    // FUN_005F0220: put `spell` on the figure - for its set number of the stack's turns (+1 when it is the stack acting, so the
+    // turn under way does not count), or the whole battle; again on a stack that has it, the duration starts over. C10e: its
+    // opposite goes instead (Bless / Curse, Fortune / Misfortune, Sorrow / Mirth, Haste and Speed / Fatigue and Slow, ...);
+    // Cancellation is not kept - it removes the stack's dispellable blessings.
+    void add( CombatArmies::Figure & figure, int32_t spell, bool acting, int32_t power = 0 );
+
+    // C10e (COMBAT.md 18g): what the effects make of the stack's numbers - FUN_005EE170's attack factors (Weakness, Aging x 0.75,
+    // Bloodlust / Precision, Prayer x 1.25, Bind x 0.5, Unholy Song x 0.8, Choking Gas x 0.85), FUN_005F1ED0's defense factors
+    // (Aging, Acid, Unholy Song, Disrupting Ray x 0.8, Choking Gas x 0.85, Blur against shots, Defender x 1.5, Spiritual Armor,
+    // Stone Skin x 1.25), speed and movement (FUN_005EDA70 / FUN_005EFBA0: Haste and Speed + 3 / + 900, halved by Aging and again
+    // by Fatigue, Slow or Bind Flyer), and the luck / morale the spells fix (Fortune 10, Misfortune -10; Sorrow -10, Mirth 10:
+    // `fixed` false when none).
+    double attackFactor( const CombatArmies::Figure & figure, bool ranged );
+    double defenseFactor( const CombatArmies::Figure & figure, bool ranged );
+    int32_t speed( const CombatArmies::Figure & figure );
+    int32_t movement( const CombatArmies::Figure & figure );
+    int32_t luck( const CombatArmies::Figure & figure, bool & fixed );
+    int32_t morale( const CombatArmies::Figure & figure, bool & fixed );
+
+    // FUN_005F5740: under Cowardice the stack cannot attack (strike or shoot) a stack with at least its own total hit points.
+    bool cowardBlocks( const CombatArmies::Figure & attacker, const CombatArmies::Figure & target );
+
+    // FUN_005F23D0.
+    void remove( CombatArmies::Figure & figure, int32_t spell );
+
+    // FUN_005F2730, when the stack's turn ends: every timed effect loses a turn; those at 0 go.
+    void countDown( CombatArmies::Figure & figure );
+
+    // FUN_005560F0: alive and neither Blind, Frozen nor Stun.
+    bool canAct( const CombatArmies::Figure & figure );
+
+    // FUN_00567EF0's table 0x00A58C68: the first of Blind, Stun, Terror, Confusion, Wasp Swarm on the figure - its turn is lost
+    // with that spell's name - or -1.
+    int32_t lostTurn( const CombatArmies::Figure & figure );
+
+    // FUN_005EF1A0: those or Frozen - it does not act this turn.
+    bool skipsTurn( const CombatArmies::Figure & figure );
+
+    // FUN_005B3330 (the creature-ability side): whether `spell` can take hold on `target` - magic_immunity, mechanical / undead /
+    // elemental unless the spell's columns allow, fire and cold resistance against such spells, Blind's `blind`, Frozen's fire
+    // elementals and phoenixes (🟡 Sanctuary, Anti-Magic, berserk and the heroes' cases wait for C15 / C11).
+    bool canAffect( const CombatArmies::Figure & target, int32_t spell );
+
+    // FUN_00575DC0: the resist roll draw(target, caster, 1) % 100 against 100 - the target's magic resistance, for a "Resisted"
+    // spell (or "Resisted if Enemy" against an enemy). True when it takes hold. 🟡 The creatures' base resistance is not known
+    // yet (0 here).
+    bool takesHold( const CombatArmies::Figure & caster, const CombatArmies::Figure & target, int32_t spell, Battlefield::BattleRandom & random );
+}

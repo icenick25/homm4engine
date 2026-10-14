@@ -52,6 +52,8 @@ namespace AdvActor
     {
         std::string name; // "wait", "walk", "attack", ...
         int32_t fps{ 0 }; // frames per second for this action
+        // A combat action's key frame (COMBAT.md 12f): the strike lands when the animation reaches it.
+        int32_t keyFrame{ 0 };
         // The "actor_sequence." resource of each facing, without the prefix and extension.
         // An empty name means the game mirrors another facing rather than storing its own art.
         std::array<std::string, FacingCount> facings;
@@ -73,6 +75,16 @@ namespace AdvActor
         int32_t secondPointX{ 0 };
         int32_t secondPointY{ 0 };
         int32_t trailingBytes{ 0 }; // left unread after the trailer (0 when the layout is right)
+        // A combat_actor's header (heroes4.exe FUN_005DEFD0, COMBAT.md 10b): its size on the combat grid (the
+        // footprint disk, in 32x16 cells) and its height in pixels (definition +0x85C, where the stack's label
+        // floats). Version 0 has no size.
+        int32_t combatSize{ 0 };
+        int32_t combatHeight{ 0 };
+        // The distances (1/16 cell) the prewalk, one walk cycle and the postwalk cover (FUN_005D55D0 / E0 / F0,
+        // COMBAT.md 11e).
+        int32_t prewalkDistance{ 16 };
+        int32_t walkDistance{ 64 };
+        int32_t postwalkDistance{ 16 };
 
         // The group of that name, or nullptr. Names are compared case-insensitively.
         const ActionGroup * group( const std::string & name ) const;
@@ -181,6 +193,10 @@ namespace AdvActor
     // the hero random, which is the usual case). ADVENTURE_MAP.md 43s.
     std::string heroResource( int32_t mainClass, int32_t gender, int32_t portrait );
 
+    // The hero's combat figure, "combat_actor.hero.*" (COMBAT.md 10d): a custom model from table.heroes,
+    // else by alignment, sex and fighter / archer (with Archery) / mage (a magic class); "" if missing.
+    std::string heroCombatResource( int32_t mainClass, int32_t gender, int32_t portrait, bool archer );
+
     // The adv_actor of a ship (ADVENTURE_MAP.md 58): "adv_actor.ships.<faction>.h4d" for the map's
     // ship alignment byte (0 life, 1 order, 2 death, 3 chaos, 4 nature, 5 might); any other value
     // gets the archive's "generic" ship.
@@ -194,4 +210,10 @@ namespace AdvActor
     // converted to RGB565 with 4-bit alpha, the trailer origin folded into the image offsets, and
     // the group's own frame rate as the animation speed. Cached; nullptr if anything is missing.
     const AdvObject::Model * objectModel( const std::string & actorResource, const std::string & action, int32_t facing );
+
+    // The same for a combat figure (a "combat_actor.*" resource): the model's origin is the top corner
+    // of the figure's anchor cell on the combat grid - heroes4.exe loads every combat sequence
+    // shifted down by size x 8 (FUN_005D7870), onto the footprint's centre (COMBAT.md 10c). The
+    // footprint fields hold the size. Cached; nullptr if anything is missing.
+    const AdvObject::Model * combatObjectModel( const std::string & combatResource, const std::string & action, int32_t facing );
 }

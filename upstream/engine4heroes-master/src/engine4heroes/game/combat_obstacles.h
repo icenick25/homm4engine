@@ -1,0 +1,110 @@
+/***************************************************************************
+ *   engine4heroes: https://github.com/ihhub/engine4heroes                 *
+ *   Copyright (C) 2026                                                    *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU General Public License as published by  *
+ *   the Free Software Foundation; either version 2 of the License, or     *
+ *   (at your option) any later version.                                   *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU General Public License     *
+ *   along with this program; if not, write to the                         *
+ *   Free Software Foundation, Inc.,                                       *
+ *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
+ ***************************************************************************/
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "combat_battlefield.h"
+#include "terrain_raster.h"
+
+namespace AdvObject
+{
+    struct Model;
+}
+
+// The battlefield's obstacles (COMBAT.md 9, COMBAT_PLAN.md C3). heroes4.exe's
+// combat_obstacle_placer.cpp (FUN_0060A680) spreads them over the combat grid - 102 rows of 32x16
+// diamonds, each ground cell split 2x2 - from its catalog of obstacle headers
+// (combat_header_table_cache), weighted by table.combat_obstacles for the ground under them and for
+// the obstacles already near. It keeps the armies' ground and three corridors between them free
+// and finally clears a way for a large creature into any pocket the obstacles closed off.
+namespace CombatObstacles
+{
+    constexpr int32_t gridRowCount = 102; // FUN_00560150: twice the ground's 51 rows
+    constexpr int32_t gridHalfHeight = 16; // the cells are 32x16 diamonds
+
+    struct Obstacle
+    {
+        std::string resource; // "combat_object.obstacles.trees.green.01.h4d"
+        int32_t row{ 0 }; // the footprint's first cell on the combat grid
+        int32_t col{ 0 };
+        int32_t width{ 1 }; // footprint rows, and the object's size on the grid
+        int32_t height{ 1 }; // footprint columns
+        int32_t type{ 37 };
+        bool blocking{ false };
+        bool flat{ false };
+    };
+
+    struct Placement
+    {
+        std::vector<Obstacle> obstacles; // in the order they were placed, the cleared ones left out
+        int32_t placed{ 0 };
+        int32_t clearedForPassage{ 0 }; // removed by the passability pass
+        int32_t passages{ 0 };
+    };
+
+    // FUN_0060A680 for a normal battle (no siege, no sea battle) with the battle's seed.
+    Placement place( const Battlefield::Field & field, uint32_t seed );
+
+    // Draws them on the field's 1180x1024 surface (Battlefield::render), each standing on the ground at
+    // its footprint's centre. Returns how many models could not be loaded.
+    int32_t draw( TerrainRaster::Surface & surface, const Battlefield::Field & field, const std::vector<Obstacle> & obstacles );
+
+    // The combat grid (COMBAT.md 9a), for the armies too: each row's [first, last) columns, whether a cell
+    // exists, whether FUN_00562E90 blocks it (each row's first and last cell, the band r + c < 55), and
+    // the footprint of a given size - an s x s mask, row-major, of the cells inside the disk.
+    const std::vector<std::pair<int32_t, int32_t>> & gridRows();
+    bool insideGrid( int32_t row, int32_t col );
+    bool edgeCell( int32_t row, int32_t col );
+    std::vector<uint8_t> footprint( int32_t size );
+
+    // FUN_005632E0: the ground's height at a point given in 1/16 cells.
+    int32_t heightAt( const Battlefield::Field & field, int32_t x, int32_t y );
+
+    // Something standing on the field: a model whose origin is the top corner of its anchor cell, sorted
+    // by its footprint centre's depth.
+    struct Sprite
+    {
+        const AdvObject::Model * model{ nullptr };
+        int32_t x{ 0 }; // the anchor cell's top corner on the 1180x1024 surface, raised by the ground
+        int32_t y{ 0 };
+        int32_t depth{ 0 };
+        bool flat{ false }; // drawn on the ground under every other sprite and shadow
+        int32_t frame{ -1 }; // the animation frame, or -1 for the model's clock
+        uint32_t phase{ 0 }; // the clock's offset
+    };
+
+    // A model with a footprint of `size` anchored at combat cell (row, col), standing on the ground.
+    Sprite standing( const Battlefield::Field & field, const AdvObject::Model * model, int32_t row, int32_t col, int32_t size );
+    // The same at a position in 1/16 cell (a figure between cells).
+    Sprite standingAt( const Battlefield::Field & field, const AdvObject::Model * model, int32_t x16, int32_t y16, int32_t size );
+
+    // A combat_object model (cached), e.g. "combat_object.active_shadow.3.h4d"; nullptr when missing.
+    const AdvObject::Model * objectModel( const std::string & resource );
+
+    // The obstacles as sprites; `missing` counts the models that could not be loaded.
+    std::vector<Sprite> sprites( const Battlefield::Field & field, const std::vector<Obstacle> & obstacles, int32_t & missing );
+
+    // Flat sprites, then every shadow, then the rest back to front.
+    void drawSprites( TerrainRaster::Surface & surface, std::vector<Sprite> sprites, uint32_t timeMs );
+}

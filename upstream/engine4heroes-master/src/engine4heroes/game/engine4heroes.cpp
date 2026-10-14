@@ -71,6 +71,8 @@
 
 #include "audio.h"
 #include "audio_manager.h"
+#include "combat_battlefield.h"
+#include "combat_obstacles.h"
 #include "configuration.h"
 #include "core.h"
 #include "cursor.h"
@@ -90,6 +92,7 @@
 #include "object_renderer.h"
 #include "terrain_raster.h"
 #include "terrain_renderer.h"
+#include "terrain_transition_builder.h"
 #include "tools.h"
 #include "zzlib.h"
 #include "localevent.h"
@@ -915,6 +918,128 @@ int main( int argc, char ** argv )
             }
             Game::printFrameInfo( std::atoi( argv[2] ), std::atoi( argv[3] ) );
             return EXIT_SUCCESS;
+        }
+        if ( ( argc == 8 || argc == 10 ) && std::string( argv[1] ) == "--battlefield-shot" ) {
+            // <map.h4c> <level> <row> <col> <seed> <out.bmp> [<width> <height>]: the battlefield of a
+            // battle on that tile (TileGrid row / column, one-based), 1180x1024 or shrunk to the size
+            // given (692 600 / 885 768: the 800 / 1024 screens' battle_scene). COMBAT.md 8.
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            const H4Map::MapData map = H4Map::parseFullMap( argv[2] );
+            Battlefield::Site site;
+            site.map = &map;
+            site.level = std::atoi( argv[3] );
+            site.x = std::atoi( argv[4] ) - 1;
+            site.y = std::atoi( argv[5] ) - 1;
+            // <row> "b<type>" / "r<type>": the first tile of that terrain with another land terrain
+            // (b) or water / a river (r) next to it, scanning from the top.
+            if ( argv[4][0] == 'b' || argv[4][0] == 'r' ) {
+                const int32_t wanted = std::atoi( argv[4] + 1 );
+                const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( site.level )];
+                bool found = false;
+                for ( int32_t row = 2; row + 2 < grid.size() && !found; ++row )
+                    for ( int32_t col = 2; col + 2 < grid.size() && !found; ++col ) {
+                        const H4Map::Tile & tile = grid.at( row, col );
+                        if ( !tile.exists || ( tile.terrainCode & 0x1F ) != wanted )
+                            continue;
+                        for ( const auto & [dr, dc] : TerrainTransitionBuilder::directions ) {
+                            const H4Map::Tile & next = grid.at( row + dr, col + dc );
+                            const int32_t type = next.terrainCode & 0x1F;
+                            const bool water = type == 0 || type == 9 || type == 11;
+                            if ( next.exists && type != wanted && ( argv[4][0] == 'r' ? water : !water ) ) {
+                                site.x = row - 1;
+                                site.y = col - 1;
+                                // r: only where the field gets its river.
+                                found = argv[4][0] != 'r' || Battlefield::generate( site, 1 ).river;
+                                break;
+                            }
+                        }
+                    }
+                std::cout << ( found ? "site " + std::to_string( site.x + 1 ) + "," + std::to_string( site.y + 1 ) : std::string( "no such tile" ) ) << std::endl;
+            }
+            const Battlefield::Field field = Battlefield::generate( site, static_cast<uint32_t>( std::strtoul( argv[6], nullptr, 10 ) ) );
+            std::cout << "tile terrain " << ( map.levels[static_cast<size_t>( site.level )].at( site.x + 1, site.y + 1 ).terrainCode & 0x1F ) << ( field.river ? ", river" : "" )
+                      << ", shift " << field.shiftX << "," << field.shiftY << ":";
+            for ( size_t type = 0; type < field.cells.size(); ++type )
+                if ( field.cells[type] > 0 )
+                    std::cout << " " << field.cells[type] << "x" << type;
+            std::cout << std::endl;
+            TerrainRaster::Surface surface = Battlefield::render( field );
+            const CombatObstacles::Placement obstacles = CombatObstacles::place( field, static_cast<uint32_t>( std::strtoul( argv[6], nullptr, 10 ) ) );
+            const int32_t missing = CombatObstacles::draw( surface, field, obstacles.obstacles );
+            std::cout << "obstacles " << obstacles.obstacles.size() << " of " << obstacles.placed << " placed, " << obstacles.clearedForPassage << " cleared in " << obstacles.passages
+                      << " passages, " << missing << " models missing:";
+            for ( const CombatObstacles::Obstacle & o : obstacles.obstacles )
+                std::cout << " " << o.row << "," << o.col << ":" << o.type;
+            std::cout << std::endl;
+            if ( argc == 10 ) {
+                TerrainRaster::Surface shrunk;
+                shrunk.resize( std::atoi( argv[8] ), std::atoi( argv[9] ) );
+                Battlefield::downscale( surface, shrunk );
+                surface = std::move( shrunk );
+            }
+            engine4heroes::Image image( surface.width, surface.height );
+            for ( size_t i = 0; i < surface.pixels.size(); ++i )
+                image.image()[i] = TerrainRaster::rgb565ToImagePixel( surface.pixels[i] );
+            return engine4heroes::save( image, argv[7] ) ? EXIT_SUCCESS : EXIT_FAILURE;
+        }
+        if ( argc == 3 && std::string( argv[1] ) == "--check-transitions" ) {
+            // The ported transition calculator (TerrainTransitionBuilder, heroes4.exe FUN_008C1E90)
+            // against the boundary records the map editor saved: per tile whose eight neighbours
+            // all exist, the same (terrain, descriptor) list in the same order, and every saved
+            // category inside the window the chooser rolls in (COMBAT.md 8d).
+            const H4Map::MapData map = H4Map::parseFullMap( argv[2] );
+            int32_t tiles = 0, exact = 0, categoriesOutside = 0, shown = 0;
+            for ( size_t level = 0; level < map.levels.size(); ++level ) {
+                const H4Map::TileGrid & grid = map.levels[level];
+                for ( int32_t row = 1; row + 1 < grid.size(); ++row ) {
+                    for ( int32_t col = 1; col + 1 < grid.size(); ++col ) {
+                        const H4Map::Tile & tile = grid.at( row, col );
+                        if ( !tile.exists )
+                            continue;
+                        const auto cell = []( const H4Map::Tile & t ) { return TerrainTransitionBuilder::Cell{ t.terrainCode & 0xFF, ( t.terrainCode >> 8 ) & 1 }; };
+                        std::array<TerrainTransitionBuilder::Cell, 8> neighbours;
+                        bool complete = true;
+                        for ( size_t d = 0; d < 8; ++d ) {
+                            const H4Map::Tile & n = grid.at( row + TerrainTransitionBuilder::directions[d].first, col + TerrainTransitionBuilder::directions[d].second );
+                            complete = complete && n.exists;
+                            neighbours[d] = cell( n );
+                        }
+                        if ( !complete )
+                            continue;
+                        ++tiles;
+                        const std::vector<H4Map::Boundary> built = TerrainTransitionBuilder::build( cell( tile ), neighbours, []() { return 0; } );
+                        bool same = built.size() == tile.boundaries.size();
+                        for ( size_t i = 0; same && i < built.size(); ++i )
+                            same = built[i].code == tile.boundaries[i].code && built[i].direction == tile.boundaries[i].direction;
+                        for ( const H4Map::Boundary & saved : tile.boundaries ) {
+                            const int32_t base = TerrainTransitionBuilder::categoryBase( cell( tile ), { saved.code & 0xFF, ( saved.code >> 8 ) & 1 } );
+                            if ( saved.variation < base || saved.variation >= base + 5 )
+                                ++categoriesOutside;
+                        }
+                        if ( same ) {
+                            ++exact;
+                            continue;
+                        }
+                        if ( shown++ < 12 ) {
+                            std::cout << "tile " << level << ":" << row << "," << col << " own " << tile.terrainCode << " neighbours";
+                            for ( const auto & n : neighbours )
+                                std::cout << " " << ( n.type | n.variant << 8 );
+                            std::cout << "\n  saved:";
+                            for ( const H4Map::Boundary & b : tile.boundaries )
+                                std::cout << " " << b.code << "/" << static_cast<int>( b.direction );
+                            std::cout << "\n  built:";
+                            for ( const H4Map::Boundary & b : built )
+                                std::cout << " " << b.code << "/" << static_cast<int>( b.direction );
+                            std::cout << std::endl;
+                        }
+                    }
+                }
+            }
+            std::cout << exact << " of " << tiles << " tiles match; " << categoriesOutside << " saved categories outside their window" << std::endl;
+            return tiles > 0 && exact == tiles ? EXIT_SUCCESS : EXIT_FAILURE;
         }
         if ( argc == 3 && std::string( argv[1] ) == "--check-terrain-cache" ) {
             if ( !Assets::initializeResources() ) {

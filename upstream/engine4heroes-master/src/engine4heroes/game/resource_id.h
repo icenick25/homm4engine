@@ -240,6 +240,15 @@ namespace AudioId
         MISCELLANEOUS_DIG,
         MISCELLANEOUS_TELEPORT_IN,
         MISCELLANEOUS_TELEPORT_OUT,
+        // A battle begins (FUN_005020A0's 0x20; COMBAT.md 7), and its music: heroes4.exe picks one of
+        // the six at random (FUN_0062B6A0).
+        COMBAT_START,
+        COMBAT_MUSIC_1,
+        COMBAT_MUSIC_2,
+        COMBAT_MUSIC_3,
+        COMBAT_MUSIC_4,
+        COMBAT_MUSIC_5,
+        COMBAT_MUSIC_6,
 
         // WARNING!!!
         // Put all entries above this line.

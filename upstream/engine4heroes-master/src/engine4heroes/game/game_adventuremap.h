@@ -123,4 +123,8 @@ namespace Game
 
     engine4heroes::Image renderTerrain16ForTesting( const std::filesystem::path & h4cPath, int32_t level, int32_t centerRow, int32_t centerCol, int32_t width,
                                                     int32_t height, std::string & report, uint32_t timeMs = 0 );
+
+    // A creature's alignment as table.creatures writes it
+    // ("Order"), for the battle's stack dialog (COMBAT.md 16).
+    std::string creatureAlignmentName( int32_t creatureId );
 }

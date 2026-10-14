@@ -464,4 +464,91 @@ namespace AdvObject
     {
         return "adv_object." + StringLower( objectName ) + ".h4d";
     }
+
+    bool readCombatHeader( const uint8_t * data, const size_t size, size_t & pos, CombatHeader & header )
+    {
+        // FUN_00606AA0. Versions above 2 are refused, as the game does.
+        const auto u8 = [&]( uint8_t & value ) {
+            if ( pos + 1 > size )
+                return false;
+            value = data[pos++];
+            return true;
+        };
+        const auto s16 = [&]( int32_t & value ) {
+            if ( pos + 2 > size )
+                return false;
+            value = static_cast<int16_t>( data[pos] | ( data[pos + 1] << 8 ) );
+            pos += 2;
+            return true;
+        };
+        header = CombatHeader{};
+        uint8_t a = 0, b = 0, c = 0, d = 0;
+        if ( !s16( header.version ) || header.version < 0 || header.version > 2 )
+            return false;
+        if ( header.version < 2 ) {
+            if ( !u8( a ) )
+                return false;
+            header.width = header.height = a;
+        }
+        else {
+            if ( !u8( a ) || !u8( b ) )
+                return false;
+            header.width = a;
+            header.height = b;
+        }
+        if ( !u8( a ) || !u8( b ) || !u8( c ) )
+            return false;
+        header.unknown08 = a;
+        header.fps = b;
+        header.flat = c != 0;
+        if ( header.version >= 1 ) {
+            if ( !u8( a ) || !u8( b ) || !u8( c ) || !u8( d ) || !u8( header.unknown[3] ) )
+                return false;
+            header.blocking = a != 0;
+            header.unknown[0] = b;
+            header.unknown[1] = c;
+            header.unknown[2] = d;
+            int32_t length = 0;
+            if ( !s16( header.type ) || !s16( length ) || length < 0 || pos + static_cast<size_t>( length ) > size )
+                return false;
+            if ( header.type < 0 || header.type > 37 )
+                header.type = 37;
+            header.typeName.assign( reinterpret_cast<const char *>( data + pos ), static_cast<size_t>( length ) );
+            pos += static_cast<size_t>( length );
+        }
+        return true;
+    }
+
+    bool parseCombat( const std::vector<uint8_t> & data, CombatHeader & header, Model & model, std::string & error )
+    {
+        try {
+            size_t pos = 0;
+            if ( !readCombatHeader( data.data(), data.size(), pos, header ) )
+                throw std::runtime_error( "bad combat object header" );
+            Reader in( data );
+            in.take( pos );
+            model = Model{};
+            model.footprintHeight = static_cast<int16_t>( header.width );
+            model.footprintWidth = static_cast<int16_t>( header.height );
+            model.animationSpeed = static_cast<uint8_t>( header.fps );
+            if ( in.s16() == 3 ) {
+                const int16_t count = in.s16();
+                for ( int16_t i = 0; i < count; ++i )
+                    in.s32();
+            }
+            const int16_t imageCount = in.s16();
+            for ( int16_t i = 0; i < imageCount; ++i )
+                model.images.push_back( readImage( in ) );
+            buildFrameTableImpl( model );
+            model.offsetX = in.s32();
+            model.offsetY = in.s32();
+            if ( !in.atEnd() )
+                throw std::runtime_error( "trailing bytes" );
+            return true;
+        }
+        catch ( const std::exception & ex ) {
+            error = ex.what();
+            return false;
+        }
+    }
 }

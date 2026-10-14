@@ -57,6 +57,19 @@ namespace Game::Spells
         bool curse{ false };
         bool damage{ false }; // column 14 (flag 0x2000): Sorcery adds to its power
         bool summoning{ false }; // column 15 (flag 0x4000000): its power buys creatures
+        // C10c, what FUN_005B3330 tests (COMBAT.md 18f): columns 17 Elementals, 20 Mechanical, 21 Undead (the spell takes hold on
+        // them), 24 Cold (flag 0x400), 25 Fear (0x4000), 26 Fire (0x8000), 29 Mind, 30 Resisted (0x800000), 31 Resisted if Enemy
+        // (0x1000000).
+        bool affectsElementals{ false };
+        bool affectsMechanical{ false };
+        bool affectsUndead{ false };
+        bool cannotBeDispelled{ false }; // column 23 (flag 0x400000)
+        bool cold{ false };
+        bool fear{ false };
+        bool fire{ false };
+        bool mind{ false };
+        bool resisted{ false };
+        bool resistedIfEnemy{ false };
         bool teachable{ false }; // column 32 (flag 0x10000000): guilds and shrines teach it
         bool highPriority{ false }; // column 37 (flag 0x40000): a guild offers one of these first
     };

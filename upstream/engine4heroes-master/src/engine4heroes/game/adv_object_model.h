@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -233,4 +234,28 @@ namespace AdvObject
 
     // The resource of a placed object's saved name: "adv_object." + lower-cased name + ".h4d".
     std::string resourceName( const std::string & objectName );
+
+    // The header of a battlefield object ("combat_object.*.h4d", COMBAT.md 9b), as heroes4.exe's
+    // FUN_00606AA0 reads it; the same records fill combat_header_table_cache.
+    struct CombatHeader
+    {
+        int32_t version{ 0 };
+        int32_t width{ 1 }; // +0x20: footprint rows, and the object's size on the combat grid
+        int32_t height{ 1 }; // +0x24: footprint columns
+        int32_t unknown08{ 0 }; // +0x08: trees 60-90, cracks 0 - a height?
+        int32_t fps{ 0 }; // +0x0C
+        bool flat{ false }; // +0x1C: walked over (FUN_00877440)
+        bool blocking{ false }; // +0x04 (FUN_00877400)
+        std::array<uint8_t, 4> unknown{}; // +0x05, +0x06, +0x07, +0x10
+        int32_t type{ 37 }; // +0x18, the obstacle type (37 "special" when the file has none)
+        std::string typeName; // overrides the type when it names another one
+    };
+
+    // Reads one header at data[pos], moving pos past it; false when the data runs out.
+    bool readCombatHeader( const uint8_t * data, size_t size, size_t & pos, CombatHeader & header );
+
+    // A whole combat object: the header, `u16 mode` (3: `u16 count` and that many s32), the images
+    // as an adventure object's and the draw offset - the images' left / top plus the offset place
+    // them around the top corner of the object's anchor cell. Fails unless it ends at EOF.
+    bool parseCombat( const std::vector<uint8_t> & data, CombatHeader & header, Model & model, std::string & error );
 }

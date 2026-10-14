@@ -109,6 +109,16 @@ namespace Game::Spells
                 entry.curse = !cell( cells, 13 ).empty();
                 entry.damage = !cell( cells, 14 ).empty();
                 entry.summoning = !cell( cells, 15 ).empty();
+                entry.affectsElementals = !cell( cells, 17 ).empty();
+                entry.affectsMechanical = !cell( cells, 20 ).empty();
+                entry.affectsUndead = !cell( cells, 21 ).empty();
+                entry.cannotBeDispelled = !cell( cells, 23 ).empty();
+                entry.cold = !cell( cells, 24 ).empty();
+                entry.fear = !cell( cells, 25 ).empty();
+                entry.fire = !cell( cells, 26 ).empty();
+                entry.mind = !cell( cells, 29 ).empty();
+                entry.resisted = !cell( cells, 30 ).empty();
+                entry.resistedIfEnemy = !cell( cells, 31 ).empty();
                 entry.teachable = !cell( cells, 32 ).empty();
                 entry.helpText = cell( cells, 33 );
                 entry.flavorText = cell( cells, 34 );

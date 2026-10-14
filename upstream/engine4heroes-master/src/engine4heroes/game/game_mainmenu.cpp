@@ -3450,6 +3450,197 @@ namespace Game
         return showOptionsDialog( false, updateBackground );
     }
 
+    bool showCombatOptionsDialog( CombatOptions & options, const std::string & previewPath )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        auto & conf = Configuration::instance();
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+
+        // The layout (COMBAT.md 15b): the Background, and markers for everything else by their lower-cased names.
+        const auto loadPieces = []( const std::string & resource ) {
+            std::vector<std::pair<std::string, engine4heroes::Sprite>> pieces;
+            const std::vector<uint8_t> data = Assets::getRawResource( resource );
+            if ( data.empty() )
+                return pieces;
+            std::vector<std::string> names;
+            std::vector<engine4heroes::Sprite> images = File::getImages( resource, data, &names );
+            for ( size_t i = 0; i < images.size(); ++i ) {
+                std::string name = i < names.size() ? names[i] : std::string();
+                std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                pieces.emplace_back( name, std::move( images[i] ) );
+            }
+            return pieces;
+        };
+        static const std::vector<std::pair<std::string, engine4heroes::Sprite>> layout = loadPieces( "layers.dialog.combat.options.h4d" );
+        static const std::vector<std::pair<std::string, engine4heroes::Sprite>> largeButton = loadPieces( "layers.button.large.h4d" );
+        const auto piece = []( const std::vector<std::pair<std::string, engine4heroes::Sprite>> & pieces, const std::string & name ) -> const engine4heroes::Sprite * {
+            for ( const auto & [pieceName, sprite] : pieces )
+                if ( pieceName == name )
+                    return &sprite;
+            return nullptr;
+        };
+        const engine4heroes::Sprite * background = piece( layout, "background" );
+        if ( background == nullptr )
+            return false;
+        const int32_t dialogX = ( display.width() - background->width() ) / 2;
+        const int32_t dialogY = ( display.height() - background->height() ) / 2;
+        const auto area = [&]( const std::string & name ) -> engine4heroes::Rect {
+            const engine4heroes::Sprite * marker = piece( layout, name );
+            return marker == nullptr ? engine4heroes::Rect{ 0, 0, 0, 0 } : engine4heroes::Rect{ dialogX + marker->x(), dialogY + marker->y(), marker->width(), marker->height() };
+        };
+        // Text centred in a box, in the font heroes4.exe gives its height (FUN_00875BC0), black.
+        const auto writeCentred = [&]( const std::string & text, const engine4heroes::Rect & box ) {
+            if ( box.width <= 0 || text.empty() )
+                return;
+            const engine4heroes::Text line{ text, { engine4heroes::fontForBoxHeight( box.height ), engine4heroes::FontColor::GRAY } };
+            line.draw( box.x + ( box.width - line.width() ) / 2, box.y + ( box.height - line.height() ) / 2, display );
+        };
+        const auto writeLeft = [&]( const std::string & text, const engine4heroes::Rect & box ) {
+            if ( box.width <= 0 || text.empty() )
+                return;
+            const engine4heroes::Text line{ text, { engine4heroes::fontForBoxHeight( box.height ), engine4heroes::FontColor::GRAY } };
+            line.draw( box.x, box.y + ( box.height - line.height() ) / 2, display );
+        };
+
+        CombatOptions state = options;
+        int32_t soundVolume = conf.getSoundVolume();
+        int32_t musicVolume = conf.getMusicVolume();
+        int32_t combatSpeed = conf.getCombatSpeed();
+        // The five checkboxes: marker, strings.text caption, value.
+        struct Check
+        {
+            const char * marker;
+            const char * caption;
+            bool * value;
+        };
+        const std::array<Check, 5> checks{ { { "show_damage", "combat_options_show_damage_numbers.misc", &state.damageNumbers },
+                                             { "show_death", "combat_options_show_death_numbers.misc", &state.deathNumbers },
+                                             { "show_miscellaneous", "combat_options_show_other_numbers.misc", &state.otherNumbers },
+                                             { "show_movement_grid", "combat_options_show_movement_shading.misc", &state.movementShadow },
+                                             { "show_grid", "combat_options_show_combat_grid.misc", &state.grid } } };
+        // The three sliders (t_scrollbar art, 203 px, centred on their markers as the adventure Options draw theirs).
+        struct Slide
+        {
+            const char * marker;
+            const char * label;
+            const char * caption;
+            int32_t * value;
+            int32_t minimum;
+            int32_t maximum;
+        };
+        const std::array<Slide, 3> slides{ { { "sound_volume", "sound_text", "sound.dialog", &soundVolume, 0, 100 },
+                                             { "music_volume", "music_text", "music.dialog", &musicVolume, 0, 100 },
+                                             { "combat_animation_speed", "combat_speed_text", "combat.dialog", &combatSpeed, -2, 5 } } };
+        std::array<Game::ScrollInput, 3> scrolls;
+        const auto sliderAt = [&]( const Slide & slide ) {
+            const engine4heroes::Rect r = area( slide.marker );
+            return engine4heroes::Rect{ r.x + ( r.width - 203 ) / 2, r.y + ( r.height - 41 ) / 2 + 4, 203, 41 };
+        };
+        // New, Load, Save, Quit: large text buttons (layers.button.large) with combat_options_*.misc captions; 🟡 shown
+        // disabled until saving and leaving a battle exist.
+        const std::array<std::pair<const char *, const char *>, 4> gameButtons{ { { "new_game_button", "combat_options_new.misc" },
+                                                                                   { "load_game_button", "combat_options_load.misc" },
+                                                                                   { "save_game_button", "combat_options_save.misc" },
+                                                                                   { "quit_game_button", "combat_options_quit.misc" } } };
+        engine4heroes::Button cancelButton{ ImageId::LAYERS_BUTTON_CANCEL, 3, 2 };
+        engine4heroes::Button okayButton{ ImageId::LAYERS_BUTTON_OK, 3, 2 };
+        cancelButton.setPosition( area( "cancel_button" ).x, area( "cancel_button" ).y );
+        okayButton.setPosition( area( "ok_button" ).x, area( "ok_button" ).y );
+
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            engine4heroes::Blit( *background, display, dialogX + background->x(), dialogY + background->y() );
+            writeCentred( Town::stringsText( "combat_options_title.misc" ), area( "title" ) );
+            for ( const Check & check : checks ) {
+                const engine4heroes::Rect box = area( std::string( check.marker ) + "_checkbox" );
+                drawCheckbox( *check.value, events.isMouseCursorPosInArea( box ), box.x, box.y, display );
+                writeLeft( Town::stringsText( check.caption ), area( std::string( check.marker ) + "_text" ) );
+            }
+            for ( size_t i = 0; i < slides.size(); ++i ) {
+                const Slide & slide = slides[i];
+                writeCentred( Town::stringsText( slide.caption ), area( slide.label ) );
+                const engine4heroes::Rect r = sliderAt( slide );
+                const int32_t value = *slide.value;
+                const int32_t left = value <= slide.minimum ? 5 : scrolls[i].pressedArrow( events ) < 0 ? 6 : 7;
+                const int32_t right = value >= slide.maximum ? 1 : scrolls[i].pressedArrow( events ) > 0 ? 2 : 3;
+                drawSlider( value, slide.minimum, slide.maximum, left, right, r.x, r.y, display );
+            }
+            for ( const auto & [marker, caption] : gameButtons ) {
+                const engine4heroes::Rect r = area( marker );
+                if ( const engine4heroes::Sprite * look = piece( largeButton, "disabled" ) )
+                    engine4heroes::Blit( *look, display, r.x, r.y );
+                if ( const engine4heroes::Sprite * text = piece( largeButton, "disabled_text" ) )
+                    writeCentred( Town::stringsText( caption ), { r.x + text->x(), r.y + text->y(), text->width(), text->height() } );
+            }
+            cancelButton.draw( display );
+            okayButton.draw( display );
+            display.render();
+        };
+        redraw();
+        if ( !previewPath.empty() ) {
+            engine4heroes::save( display, previewPath );
+            engine4heroes::Copy( under, display );
+            return false;
+        }
+        bool mouseWasDown = false;
+        while ( events.HandleEvents( true, true ) ) {
+            bool changed = events.hasMouseMoved();
+            const bool mouseDown = events.isMouseLeftButtonPressed();
+            changed = changed || mouseDown != mouseWasDown;
+            if ( mouseDown && !mouseWasDown
+                 && ( events.isMouseCursorPosInArea( cancelButton.area() ) || events.isMouseCursorPosInArea( okayButton.area() )
+                      || std::any_of( checks.begin(), checks.end(), [&]( const Check & c ) { return events.isMouseCursorPosInArea( area( std::string( c.marker ) + "_checkbox" ) ); } ) ) )
+                AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
+            mouseWasDown = mouseDown;
+            for ( const Check & check : checks )
+                if ( events.MouseClickLeft( area( std::string( check.marker ) + "_checkbox" ) ) || events.MouseClickLeft( area( std::string( check.marker ) + "_text" ) ) ) {
+                    *check.value = !*check.value;
+                    changed = true;
+                }
+            for ( size_t i = 0; i < slides.size(); ++i ) {
+                const Slide & slide = slides[i];
+                const engine4heroes::Rect r = sliderAt( slide );
+                Game::ScrollInput & scroll = scrolls[i];
+                scroll.setGeometry( { r.x, r.y, 52, r.height }, { r.x + 147, r.y, 56, r.height }, { r.x + 52, r.y, 95, r.height }, 28, false );
+                scroll.setRange( slide.minimum, slide.maximum );
+                scroll.setValue( *slide.value );
+                if ( scroll.handle( events, &changed ) ) {
+                    *slide.value = scroll.value();
+                    changed = true;
+                }
+            }
+            // The volumes are heard while they move; Cancel puts them back.
+            Mixer::setVolume( soundVolume );
+            Music::setVolume( musicVolume );
+            changed = cancelButton.setReleaseIndex( events.isMouseCursorPosInArea( cancelButton.area() ) ? 1 : 3 ) | changed;
+            changed = okayButton.setReleaseIndex( events.isMouseCursorPosInArea( okayButton.area() ) ? 1 : 3 ) | changed;
+            if ( changed )
+                redraw();
+            cancelButton.drawOnState( events.isMouseLeftButtonPressedAndHeldInArea( cancelButton.area() ) );
+            okayButton.drawOnState( events.isMouseLeftButtonPressedAndHeldInArea( okayButton.area() ) );
+            if ( events.MouseClickLeft( cancelButton.area() ) || events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) ) {
+                Mixer::setVolume( conf.getSoundVolume() );
+                Music::setVolume( conf.getMusicVolume() );
+                engine4heroes::Copy( under, display );
+                display.render();
+                return false;
+            }
+            if ( events.MouseClickLeft( okayButton.area() ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) {
+                conf.setSoundVolume( soundVolume );
+                conf.setMusicVolume( musicVolume );
+                conf.setCombatSpeed( combatSpeed );
+                conf.save();
+                options = state;
+                engine4heroes::Copy( under, display );
+                display.render();
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool confirmQuitFromAdventureMap( const std::function<void()> & updateBackground )
     {
         auto & display = engine4heroes::Display::instance();

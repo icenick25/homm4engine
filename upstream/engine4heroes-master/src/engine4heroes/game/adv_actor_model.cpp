@@ -279,9 +279,14 @@ namespace
     // Custom Model Archer. Layout: u32 rows, then per row u16 cells, each a u16-length string.
     // The fighter model is the adventure actor ("Bard" -> adv_actor.hero.bard); the archer model
     // only has combat art (dogwoggle_archer, spazz_maticus).
-    const std::map<std::string, std::string> & heroCustomModels()
+    // `column` 6 is the fighter model, 7 the archer one (heroes4.exe t_hero +0x5FC / +0x60C, FUN_0072DE50).
+    const std::map<std::string, std::string> & heroCustomModels( const size_t column = 6 )
     {
-        static const std::map<std::string, std::string> table = []() {
+        static std::map<size_t, std::map<std::string, std::string>> tables;
+        if ( tables.count( column ) != 0 )
+            return tables[column];
+        std::map<std::string, std::string> & table = tables[column];
+        table = [column]() {
             std::map<std::string, std::string> result;
             const std::vector<uint8_t> data = Assets::getRawResource( "table.heroes.h4d" );
             if ( data.size() < 4 )
@@ -296,8 +301,8 @@ namespace
                     cells.push_back( length == 0 ? std::string() : stream.getString( length ) );
                 }
                 // Row 0 is the header; its model cell says "Custom Model Fighter", which is no model.
-                if ( row > 0 && cells.size() > 6 && !cells[0].empty() && !cells[6].empty() )
-                    result[lowered( cells[0] )] = lowered( cells[6] );
+                if ( row > 0 && cells.size() > column && !cells[0].empty() && !cells[column].empty() )
+                    result[lowered( cells[0] )] = lowered( cells[column] );
             }
             return result;
         }();
@@ -422,7 +427,7 @@ namespace AdvActor
 
     bool parseCombat( const std::vector<uint8_t> & data, Model & out, std::string & error )
     {
-        constexpr size_t headerBytes = 10 + 8 * 12;
+        constexpr size_t headerBytes = 10;
         if ( data.size() < headerBytes + 2 ) {
             error = "too short";
             return false;
@@ -430,8 +435,15 @@ namespace AdvActor
         ROStreamBuf stream( data );
         Model model;
         model.fileType = static_cast<int16_t>( stream.getLE16() );
-        for ( size_t i = 2; i < headerBytes; ++i )
-            stream.get(); // the rest of the header and the eight 12-byte records (not traced)
+        // FUN_005DEFD0: u8 size, u8 height (version 2 on), three u16 (version 3 on: 16, 64, 16 by default),
+        // then eight 12-byte records (version 6 only - the missiles are version 5; their use is not traced).
+        model.combatSize = model.fileType == 0 ? 0 : stream.get();
+        model.combatHeight = stream.get();
+        model.prewalkDistance = stream.getLE16();
+        model.walkDistance = stream.getLE16();
+        model.postwalkDistance = stream.getLE16();
+        for ( size_t i = 0; model.fileType >= 6 && i < 8 * 12; ++i )
+            stream.get();
         const auto readName = [&stream]() -> std::string {
             const uint16_t length = stream.getLE16();
             return length == 0 ? std::string() : stream.getString( length );
@@ -445,7 +457,8 @@ namespace AdvActor
             ActionGroup group;
             group.name = readName();
             group.fps = static_cast<int32_t>( stream.get() );
-            stream.get(); // a flag byte (0, or 1..4 for the melee / ranged groups; not traced)
+            // The key frame (definition +0x860, FUN_005D5620): where a melee or ranged strike lands (COMBAT.md 12f).
+            group.keyFrame = model.fileType >= 5 ? static_cast<int32_t>( stream.get() ) : 0;
             for ( int32_t facing = 0; facing < FacingCount; ++facing )
                 group.facings[static_cast<size_t>( facing )] = readName();
             if ( stream.fail() ) {
@@ -581,6 +594,65 @@ namespace AdvActor
                 }
                 // Actors carry no per-column depths: each column sorts as a 1x1 object does.
                 AdvObject::buildColumns( *built );
+            }
+        }
+        return ( objectModelCache[key] = std::move( built ) ).get();
+    }
+
+    const AdvObject::Model * combatObjectModel( const std::string & combatResource, const std::string & action, const int32_t facing )
+    {
+        const std::string key = "combat|" + combatResource + "|" + action + "|" + std::to_string( facing );
+        const auto found = objectModelCache.find( key );
+        if ( found != objectModelCache.end() )
+            return found->second.get();
+
+        std::unique_ptr<AdvObject::Model> built;
+        const Model * actor = combatModel( combatResource );
+        const ActionGroup * group = actor != nullptr ? actor->group( action ) : nullptr;
+        const Sequence * seq = group != nullptr && facing >= 0 && facing < FacingCount ? sequence( group->facings[static_cast<size_t>( facing )] ) : nullptr;
+        if ( seq != nullptr && !seq->frames.empty() ) {
+            built = std::make_unique<AdvObject::Model>();
+            built->animationSpeed = static_cast<uint8_t>( std::clamp( group->fps, 1, 255 ) );
+            built->footprintHeight = static_cast<int16_t>( std::max( actor->combatSize, 1 ) );
+            built->footprintWidth = built->footprintHeight;
+            built->majorType = "combat_actor";
+            for ( size_t index = 0; index < seq->frames.size(); ++index ) {
+                const engine4heroes::Sprite & frame = seq->frames[index];
+                AdvObject::Image image;
+                image.name = index < seq->names.size() ? seq->names[index] : std::string( "frame" );
+                image.left = frame.x() + seq->offsetX;
+                image.top = frame.y() + seq->offsetY + actor->combatSize * 8;
+                image.width = frame.width();
+                image.height = frame.height();
+                const size_t count = static_cast<size_t>( image.width ) * static_cast<size_t>( image.height );
+                image.color.resize( count );
+                image.alpha.resize( count );
+                const uint32_t * pixels = frame.image();
+                for ( size_t i = 0; i < count; ++i ) {
+                    const uint32_t pixel = pixels[i];
+                    image.color[i] = TerrainRaster::toRgb565( static_cast<uint8_t>( pixel & 0xFF ), static_cast<uint8_t>( ( pixel >> 8 ) & 0xFF ),
+                                                              static_cast<uint8_t>( ( pixel >> 16 ) & 0xFF ) );
+                    image.alpha[i] = static_cast<uint8_t>( ( pixel >> 28 ) & 0xF );
+                    if ( image.alpha[i] == 0 && ( pixel >> 24 ) != 0 )
+                        image.alpha[i] = 1;
+                }
+                built->images.push_back( std::move( image ) );
+            }
+            try {
+                AdvObject::buildFrameTable( *built );
+            }
+            catch ( const std::exception & ) {
+                built.reset();
+            }
+            if ( built != nullptr ) {
+                built->boundsLeft = built->boundsTop = std::numeric_limits<int32_t>::max();
+                built->boundsRight = built->boundsBottom = std::numeric_limits<int32_t>::min();
+                for ( const AdvObject::Image & image : built->images ) {
+                    built->boundsLeft = std::min( built->boundsLeft, image.left );
+                    built->boundsTop = std::min( built->boundsTop, image.top );
+                    built->boundsRight = std::max( built->boundsRight, image.left + image.width );
+                    built->boundsBottom = std::max( built->boundsBottom, image.top + image.height );
+                }
             }
         }
         return ( objectModelCache[key] = std::move( built ) ).get();
@@ -752,6 +824,31 @@ namespace AdvActor
         const char * genderName = gender == 1 ? "male" : "female";
         const std::string resource
             = std::string( "adv_actor.hero." ) + found->second.first + "_" + found->second.second + "_" + genderName + ".h4d";
+        return Assets::getRawResource( resource ).empty() ? std::string() : resource;
+    }
+
+    std::string heroCombatResource( const int32_t mainClass, const int32_t gender, const int32_t portrait, const bool archer )
+    {
+        // FUN_0072DE50: the hero's custom model (archer or fighter column) when it has one.
+        const std::string keyword = lowered( portraitKeyword( portrait ) );
+        if ( !keyword.empty() ) {
+            const auto & customs = heroCustomModels( archer ? 7 : 6 );
+            const auto custom = customs.find( keyword );
+            if ( custom != customs.end() ) {
+                const std::string resource = "combat_actor.hero." + custom->second + ".h4d";
+                if ( !Assets::getRawResource( resource ).empty() )
+                    return resource;
+            }
+        }
+        // FUN_005D8AF0 / FUN_007381A0: "hero." + alignment + "_" + fighter / archer / mage + "_" + sex - a
+        // magic class (not of might) is a mage, else an archer with Archery, else a fighter.
+        static constexpr std::array<const char *, 6> alignments{ "life", "order", "death", "chaos", "nature", "might" };
+        if ( mainClass < 0 || mainClass > 10 )
+            return {};
+        const int32_t alignment = mainClass / 2;
+        const bool magic = mainClass % 2 == 1 && alignment != 5;
+        const std::string resource = std::string( "combat_actor.hero." ) + alignments[static_cast<size_t>( alignment )] + "_"
+                                     + ( magic ? "mage" : archer ? "archer" : "fighter" ) + "_" + ( gender == 1 ? "male" : "female" ) + ".h4d";
         return Assets::getRawResource( resource ).empty() ? std::string() : resource;
     }
 

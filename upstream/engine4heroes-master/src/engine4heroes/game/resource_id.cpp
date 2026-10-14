@@ -220,6 +220,13 @@ namespace
         { AudioId::MISCELLANEOUS_DIG, "sound.miscellaneous.dig.h4d" },
         { AudioId::MISCELLANEOUS_TELEPORT_IN, "sound.miscellaneous.teleport_in.h4d" },
         { AudioId::MISCELLANEOUS_TELEPORT_OUT, "sound.miscellaneous.teleport_out.h4d" },
+        { AudioId::COMBAT_START, "sound.combat.start.h4d" },
+        { AudioId::COMBAT_MUSIC_1, "sound.combat.music.1.h4d" },
+        { AudioId::COMBAT_MUSIC_2, "sound.combat.music.2.h4d" },
+        { AudioId::COMBAT_MUSIC_3, "sound.combat.music.3.h4d" },
+        { AudioId::COMBAT_MUSIC_4, "sound.combat.music.4.h4d" },
+        { AudioId::COMBAT_MUSIC_5, "sound.combat.music.5.h4d" },
+        { AudioId::COMBAT_MUSIC_6, "sound.combat.music.6.h4d" },
     } };
     static_assert( isIndexedById( imageNames ), "imageNames must be ordered by ImageId - see isIndexedById" );
     static_assert( isIndexedById( audioNames ), "audioNames must be ordered by AudioId - see isIndexedById" );

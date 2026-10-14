@@ -144,6 +144,20 @@ namespace Game
     // Draws the hover help balloon (t_help_balloon) for the cursor at (mouseX, mouseY) and returns
     // the screen rectangle it covers, which the caller restores to take it away.
     engine4heroes::Rect drawHelpBalloon( const std::string & text, int32_t mouseX, int32_t mouseY );
+    // The battle's Options dialog (heroes4.exe FUN_006A7FC0, layers.dialog.combat.options, COMBAT.md 15b): the effects and
+    // music volumes and the combat speed (saved with the game settings) and five checkboxes. True for Okay (`options`
+    // updated). A preview path saves the dialog there and closes it.
+    struct CombatOptions
+    {
+        bool damageNumbers{ true };
+        bool deathNumbers{ true };
+        bool otherNumbers{ true };
+        bool movementShadow{ true };
+        bool grid{ false };
+    };
+    bool showCombatOptionsDialog( CombatOptions & options, const std::string & previewPath = {} );
+    // An interface element's balloon and right-click texts from table.interface (window, item), e.g. ("combat_screen", "defend").
+    std::pair<std::string, std::string> interfaceHelpTexts( const std::string & window, const std::string & item );
     void previewQuestionDialog();
     void previewStatDialog();
     // An artifact's name as table.artifacts.h4d spells it ("artifacts.rings.Warlords Ring" ->

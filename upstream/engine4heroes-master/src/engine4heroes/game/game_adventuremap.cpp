@@ -27,6 +27,7 @@
 #include "configuration.h"
 #include "cursor.h"
 #include "game_assets.h"
+#include "game_combat.h"
 #include "game_mainmenu.h"
 #include "game_mainmenu_ui.h"
 #include "game_scrollbar.h"
@@ -4056,6 +4057,8 @@ namespace Game
         // Two hands passing a stack (cursor.exchange in heroes4.exe), over another of the player's
         // armies; the same layout as the horses.
         const MoveCursor exchangeCursor = loadMoveCursor( "layers.cursor.exchange.h4d" );
+        // Over an enemy army the path ends by attacking (layers.cursor.attack, the swords with the turns; C1).
+        const MoveCursor attackCursor = loadMoveCursor( "layers.cursor.attack.h4d" );
         const MoveCursor boatMoveCursor = loadMoveCursor( "layers.cursor.boat_move.h4d" );
         const MoveCursor boatActivateCursor = loadMoveCursor( "layers.cursor.boat_activate.h4d" );
         const MoveCursor anchorCursor = loadMoveCursor( "layers.cursor.anchor.h4d" );
@@ -4418,6 +4421,15 @@ namespace Game
                     friendAt[TileCoord{ stack.row, stack.col }] = { std::nullopt, i };
             }
         }
+        // The armies the played one can attack (COMBAT_PLAN.md C1): wandering creatures and other teams' heroes and
+        // armies on its level. As with a friend, the path ends with the step onto one; that step is the attack
+        // (armyToFight) and opens the battle. Hidden ones are left out (updateHiddenArmies fills this): they stop
+        // the walk in front of them first, as before.
+        // ❓ Not traced yet (C17): what heroes4.exe does with an army in the way of a path (the "danger_zone"
+        // cursor), and the creatures' reactions (joining, fleeing) before a fight.
+        using EnemyArmy = FriendArmy;
+        std::unordered_map<TileCoord, EnemyArmy, TileCoordHash> enemyAt;
+        std::optional<EnemyArmy> armyToFight;
 
         // Heroes in town garrisons (TOWN_SCREEN.md 4h). A garrisoned hero is off the map: it and
         // its army record get level -1 and a position of their own (row -1000 - its index), so the
@@ -4568,7 +4580,9 @@ namespace Game
             occupied.erase( TileCoord{ heroRow, heroCol } ); // the hero's own tile must not block the way out
             // Another of the player's armies: the path ends with the step onto it (not walked).
             const bool toFriend = friendAt.count( target ) != 0;
-            if ( toFriend )
+            // An enemy army likewise: the last step is the attack (C1).
+            const bool toEnemy = enemyAt.count( target ) != 0;
+            if ( toFriend || toEnemy )
                 occupied.erase( target );
             const TileCoord heroTile{ heroRow, heroCol, standingPlane( map, heroLevel, heroRow, heroCol ) };
             // From a ship, a free land tile is reached by sailing to a water tile beside it (the cheapest
@@ -4676,7 +4690,7 @@ namespace Game
                         path = std::move( way );
                 }
             }
-            if ( toFriend )
+            if ( toFriend || toEnemy )
                 occupied.insert( target );
             occupied.insert( TileCoord{ heroRow, heroCol } );
             return path;
@@ -6199,6 +6213,23 @@ namespace Game
                     hiddenArmyAt.insert( TileCoord{ army.row, army.col } );
             for ( const TileCoord & tile : hiddenArmyAt )
                 occupied.erase( tile );
+            // The enemies the played army can attack: those in view (see enemyAt).
+            enemyAt.clear();
+            if ( viewLevel != heroLevel || idle )
+                return;
+            const auto hostile = [&]( const uint8_t player ) { return player >= 6 || kingdom.teamOf( player ) != kingdom.teamOf( heroPlayer ); };
+            for ( size_t i = 0; i < map.heroes.size(); ++i ) {
+                const H4Map::Hero & hero = map.heroes[i];
+                const TileCoord tile{ hero.row, hero.col };
+                if ( hero.level == heroLevel && hostile( hero.player ) && hiddenArmyAt.count( tile ) == 0 )
+                    enemyAt[tile] = { i, std::nullopt };
+            }
+            for ( size_t i = 0; i < map.armies.size(); ++i ) {
+                const H4Map::ArmyStack & stack = map.armies[i];
+                const TileCoord tile{ stack.row, stack.col };
+                if ( !stack.hasHero && stack.level == heroLevel && !stack.creatures.empty() && hostile( stack.player ) && hiddenArmyAt.count( tile ) == 0 )
+                    enemyAt[tile] = { std::nullopt, i };
+            }
         };
         updateHiddenArmies();
         // Skip the hero's own army record, which is on its START tile: the hero is drawn separately
@@ -7549,6 +7580,140 @@ namespace Game
                 text.replace( at, token.size(), value );
             return text;
         };
+        // The battle against an object's guards (a guarded mine, creature bank, dwelling or coliseum), the played
+        // army attacking, fought on the ground the army stands on (COMBAT_PLAN.md C1: the screen opens; the fight's
+        // outcome is not in yet, so the guards stay).
+        // A side's seven slots for the battle screen (COMBAT_PLAN.md C4): each creature stack with its combat
+        // figure and whether it shoots, each hero with its own figure (COMBAT.md 10d).
+        const auto combatCreature = []( const int32_t creature, const int32_t count ) {
+            Game::CombatArmy::Stack stack;
+            stack.creature = creature;
+            stack.count = count;
+            stack.figure = AdvActor::creatureCombatResource( creature );
+            for ( const char * ability : creatureAbilities( creature ) )
+                stack.ranged = stack.ranged || std::string( ability ) == "ranged";
+            for ( const char * ability : creatureAbilities( creature ) )
+                stack.flying = stack.flying || std::string( ability ) == "flying";
+            // C9: morale is 0 for the undead and the mechanical (FUN_005F0020: abilities 0x4D, 0x2A).
+            for ( const char * ability : creatureAbilities( creature ) )
+                stack.moraleImmune = stack.moraleImmune || std::string( ability ) == "undead" || std::string( ability ) == "mechanical";
+            // table.creatures: Move (column 12) x 100 movement points, Speed (13).
+            if ( const std::vector<std::string> * row = creatureRow( creature ); row != nullptr && row->size() > 13 ) {
+                stack.movement = std::atoi( ( *row )[12].c_str() ) * 100;
+                stack.speed = std::atoi( ( *row )[13].c_str() );
+            }
+            return stack;
+        };
+        const auto combatHero = [&]( const int32_t heroIndex, const std::vector<std::pair<int32_t, int32_t>> & skills ) {
+            Game::CombatArmy::Stack stack;
+            stack.hero = true;
+            stack.ranged = true;
+            stack.movement = 2400; // FUN_0072A260
+            stack.speed = 6; // FUN_0072A270, + the hero's bonus
+            if ( heroIndex >= 0 && static_cast<size_t>( heroIndex ) < map.heroes.size() ) {
+                const H4Map::Hero & hero = map.heroes[static_cast<size_t>( heroIndex )];
+                const bool archer = std::any_of( skills.begin(), skills.end(), []( const auto & skill ) { return skill.first == 13; } );
+                stack.figure = AdvActor::heroCombatResource( hero.mainClass, hero.gender, hero.portrait, archer );
+                // C8b: its level and Charm / Diplomacy, for the surrender cost (COMBAT.md 15a).
+                const Kingdom::HeroState * state = heroStateOf( heroIndex );
+                stack.level = levelOfExperience( std::max( state != nullptr ? state->experience : 0, experienceForLevel( hero.startLevel ) ) );
+                for ( const auto & [skill, mastery] : skills ) {
+                    if ( skill == 26 )
+                        stack.charm = mastery;
+                    else if ( skill == 20 )
+                        stack.diplomacy = mastery;
+                }
+            }
+            return stack;
+        };
+        // The played army: its slots as the army strip shows them, and the army screen's formation.
+        const auto playedCombatArmy = [&]() {
+            Game::CombatArmy side;
+            side.name = "the played army";
+            side.player = heroPlayer;
+            // C8b: the gold Surrender is paid from and the town Retreat and Surrender send the army to - 🟡 the nearest of the
+            // player's towns in a straight line (heroes4.exe's choice is made on the map side, not traced).
+            if ( heroPlayer < kingdom.materials.size() )
+                side.gold = kingdom.materials[heroPlayer][H4Map::MATERIAL_GOLD];
+            int64_t nearest = -1;
+            for ( const Town & town : towns ) {
+                if ( town.owner != heroPlayer )
+                    continue;
+                const int64_t dr = town.row - heroRow, dc = town.col - heroCol;
+                const int64_t distance = dr * dr + dc * dc;
+                if ( nearest < 0 || distance < nearest ) {
+                    nearest = distance;
+                    side.retreatTown = town.name.empty() ? Game::townName( town.faction ) : town.name;
+                }
+            }
+            if ( heroPlayer < kingdom.heroes.size() )
+                side.formation = kingdom.heroes[heroPlayer].formation;
+            for ( size_t i = 0; i < army.size(); ++i ) {
+                const ArmySlotInfo & slot = army[i];
+                if ( slot.hero ) {
+                    side.hero = true;
+                    const int32_t index = slotHero( slot );
+                    const Kingdom::HeroState * state = heroStateOf( index );
+                    side.slots[i] = combatHero( index, state != nullptr ? state->skills : std::vector<std::pair<int32_t, int32_t>>{} );
+                }
+                else if ( slot.creature >= 0 && slot.count > 0 ) {
+                    side.creatures.emplace_back( slot.creature, slot.count );
+                    side.slots[i] = combatCreature( slot.creature, slot.count );
+                }
+                // C9: the slot's bonuses from map objects (FUN_006518D0 morale, FUN_006517E0 luck).
+                side.slots[i].morale = slot.bonusTotal( 1 );
+                side.slots[i].luck = slot.bonusTotal( 0 );
+            }
+            return side;
+        };
+        // C9, FUN_00572F90 -> FUN_00652170: a battle ends the "until the next battle" bonuses of every member of both
+        // armies (COMBAT.md 17a). 🟡 Here whenever the battle screen is left, as the battle's end comes with C12; the map's
+        // armies keep none.
+        const auto clearBattleBonuses = [&]() {
+            for ( ArmySlotInfo & slot : army )
+                slot.bonuses.clear();
+        };
+        // An army of the map (wandering creatures, another player's hero and escort), slots as the file keeps them.
+        const auto mapCombatArmy = [&]( Game::CombatArmy & side, const H4Map::ArmyStack * record, const int32_t heroIndex ) {
+            side.computer = true;
+            if ( heroIndex >= 0 && static_cast<size_t>( heroIndex ) < map.heroes.size() ) {
+                const int32_t heroSlot = record != nullptr && record->heroSlot >= 0 && record->heroSlot < 7 ? record->heroSlot : 0;
+                side.slots[static_cast<size_t>( heroSlot )] = combatHero( heroIndex, startingSkills( map.heroes[static_cast<size_t>( heroIndex )] ) );
+            }
+            if ( record == nullptr )
+                return;
+            for ( size_t i = 0; i < record->creatures.size(); ++i ) {
+                const auto [creature, count] = record->creatures[i];
+                if ( count == 0 )
+                    continue;
+                size_t slot = i < record->slots.size() ? record->slots[i] : 7;
+                if ( slot >= 7 || !side.slots[slot].empty() )
+                    for ( slot = 0; slot < 7 && !side.slots[slot].empty(); ++slot ) {
+                    }
+                if ( slot < 7 )
+                    side.slots[slot] = combatCreature( creature, count );
+            }
+        };
+        const auto guardBattle = [&]( const std::string & name, const std::vector<std::pair<int32_t, int32_t>> & guards ) {
+            Game::CombatSetup battle;
+            battle.attacker = playedCombatArmy();
+            battle.defender.name = "the guards of the " + name;
+            battle.defender.computer = true;
+            for ( const auto & [creature, count] : guards )
+                if ( count > 0 ) {
+                    if ( battle.defender.creatures.size() < battle.defender.slots.size() )
+                        battle.defender.slots[battle.defender.creatures.size()] = combatCreature( creature, count );
+                    battle.defender.creatures.emplace_back( creature, count );
+                }
+            if ( heroLevel >= 0 ) {
+                battle.terrain = map.levels[static_cast<size_t>( heroLevel )].at( heroRow, heroCol ).terrainCode & 0x1F;
+                battle.map = &map;
+                battle.level = heroLevel;
+                battle.row = heroRow;
+                battle.col = heroCol;
+            }
+            return battle;
+        };
         // The resource and ownership objects (ADVENTURE_MAP.md 44): mines, veins, windmills and weekly
         // generators, signs, ocean bottles and flotsam. False for any other object.
         const auto visitResourceSite = [&]( const size_t visitableIndex ) -> bool {
@@ -7578,10 +7743,12 @@ namespace Game
                         = replaceToken( replaceToken( adventureObjectText( "mine", "", "initial_guarded" ), "%object_name", name ), "%creatures", joinList( stacks ) );
                     std::cout << name << where << " (guarded): " << text << std::endl;
                     visitDialogSound = AudioId::NONE;
-                    visitDialog = [name, text]() {
-                        // ❓ Not yet: combat. Accepting the fight changes nothing until it exists.
+                    const Game::CombatSetup battle = guardBattle( name, { object.guards.begin(), object.guards.end() } );
+                    visitDialog = [name, text, battle, clearBattleBonuses]() {
+                        // ❓ Not yet: the battle's outcome (C12). Accepting opens the battle screen; nothing changes after.
                         if ( Game::askAdventureQuestion( name, text ) )
-                            std::cout << "The fight for the " << name << " needs combat, which the engine does not have yet." << std::endl;
+                            Game::showCombatScreen( battle );
+                            clearBattleBonuses();
                     };
                     return true;
                 }
@@ -7634,11 +7801,13 @@ namespace Game
                 const std::string text = fillGuards( objectTextFor( type, object.minorType, guarded ? "Initial" : "empty" ), list );
                 std::cout << name << where << ( guarded ? " (guarded by " + list + ")" : std::string( " (empty)" ) ) << ": " << text << std::endl;
                 visitDialogSound = AudioId::DIALOGUE_CREATURE_BANK;
-                visitDialog = [name, text, guarded]() {
+                const Game::CombatSetup battle = guardBattle( name, stacks );
+                visitDialog = [name, text, guarded, battle, clearBattleBonuses]() {
                     if ( !guarded )
                         Game::showAdventureMessage( name, text, {} );
                     else if ( Game::askAdventureQuestion( name, text ) )
-                        std::cout << "The fight for the " << name << " needs combat, which the engine does not have yet." << std::endl;
+                        Game::showCombatScreen( battle );
+                        clearBattleBonuses();
                 };
                 return true;
             }
@@ -7663,9 +7832,11 @@ namespace Game
                     const std::string text = replaceToken( fillGuards( adventureObjectText( type, "", "Initial" ), list ), "%object_name", name );
                     std::cout << name << where << " (guarded): " << text << std::endl;
                     visitDialogSound = AudioId::DIALOGUE_ABANDONED_MINE;
-                    visitDialog = [name, text]() {
+                    const Game::CombatSetup battle = guardBattle( name, stacks );
+                    visitDialog = [name, text, battle, clearBattleBonuses]() {
                         if ( Game::askAdventureQuestion( name, text ) )
-                            std::cout << "The fight for the " << name << " needs combat, which the engine does not have yet." << std::endl;
+                            Game::showCombatScreen( battle );
+                            clearBattleBonuses();
                     };
                     return true;
                 }
@@ -7718,11 +7889,14 @@ namespace Game
                 const bool asks = hasHero && !won && !top;
                 std::cout << name << where << ": " << text << std::endl;
                 visitDialogSound = AudioId::NONE;
-                visitDialog = [name, text, asks]() {
+                // ❓ The dragons' counts are not traced yet (C17): the battle opens without them.
+                const Game::CombatSetup battle = guardBattle( name, {} );
+                visitDialog = [name, text, asks, battle, clearBattleBonuses]() {
                     if ( !asks )
                         Game::showAdventureMessage( name, text, {} );
                     else if ( Game::askAdventureQuestion( name, text ) )
-                        std::cout << "The " << name << " battle needs combat, which the engine does not have yet." << std::endl;
+                        Game::showCombatScreen( battle );
+                        clearBattleBonuses();
                 };
                 return true;
             }
@@ -7761,10 +7935,12 @@ namespace Game
                     const std::string text = replaceToken( fill( adventureObjectText( "creature_dwelling", "", "Guarded" ) ), "%creatures", joinList( stacks ) );
                     std::cout << name << where << " (guarded): " << text << std::endl;
                     visitDialogSound = AudioId::DIALOGUE_RECRUIT;
-                    visitDialog = [name, text]() {
-                        // ❓ Not yet: combat. Accepting the fight changes nothing until it exists.
+                    const Game::CombatSetup battle = guardBattle( name, { object.guards.begin(), object.guards.end() } );
+                    visitDialog = [name, text, battle, clearBattleBonuses]() {
+                        // ❓ Not yet: the battle's outcome (C12). Accepting opens the battle screen; nothing changes after.
                         if ( Game::askAdventureQuestion( name, text ) )
-                            std::cout << "The fight for the " << name << " needs combat, which the engine does not have yet." << std::endl;
+                            Game::showCombatScreen( battle );
+                            clearBattleBonuses();
                     };
                     return true;
                 }
@@ -10857,6 +11033,14 @@ namespace Game
                     buildArrowScene( pendingPath );
                     return true;
                 }
+                // The next step is onto an enemy army: stop facing it and attack (the battle opens once the army stands).
+                if ( const auto enemy = enemyAt.find( pendingPath.front() ); enemy != enemyAt.end() ) {
+                    heroFacing = facingOf( pendingPath.front().row - heroRow, pendingPath.front().col - heroCol );
+                    armyToFight = enemy->second;
+                    pendingPath.clear();
+                    buildArrowScene( pendingPath );
+                    return true;
+                }
                 const auto visitable = visitableAt.find( pendingPath.front() );
                 if ( visitable == visitableAt.end() )
                     return false;
@@ -10929,7 +11113,7 @@ namespace Game
                 if ( pendingPath.empty() || stopRequested )
                     return true;
                 const TileCoord & next = pendingPath.front();
-                if ( friendAt.count( next ) != 0 || visitableAt.count( next ) != 0 || hiddenArmyAt.count( next ) != 0 )
+                if ( friendAt.count( next ) != 0 || enemyAt.count( next ) != 0 || visitableAt.count( next ) != 0 || hiddenArmyAt.count( next ) != 0 )
                     return true;
                 if ( heroPlayer >= kingdom.heroes.size() )
                     return false;
@@ -11672,6 +11856,7 @@ namespace Game
         constexpr int32_t cursorBoatMove = -7;
         constexpr int32_t cursorBoatActivate = -8;
         constexpr int32_t cursorAnchor = -9;
+        constexpr int32_t cursorAttack = -10; // the path ends by attacking an enemy army
         int32_t shownCursor = -2;
         int32_t shownCursorTurns = 1;
         // A stack being dragged in the army strip: the pressed slot (-1 for none), whether the
@@ -11703,6 +11888,8 @@ namespace Game
             // meeting the ship, an army of its own (FUN_00522560, ADVENTURE_MAP.md 58f/58h).
             else if ( exchangeCursor.valid() && !hoverPath.empty() && ( friendAt.count( hoverTile ) != 0 || boardableShips.count( hoverTile ) != 0 ) )
                 wanted = cursorExchange;
+            else if ( attackCursor.valid() && !hoverPath.empty() && enemyAt.count( hoverTile ) != 0 )
+                wanted = cursorAttack;
             else if ( seaMode && boatActivateCursor.valid() && !hoverPath.empty() && visitableAt.count( hoverTile ) != 0 )
                 wanted = cursorBoatActivate;
             // The anchor over any land tile the ship's path ends on: the path sails to the shore
@@ -11719,7 +11906,8 @@ namespace Game
             // 2, 3, 4+): the path walked day by day with today's movement left and 1500 each day
             // after, every step paid in full or ending the day (ADVENTURE_MAP.md 49).
             int32_t turns = 1;
-            const bool isJourney = wanted == cursorMove || wanted == cursorActivate || wanted == cursorExchange || wanted == cursorBoatMove || wanted == cursorBoatActivate || wanted == cursorAnchor;
+            const bool isJourney = wanted == cursorMove || wanted == cursorActivate || wanted == cursorExchange || wanted == cursorBoatMove || wanted == cursorBoatActivate || wanted == cursorAnchor
+                                   || wanted == cursorAttack;
             if ( isJourney ) {
                 int32_t left = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].movement : dailyLandMovement;
                 // At sea a day brings the sea pool (ADVENTURE_MAP.md 58).
@@ -11745,7 +11933,7 @@ namespace Game
             shownCursor = wanted;
             shownCursorTurns = turns;
             if ( isJourney ) {
-                const MoveCursor & cursor = wanted == cursorMove ? moveCursor : wanted == cursorExchange ? exchangeCursor : wanted == cursorBoatMove ? boatMoveCursor : wanted == cursorBoatActivate ? boatActivateCursor : wanted == cursorAnchor ? anchorCursor : activateCursor;
+                const MoveCursor & cursor = wanted == cursorMove ? moveCursor : wanted == cursorExchange ? exchangeCursor : wanted == cursorAttack ? attackCursor : wanted == cursorBoatMove ? boatMoveCursor : wanted == cursorBoatActivate ? boatActivateCursor : wanted == cursorAnchor ? anchorCursor : activateCursor;
                 const engine4heroes::Sprite * horse = cursor.forTurns( turns );
                 if ( horse != nullptr ) {
                     Cursor::Get().setCustomImage( *horse, { cursor.hotspot.x - horse->x(), cursor.hotspot.y - horse->y() } );
@@ -13736,6 +13924,28 @@ namespace Game
                           << shownDestination.row << "," << shownDestination.col << ", " << arrowScene.entries.size() << " arrows, army speed "
                           << Configuration::instance().armySpeedPercent() << "% (position " << Configuration::instance().getArmySpeed() << ") = " << heroFrameMs << " ms a frame, " << tileWalkMs << " ms a tile" << std::endl;
                 viewCenter = tileTopPixel( heroRow, heroCol );
+                // The walk ended in front of an enemy army: the attack (C1), reported; with H4_COMBAT_SHOT the battle
+                // screen opens, is saved there and left.
+                if ( armyToFight ) {
+                    std::cout << "attack on the " << ( armyToFight->hero ? "hero " + std::to_string( *armyToFight->hero ) : "army " + std::to_string( *armyToFight->army ) )
+                              << std::endl;
+                    if ( std::getenv( "H4_COMBAT_SHOT" ) != nullptr ) {
+                        Game::CombatSetup battle;
+                        battle.attacker = playedCombatArmy();
+                        if ( armyToFight->army )
+                            for ( const auto & [creature, count] : map.armies[*armyToFight->army].creatures )
+                                battle.defender.creatures.emplace_back( creature, count );
+                        if ( armyToFight->army )
+                            mapCombatArmy( battle.defender, &map.armies[*armyToFight->army], -1 );
+                        battle.terrain = map.levels[static_cast<size_t>( heroLevel )].at( heroRow, heroCol ).terrainCode & 0x1F;
+                        battle.map = &map;
+                        battle.level = heroLevel;
+                        battle.row = heroRow;
+                        battle.col = heroCol;
+                        Game::showCombatScreen( battle );
+                        clearBattleBonuses();
+                    }
+                }
                 // "walk:<row>,<col>:<ms>:<days>": then End Turn that many times and report the
                 // kingdom's materials and the date - the daily income without a mouse.
                 const char * daysSpec = msSpec != nullptr ? std::strchr( msSpec + 1, ':' ) : nullptr;
@@ -16094,6 +16304,56 @@ namespace Game
                     Cursor::Get().SetThemes( Cursor::POINTER, true );
                     return meetArmy( other );
                 }
+                // The army has stopped in front of an enemy army: the battle (COMBAT_PLAN.md C1 - the screen only;
+                // leaving it changes nothing yet).
+                if ( armyToFight && heroPhase == HeroPhase::Stand ) {
+                    const EnemyArmy enemy = *armyToFight;
+                    armyToFight.reset();
+                    Game::CombatSetup battle;
+                    battle.attacker = playedCombatArmy();
+                    const H4Map::ArmyStack * defender = nullptr;
+                    TileCoord enemyTile{ -1, -1 };
+                    if ( enemy.hero ) {
+                        const H4Map::Hero & hero = map.heroes[*enemy.hero];
+                        enemyTile = TileCoord{ hero.row, hero.col };
+                        battle.defender.name = "hero " + hero.keyword;
+                        battle.defender.player = hero.player;
+                        battle.defender.hero = true;
+                        for ( const H4Map::ArmyStack & stack : map.armies )
+                            if ( stack.hasHero && stack.level == hero.level && stack.row == hero.row && stack.col == hero.col )
+                                defender = &stack;
+                    }
+                    else if ( enemy.army ) {
+                        defender = &map.armies[*enemy.army];
+                        enemyTile = TileCoord{ defender->row, defender->col };
+                        battle.defender.name = defender->player >= 6 ? "wandering creatures" : "an army";
+                        battle.defender.player = defender->player;
+                    }
+                    if ( defender != nullptr )
+                        for ( const auto & [creature, count] : defender->creatures )
+                            battle.defender.creatures.emplace_back( creature, count );
+                    mapCombatArmy( battle.defender, defender, enemy.hero ? static_cast<int32_t>( *enemy.hero ) : -1 );
+                    if ( enemyTile.row >= 0 ) {
+                        battle.terrain = map.levels[static_cast<size_t>( heroLevel )].at( enemyTile.row, enemyTile.col ).terrainCode & 0x1F;
+                        battle.map = &map;
+                        battle.level = heroLevel;
+                        battle.row = enemyTile.row;
+                        battle.col = enemyTile.col;
+                    }
+                    Game::showCombatScreen( battle );
+                    clearBattleBonuses();
+                    updateAmbientSounds();
+                    shownCursor = -2;
+                    hoverTile = TileCoord{ -1, -1 };
+                    hoverPath.clear();
+                    drawFrame();
+                    drawArmyList( false );
+                    drawArmyInfo( false );
+                    drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                    redraw();
+                    lastFrame = std::chrono::steady_clock::now();
+                    nextFrame = lastFrame + frameInterval;
+                }
                 // The hero has stopped at a campfire or a treasure object: its dialog, over the map with
                 // the object already gone.
                 if ( visitDialog && heroPhase == HeroPhase::Stand ) {
@@ -16107,6 +16367,7 @@ namespace Game
                     // the dialog is open (FUN_007A41B0 / FUN_007A4620, ADVENTURE_MAP.md 43z).
                     AudioManager::PlaySound( std::exchange( visitDialogSound, AudioId::NONE ) );
                     dialog();
+                    updateAmbientSounds(); // a battle opened from the dialog (C1) silenced them
                     // A portal or tunnel taken: the army moves (FUN_00723E70 plays teleport_out, moves
                     // it, then teleport_in) and the screen is rebuilt around it on its level.
                     if ( pendingRelocation ) {
@@ -18123,5 +18384,25 @@ namespace Game
         showSanctuaryDialog( adventureObjectText( "sanctuary", "", "name" ), adventureObjectText( "sanctuary", "", "Initial" ), true );
         setObjectDialogPreview( "sea-sanctuary-denied-dialog-preview.png" );
         showSanctuaryDialog( adventureObjectText( "port", "", "name" ), adventureObjectText( "port", "", "Denied" ), false );
+    }
+}
+
+namespace Game
+{
+    std::pair<std::string, std::string> interfaceHelpTexts( const std::string & window, const std::string & item )
+    {
+        return interfaceHelp( window, item );
+    }
+}
+
+namespace Game
+{
+    std::string creatureAlignmentName( const int32_t creatureId )
+    {
+        const std::vector<std::string> * row = creatureRow( creatureId );
+        std::string alignment = row != nullptr && row->size() > 6 ? ( *row )[6] : std::string();
+        if ( !alignment.empty() )
+            alignment[0] = static_cast<char>( std::toupper( static_cast<unsigned char>( alignment[0] ) ) );
+        return alignment;
     }
 }
