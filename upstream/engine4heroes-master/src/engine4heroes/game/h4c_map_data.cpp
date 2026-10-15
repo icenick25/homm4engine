@@ -415,6 +415,7 @@ namespace
     // H4HeroParser: the actual hero stat block embedded in an army's combat slot.
     void skipHeroParser( ROStreamBuf & in, H4Map::Hero * outHero )
     {
+        const size_t recordStart = in.tell();
         readU16( in ); // lead short
         const uint16_t portrait = readU16( in ); // hero portrait selection
         const uint8_t mainClass = in.get();
@@ -432,11 +433,24 @@ namespace
             for ( uint8_t & mastery : customSkills )
                 mastery = static_cast<uint8_t>( in.get() );
         }
-        in.get(); // start spells
-        in.skip( 24 ); // spells bitmask, always present
+        const uint8_t startSpellsFlag = static_cast<uint8_t>( in.get() ); // start spells
+        std::array<uint8_t, 24> spellMask{};
+        for ( uint8_t & byte : spellMask ) // spells bitmask, always present
+            byte = static_cast<uint8_t>( in.get() );
+        const size_t spellsEnd = in.tell();
         skipArtifactSet( in );
         skipObjectEvents( in );
         in.get(); // AI importance
+        // Headless: H4_DUMP_HERO=1 prints the record's bytes up to its artifacts.
+        if ( std::getenv( "H4_DUMP_HERO" ) != nullptr ) {
+            const size_t end = in.tell();
+            in.seek( recordStart );
+            std::cout << "hero record:";
+            for ( size_t i = recordStart; i < spellsEnd; ++i )
+                std::cout << " " << static_cast<int>( static_cast<uint8_t>( in.get() ) );
+            std::cout << std::endl;
+            in.seek( end );
+        }
         if ( outHero != nullptr ) {
             // Position and owner come from the enclosing H4ObjectProperties / H4ArmyObject.
             outHero->portrait = portrait;
@@ -449,6 +463,8 @@ namespace
             outHero->speedBonus = speedBonus;
             outHero->spellPointsBonus = spellPointsBonus;
             outHero->customSkills = customSkills;
+            outHero->startSpellsFlag = startSpellsFlag;
+            outHero->spellMask = spellMask;
         }
     }
 
@@ -995,12 +1011,14 @@ namespace
         in.skip( length );
     }
 
-    void skipSkillRestrictions( ROStreamBuf & in )
+    // The scenario's skills (H4SkillsParser): with custom settings a lead byte and 5 bytes, a bit per skill id (set: the skill may be
+    // learned); `allowed` stays empty without.
+    void readSkillRestrictions( ROStreamBuf & in, std::vector<uint8_t> & allowed )
     {
         if ( in.get() != 1 )
             return;
         in.get(); // lead byte
-        in.skip( 5 );
+        allowed = in.getRaw( 5 );
     }
 
     // The scenario's spells (H4SpellsParser): with custom settings a count and a bit per spell (set:
@@ -2926,9 +2944,9 @@ namespace H4Map
         skipMapHeroBlob( in );
         if ( parseTrace() )
             std::cerr << "skipMapHeroBlob done, left " << in.size() << std::endl;
-        skipSkillRestrictions( in );
+        readSkillRestrictions( in, result.allowedSkills );
         if ( parseTrace() )
-            std::cerr << "skipSkillRestrictions done, left " << in.size() << std::endl;
+            std::cerr << "readSkillRestrictions done, left " << in.size() << std::endl;
         readSpellRestrictions( in, result.allowedSpells );
         if ( parseTrace() )
             std::cerr << "readSpellRestrictions done, left " << in.size() << std::endl;

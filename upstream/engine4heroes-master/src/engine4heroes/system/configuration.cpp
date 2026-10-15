@@ -81,6 +81,11 @@ std::string Configuration::getVersion()
     return std::to_string( MAJOR_VERSION ) + '.' + std::to_string( MINOR_VERSION ) + '.' + std::to_string( INTERMEDIATE_VERSION );
 }
 
+int32_t Configuration::combatSpeedPercent() const
+{
+    return static_cast<int32_t>( std::lround( 100.0 * std::pow( 2.0, _combatSpeed / 2.0 ) ) );
+}
+
 int32_t Configuration::armySpeedPercent() const
 {
     return static_cast<int32_t>( std::lround( 100.0 * std::pow( 2.0, _armySpeed / 2.0 ) ) );

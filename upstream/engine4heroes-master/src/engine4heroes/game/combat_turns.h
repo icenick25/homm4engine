@@ -37,6 +37,19 @@ namespace CombatTurns
 {
     using Cell = std::pair<int32_t, int32_t>;
 
+    // The Combat Speed option (Configuration::combatSpeedPercent, heroes4.exe FUN_007C8EA0): an animation frame lasts
+    // 100000 / (fps x percent) ms (FUN_007DCC40, the walk FUN_007DE2A0 / FUN_007DEDD0, the impacts FUN_005D4230), a missile's tick
+    // 5000 / percent (FUN_007A37F0), a message or a floating number its time x 100 / percent (FUN_006065B0, FUN_005661F0) - read
+    // at each use, so a change in the Options dialog applies at once.
+    int32_t frameMs( int32_t fps );
+    uint32_t scaled( uint32_t ms );
+
+    // FUN_0060D610 / FUN_00572370: a flier - flying (0x19) or the spell effect 0x2E, not under Bind Flyer (7).
+    bool flies( const CombatArmies::Figure & figure );
+    // C10g: teleport (0x4A, archdevil, evil sorceress) - its reach is searched like a flier's without zones of control
+    // (FUN_0060C700), and it moves by vanishing and appearing (FUN_0087E0C0).
+    bool teleports( const CombatArmies::Figure & figure );
+
     // FUN_0056F3B0 / FUN_005F3180: the figure that acts next this round, or -1 when every living one has.
     int32_t nextFigure( const CombatArmies::Armies & armies, int32_t lastSide );
 
@@ -75,9 +88,19 @@ namespace CombatTurns
         std::vector<bool> standable; // the figure's footprint fits there
         int32_t movement{ 0 };
 
+        // This turn: within the movement points, a place it can stand on.
         bool reachable( int32_t row, int32_t col ) const;
-        // The anchors from the start to (row, col), both included; empty when unreachable.
+        // The anchors from the start to (row, col), both included; empty when unreachable this turn.
         std::vector<Cell> path( int32_t row, int32_t col ) const;
+        // The search has no movement limit (FUN_005F7AD0(0) for FUN_005714A0): a place it can stand on in some later turn, and
+        // the path there.
+        bool reachableLater( int32_t row, int32_t col ) const;
+        std::vector<Cell> pathLater( int32_t row, int32_t col ) const;
+        // FUN_005714A0: the turns it takes to get there (1 this turn, at most 4; -1 never) - each turn as far along the path as
+        // the movement points go to a place it can stand on.
+        int32_t turnsTo( int32_t row, int32_t col ) const;
+        // This turn's part of the way there: the path to the farthest place on it the stack can reach and stand on now.
+        std::vector<Cell> thisTurn( int32_t row, int32_t col ) const;
     };
 
     // FUN_0060CC00 / FUN_0060D610 for one figure.
@@ -136,5 +159,7 @@ namespace CombatTurns
         std::vector<Phase> _phases;
         int32_t _animated{ 0 };
         uint32_t _start{ 0 };
+        bool _teleport{ false }; // C10g: prewalk where it stands, then postwalk on the destination (FUN_0087E0C0)
+        int32_t _facing{ 0 };
     };
 }

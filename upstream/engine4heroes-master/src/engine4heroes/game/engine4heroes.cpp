@@ -369,7 +369,11 @@ int main( int argc, char ** argv )
                     std::cout << "    row=" << hero.row << " col=" << hero.col << " level=" << hero.level << " player=" << static_cast<int>( hero.player )
                               << " class=" << static_cast<int>( hero.mainClass ) << ( hero.randomClass ? "(random)" : "" )
                               << " gender=" << static_cast<int>( hero.gender ) << ( hero.randomGender ? "(random)" : "" )
-                              << " portrait=" << hero.portrait << "  \"" << hero.name << "\"";
+                              << " portrait=" << hero.portrait << "  \"" << hero.name << "\"" << " startLevel=" << static_cast<int>( hero.startLevel ) << " bonuses="
+                              << static_cast<int>( hero.attackBonus ) << "/" << static_cast<int>( hero.defenseBonus ) << "/" << static_cast<int>( hero.speedBonus ) << "/"
+                              << static_cast<int>( hero.spellPointsBonus ) << " startSpells=" << static_cast<int>( hero.startSpellsFlag ) << " spellMask=";
+                    for ( const uint8_t byte : hero.spellMask )
+                        std::cout << std::hex << ( byte < 16 ? "0" : "" ) << static_cast<int>( byte ) << std::dec;
                     for ( size_t i = 0; i < hero.customSkills.size(); ++i )
                         std::cout << ( i == 0 ? " skills:" : "" ) << " " << static_cast<int>( hero.customSkills[i] );
                     std::cout << "\n";
@@ -731,6 +735,30 @@ int main( int argc, char ** argv )
             }
             for ( const std::string & name : Assets::listResources( argv[2] ) )
                 std::cout << name << "\n";
+            return EXIT_SUCCESS;
+        }
+        if ( argc == 2 && std::string( argv[1] ) == "--list-combat-actions" ) {
+            // Every combat_actor.*: its action groups, with the facings that have frames (frame count) - what each figure can play.
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            for ( const std::string & name : Assets::listResources( "combat_actor." ) ) {
+                const AdvActor::Model * actor = AdvActor::combatModel( name );
+                if ( actor == nullptr )
+                    continue;
+                std::cout << name;
+                for ( const AdvActor::ActionGroup & group : actor->groups ) {
+                    int32_t facings = 0, frames = 0;
+                    for ( int32_t facing = 0; facing < 8; ++facing )
+                        if ( const AdvObject::Model * model = AdvActor::combatObjectModel( name, group.name, facing ); model != nullptr && model->frameCount() > 0 ) {
+                            ++facings;
+                            frames = std::max( frames, model->frameCount() );
+                        }
+                    std::cout << " " << group.name << ( facings == 0 ? ":-" : ":" + std::to_string( frames ) );
+                }
+                std::cout << "\n";
+            }
             return EXIT_SUCCESS;
         }
         if ( ( argc == 3 || argc == 4 ) && std::string( argv[1] ) == "--dump-table" ) {

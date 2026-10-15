@@ -22,6 +22,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +30,11 @@
 namespace H4Map
 {
     struct MapData;
+}
+
+namespace engine4heroes
+{
+    class Sprite;
 }
 
 // The tactical battle screen (COMBAT.md, docs/COMBAT_PLAN.md). C1 (2026-10-12): the screen opens
@@ -64,11 +70,44 @@ namespace Game
             int32_t level{ 0 };
             int32_t charm{ -1 };
             int32_t diplomacy{ -1 };
+            // C11a (COMBAT.md 19): a hero fights as a stack of one - its level, the map's damage and defense bonuses (+0x18 / +0x20)
+            // and the masteries of Melee (12), Archery (13) and Combat (1, "toughness") that set its numbers (-1 none).
+            int32_t damageBonus{ 0 };
+            int32_t defenseBonus{ 0 };
+            int32_t melee{ -1 };
+            int32_t archery{ -1 };
+            int32_t toughness{ -1 };
+            // K2 (SKILLS.md 9): its Magic Resistance (14) mastery - the hero's resistance to hostile spells (FUN_00733850).
+            int32_t resistance{ -1 };
+            // C11a: its spell points now and at most (vtable +0x60 / +0x3c, FUN_00729F90 / FUN_00729FF0) - the label's mana bar.
+            // C11b (COMBAT.md 20): the masteries of Tactics (0), Offense (9), Defense (10) and Leadership (11) that make a hero's army's
+            // bonuses (-1 none), and what its army gets: Offense / Defense percents on the attack and the defense multiplier (the speed,
+            // movement, morale and luck bonuses are added to the stack's own when the battle starts).
+            // C11c: a hero's name, class, 52 / 82 px portraits and the icons of its first five skills, for the panel and the dialog.
+            std::string heroName;
+            std::string heroClass;
+            std::shared_ptr<const engine4heroes::Sprite> portrait52;
+            std::shared_ptr<const engine4heroes::Sprite> portrait82;
+            std::vector<std::shared_ptr<const engine4heroes::Sprite>> skillIcons;
+            int32_t tactics{ -1 };
+            int32_t offense{ -1 };
+            int32_t defense{ -1 };
+            int32_t leadership{ -1 };
+            int32_t attackPercent{ 0 };
+            int32_t defensePercent{ 0 };
+            int32_t spellPoints{ 0 };
+            int32_t maxSpellPoints{ 0 };
+            // S1: the combat spells the hero knows with their power for it (FUN_00865200), for the spell book and the casting.
+            std::vector<std::pair<int32_t, int32_t>> spells;
             // C9: its morale and luck as it comes to the battle (COMBAT.md 17a) - the slot's "until the next battle" bonuses
             // (t_creature_stack +0x14 / +0x10) - and whether morale does not touch it (undead, mechanical).
             int32_t morale{ 0 };
             int32_t luck{ 0 };
             bool moraleImmune{ false };
+            // A1: the top creature's wounds (a hero's own) it brings from the map (t_creature_stack +0xA8), carried back in CombatReport::wounds.
+            int32_t wounds{ 0 };
+            // A2: the spell effects it brings from the map (the boosts, until this battle), put on when the battle starts.
+            std::vector<int32_t> effects;
             bool empty() const
             {
                 return !hero && count <= 0;
@@ -105,8 +144,26 @@ namespace Game
         // C8b: the played side retreated or surrendered (its costs come with C12).
         RETREATED,
         SURRENDERED,
+        // C12a: the battle was fought out - the played side (the attacker) won, lost, or everyone died.
+        WON,
+        LOST,
+        BOTH_DIED,
+    };
+
+    // What a battle left, per side and army slot (C12a, for the map in C12b): the creatures lost and the ones left.
+    struct CombatReport
+    {
+        CombatOutcome outcome{ CombatOutcome::LEFT };
+        std::array<std::array<int32_t, 7>, 2> lost{};
+        std::array<std::array<int32_t, 7>, 2> left{};
+        std::array<std::array<int32_t, 7>, 2> wounds{}; // A1: the wounds the survivors carry on
+        // C12c: what a surrender cost (gold) and the town the retreating or surrendering army goes to.
+        int32_t goldPaid{ 0 };
+        std::string town;
+        // The creature of each slot as the battle arranged them (the computer's side splits its stacks over slots) and -1 for a hero or an empty one.
+        std::array<std::array<int32_t, 7>, 2> creature{ { { -1, -1, -1, -1, -1, -1, -1 }, { -1, -1, -1, -1, -1, -1, -1 } } };
     };
 
     // Opens the battle screen over everything and runs it until it is left.
-    CombatOutcome showCombatScreen( const CombatSetup & setup );
+    CombatOutcome showCombatScreen( const CombatSetup & setup, CombatReport * report = nullptr );
 }

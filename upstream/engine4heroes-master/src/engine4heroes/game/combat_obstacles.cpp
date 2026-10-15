@@ -882,7 +882,7 @@ namespace
         return result;
     }
 
-    void drawImage( TerrainRaster::Surface & surface, const AdvObject::Image & image, const int32_t left, const int32_t top )
+    void drawImage( TerrainRaster::Surface & surface, const AdvObject::Image & image, const int32_t left, const int32_t top, const int32_t opacity = 15 )
     {
         const int32_t x0 = std::max( -left, 0 ), y0 = std::max( -top, 0 );
         const int32_t x1 = std::min( image.width, surface.width - left ), y1 = std::min( image.height, surface.height - top );
@@ -890,7 +890,7 @@ namespace
             const size_t row = static_cast<size_t>( y ) * static_cast<size_t>( image.width );
             uint16_t * out = surface.pixels.data() + static_cast<size_t>( top + y ) * static_cast<size_t>( surface.width ) + left;
             for ( int32_t x = x0; x < x1; ++x ) {
-                const uint8_t a = image.alpha[row + static_cast<size_t>( x )];
+                const uint8_t a = static_cast<uint8_t>( image.alpha[row + static_cast<size_t>( x )] * opacity / 15 );
                 if ( a == 0 )
                     continue;
                 const uint16_t color = image.color[row + static_cast<size_t>( x )];
@@ -1016,7 +1016,7 @@ namespace CombatObstacles
                     continue;
                 const auto drawOne = [&]( const int32_t index ) {
                     if ( const AdvObject::Image * picture = s.model->image( index ) )
-                        drawImage( surface, *picture, s.x + s.model->offsetX + picture->left, s.y + s.model->offsetY + picture->top );
+                        drawImage( surface, *picture, s.x + s.model->offsetX + picture->left, s.y + s.model->offsetY + picture->top, s.alpha );
                 };
                 drawOne( shadows ? s.model->baseShadow : s.model->baseFrame );
                 drawOne( slots[static_cast<size_t>( frame )] );
@@ -1025,6 +1025,36 @@ namespace CombatObstacles
         drawPass( true, false );
         drawPass( false, true );
         drawPass( false, false );
+    }
+
+    bool bounds( const Sprite & s, const uint32_t timeMs, int32_t & left, int32_t & top, int32_t & right, int32_t & bottom )
+    {
+        if ( s.model == nullptr )
+            return false;
+        const int32_t frame = s.frame >= 0 ? s.frame : s.model->frameCount() > 1 ? s.model->frameAt( timeMs, s.phase ) : 0;
+        bool any = false;
+        const auto add = [&]( const int32_t index ) {
+            const AdvObject::Image * picture = index >= 0 ? s.model->image( index ) : nullptr;
+            if ( picture == nullptr || picture->width <= 0 || picture->height <= 0 )
+                return;
+            const int32_t l = s.x + s.model->offsetX + picture->left, t = s.y + s.model->offsetY + picture->top;
+            if ( !any ) {
+                left = l;
+                top = t;
+                right = l + picture->width;
+                bottom = t + picture->height;
+                any = true;
+                return;
+            }
+            left = std::min( left, l );
+            top = std::min( top, t );
+            right = std::max( right, l + picture->width );
+            bottom = std::max( bottom, t + picture->height );
+        };
+        add( s.model->baseFrame );
+        if ( frame >= 0 && frame < static_cast<int32_t>( s.model->frameImages.size() ) )
+            add( s.model->frameImages[static_cast<size_t>( frame )] );
+        return any;
     }
 
     int32_t draw( TerrainRaster::Surface & surface, const Battlefield::Field & field, const std::vector<Obstacle> & obstacles )

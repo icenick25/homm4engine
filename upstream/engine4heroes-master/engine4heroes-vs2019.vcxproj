@@ -40,11 +40,13 @@
   <ImportGroup Condition="'$(Configuration)'=='Debug-SDL3'" Label="PropertySheets">
     <Import Project="VisualStudio\Debug.props" />
     <Import Project="VisualStudio\SDL3.props" />
+    <Import Project="VisualStudio\FFmpeg.props" />
     <Import Project="VisualStudio\engine4heroes\Debug.props" />
   </ImportGroup>
   <ImportGroup Condition="'$(Configuration)'=='Release-SDL3'" Label="PropertySheets">
     <Import Project="VisualStudio\Release.props" />
     <Import Project="VisualStudio\SDL3.props" />
+    <Import Project="VisualStudio\FFmpeg.props" />
     <Import Project="VisualStudio\engine4heroes\Release.props" />
   </ImportGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

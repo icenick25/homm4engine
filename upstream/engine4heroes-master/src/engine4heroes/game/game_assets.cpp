@@ -62,15 +62,15 @@ namespace
     // stand-ins for the expansion creatures and heroes (one east-facing pose, no animation, 1.x
     // patch era), the real eight-facing art is in storm_override (The Gathering Storm) and
     // x2_override (Winds of War, a superset of storm_override). The entry timestamps must NOT
-    // decide it: the stand-ins are newer than the real art. movies.h4r is not an asset archive
-    // for this engine; res_mod.h4r is not mounted by the game.
+    // decide it: the stand-ins are newer than the real art. movies.h4r holds only the Bink cut scenes
+    // (Video::Player); res_mod.h4r is not mounted by the game.
     struct Archive
     {
         const char * name;
         bool required;
     };
 
-    constexpr std::array<Archive, 11> archiveOrder{ { { "new.h4r", false },
+    constexpr std::array<Archive, 12> archiveOrder{ { { "new.h4r", false },
                                                       { "x2_updates.h4r", false },
                                                       { "x2_override.h4r", false },
                                                       { "storm_updates.h4r", false },
@@ -78,6 +78,7 @@ namespace
                                                       { "updates.h4r", false },
                                                       { "text.h4r", false },
                                                       { "music.h4r", true },
+                                                      { "movies.h4r", false },
                                                       { "x2.h4r", false },
                                                       { "storm.h4r", false },
                                                       { "heroes4.h4r", true } } };
@@ -273,6 +274,10 @@ namespace Assets
         if ( data.empty() ) {
             return {};
         }
+
+        // The Bink videos of movies.h4r are stored as they are.
+        if ( data.size() < 2 || data[0] != 0x1F || data[1] != 0x8B )
+            return data;
 
         return Compression::unzipGzip( data );
     }

@@ -111,6 +111,16 @@ namespace CombatArmies
         int32_t binding{ -1 };
         int32_t boundBy{ -1 };
         bool sideFlipped{ false };
+        // C10d (COMBAT.md 18j): its block chance (+0xA28: 30 with block) and the exchange's block roll (+0xA24); whether it
+        // regenerated this round (+0xA4D); its spell points (the stack's vtable +0x60, table.creatures Spell Points).
+        int32_t blockChance{ 0 };
+        bool blocked{ false };
+        bool regenerated{ false };
+        int32_t spellPoints{ 0 };
+        // The mouse (COMBAT.md 10h): a target of the action the mouse points at, with target_shadow under it (+0xB75, FUN_00576BD0), and
+        // when a one-shot action - the fidget played when the mouse comes onto the stack (FUN_00571A50) - began (0: none).
+        bool targeted{ false };
+        uint32_t oneShotStart{ 0 };
 
         bool hasEffect( const int32_t spell ) const
         {

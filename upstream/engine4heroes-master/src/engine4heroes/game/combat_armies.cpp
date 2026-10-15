@@ -30,6 +30,7 @@
 
 #include "adv_actor_model.h"
 #include "adv_object_model.h"
+#include "combat_melee.h"
 #include "game_assets.h"
 #include "h4d_file.h"
 #include "image.h"
@@ -367,6 +368,10 @@ namespace CombatArmies
                 figure.slot = static_cast<int32_t>( slot );
                 figure.stack = stack;
                 figure.startCount = stack.count; // C10f: the stack's own count at the start (+0xA4), for resurrection
+                figure.wounds = std::max( 0, stack.wounds );
+                // A2: the boosts cast on the map last the whole battle (turns -1: never counted down).
+                for ( const int32_t effect : stack.effects )
+                    figure.effects.push_back( { effect, -1, 0 } );
                 if ( const AdvActor::Model * actor = stack.figure.empty() ? nullptr : AdvActor::combatModel( stack.figure ) ) {
                     figure.size = std::max( actor->combatSize, 1 );
                     figure.height = actor->combatHeight;
@@ -406,11 +411,15 @@ namespace CombatArmies
     std::vector<CombatObstacles::Sprite> sprites( const Battlefield::Field & field, const Armies & armies )
     {
         std::vector<CombatObstacles::Sprite> result;
-        for ( const Figure & figure : armies.figures ) {
-            if ( figure.active ) {
-                // FUN_005F4480: combat_object.active_shadow.<size>, flat under the acting stack.
+        for ( size_t index = 0; index < armies.figures.size(); ++index ) {
+            const Figure & figure = armies.figures[index];
+            // FUN_005F4480 / FUN_005F4200 (FUN_005F4220): combat_object.active_shadow.<size> under the acting stack,
+            // combat_object.target_shadow.<size> under a stack the mouse's action would hit - flat.
+            for ( const auto & [shown, name] : { std::pair<bool, const char *>{ figure.active, "active_shadow" }, { figure.targeted, "target_shadow" } } ) {
+                if ( !shown )
+                    continue;
                 const AdvObject::Model * marker
-                    = CombatObstacles::objectModel( "combat_object.active_shadow." + std::to_string( std::clamp( figure.size, 2, 7 ) ) + ".h4d" );
+                    = CombatObstacles::objectModel( std::string( "combat_object." ) + name + "." + std::to_string( std::clamp( figure.size, 2, 7 ) ) + ".h4d" );
                 if ( marker != nullptr ) {
                     CombatObstacles::Sprite sprite = CombatObstacles::standingAt( field, marker, figure.positionX(), figure.positionY(), figure.size );
                     sprite.flat = true;
@@ -423,6 +432,7 @@ namespace CombatArmies
             CombatObstacles::Sprite sprite = CombatObstacles::standingAt( field, model, figure.positionX(), figure.positionY(), figure.size );
             sprite.phase = figure.phase;
             sprite.frame = figure.frame;
+            sprite.owner = static_cast<int32_t>( index );
             result.push_back( sprite );
         }
         return result;
@@ -435,7 +445,7 @@ namespace CombatArmies
         // FUN_005673C0 moves a label that would overlap one placed before it down below that one.
         std::vector<engine4heroes::Rect> placed;
         for ( const Figure & figure : armies.figures ) {
-            if ( !figure.stack.hero && figure.stack.count <= 0 )
+            if ( figure.stack.count <= 0 )
                 continue; // a dead stack (C6) has no label
             const LabelArt & art = labelArt( figure.colour );
             if ( art.frame.width() <= 0 )
@@ -474,9 +484,19 @@ namespace CombatArmies
                 engine4heroes::Blit( art.frame, output, box.x, box.y );
             }
             if ( figure.stack.hero ) {
-                // 🟡 A hero's health and mana, full until C11.
-                for ( const auto & [name, sprite] : healthArt() )
-                    engine4heroes::Blit( sprite, output, originX + art.bars.x + sprite.x(), originY + art.bars.y + sprite.y() );
+                // FUN_00601260: the bars are the art cut at current / most - hit points left (hit points - wounds) over a creature's hit
+                // points, spell points over the most - from the left (FUN_006010F0, truncated). 🟡 The artifacts' terms (C11b).
+                CombatMelee::Numbers numbers;
+                const bool known = CombatMelee::numbers( figure, numbers );
+                for ( const auto & [name, sprite] : healthArt() ) {
+                    int32_t shown = sprite.width();
+                    if ( name == "health_bar" && known )
+                        shown = sprite.width() * std::clamp( numbers.hitPoints - figure.wounds, 0, numbers.hitPoints ) / std::max( numbers.hitPoints, 1 );
+                    else if ( name == "mana_bar" )
+                        shown = sprite.width() * std::clamp( figure.stack.spellPoints, 0, std::max( figure.stack.maxSpellPoints, 1 ) ) / std::max( figure.stack.maxSpellPoints, 1 );
+                    if ( shown > 0 )
+                        engine4heroes::Blit( sprite, 0, 0, output, originX + art.bars.x + sprite.x(), originY + art.bars.y + sprite.y(), shown, sprite.height() );
+                }
             }
             else {
                 const engine4heroes::Text text( std::to_string( figure.stack.count ),

@@ -165,10 +165,14 @@ public:
     // 566, 800. How fast the player's own armies move on the adventure map, 100 being the art's own
     // frame rate.
     int32_t armySpeedPercent() const;
+    // Combat Speed: the same -2..6 slider (FUN_006EC340 builds it with min -2, max 6) and conversion; heroes4.exe keeps the
+    // percentage (DAT_00A7564C, getter FUN_007C8EA0, default 150) and times every battle animation frame by
+    // 100000 / (fps x percent) ms (COMBAT.md 12f, "Combat speed").
     int32_t getCombatSpeed() const { return _combatSpeed; }
+    int32_t combatSpeedPercent() const;
     int32_t getEnemySpeed() const { return _enemySpeed; }
     void setArmySpeed( const int32_t value ) { _armySpeed = std::clamp( value, -2, 6 ); }
-    void setCombatSpeed( const int32_t value ) { _combatSpeed = std::clamp( value, -2, 5 ); }
+    void setCombatSpeed( const int32_t value ) { _combatSpeed = std::clamp( value, -2, 6 ); }
     void setEnemySpeed( const int32_t value ) { _enemySpeed = std::clamp( value, -2, 5 ); }
 
     bool isQuickCombatEnabled() const { return _quickCombat; }
@@ -202,7 +206,7 @@ private:
     int32_t _soundVolume{ 50 };
     int32_t _musicVolume{ 50 };
     int32_t _armySpeed{ 1 }; // heroes4.exe's default is 150%, i.e. position 1
-    int32_t _combatSpeed{ 5 };
+    int32_t _combatSpeed{ 1 }; // heroes4.exe's default is 150%, i.e. position 1
     int32_t _enemySpeed{ 5 };
 
     engine4heroes::ResolutionInfo _resolutionInfo{ engine4heroes::Display::DEFAULT_WIDTH, engine4heroes::Display::DEFAULT_HEIGHT };

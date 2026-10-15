@@ -27,6 +27,7 @@
 #include "configuration.h"
 #include "cursor.h"
 #include "game_assets.h"
+#include "combat_effects.h"
 #include "game_combat.h"
 #include "game_mainmenu.h"
 #include "game_mainmenu_ui.h"
@@ -600,6 +601,10 @@ namespace
     // FUN_006539A0 makes such a step cost 100). A bit per terrain type; set by the screen from
     // the played hero's HeroState::terrainEase (ADVENTURE_MAP.md 54).
     uint32_t easedTerrainMask = 0;
+    // K3 (SKILLS.md 10): the played army's best Pathfinding discount - an army steps at its members' lowest cost (FUN_0063FE30), and a hero's
+    // (vtable +0x48, FUN_00731B30) is a terrain's cost above 100 less the table at 0x0098915C by its Pathfinding mastery (none 0, then 25, 50,
+    // 100, 100, 100), but never under 100. Set by the screen with easedTerrainMask.
+    int32_t terrainDiscount = 0;
 
     int32_t stepCost( const H4Map::MapData & map, const int32_t level, const TileCoord & from, const TileCoord & to )
     {
@@ -639,6 +644,8 @@ namespace
             }
             if ( ( easedTerrainMask >> ( toTile.terrainCode & 0x1F ) & 1u ) != 0 )
                 cost = std::min( cost, 100 );
+            if ( cost > 100 && terrainDiscount > 0 )
+                cost = cost - terrainDiscount > 99 ? cost - terrainDiscount : 100;
         }
         if ( to.row != from.row && to.col != from.col )
             cost += cost / 2;
@@ -1978,6 +1985,8 @@ namespace
 
     // What each player owns, by H4Player colour. Lives for one game (showAdventureMap), across the
     // level screens and the dialogs that rebuild them.
+    const std::vector<std::string> * creatureRow( const int32_t creatureId );
+
     struct Kingdom
     {
         std::array<Materials, 6> materials{};
@@ -1995,9 +2004,13 @@ namespace
         // Days since the scenario began: 0 is Month 1, Week 1, Day 1 (the day scroll,
         // heroes4.exe FUN_00658A10). End Turn moves it on.
         int32_t day{ 0 };
+        // K1: the level-ups' draws (the game's LCG, DAT_00AC16F8); 0 until the first, which seeds it from the game seed.
+        uint32_t skillSeed{ 0 };
         // The map scripts' variables (set_bool / set_num, read by "var"; t_script_boolean/numeric_variable).
         // ❓ Not saved yet.
         std::map<std::string, int64_t> scriptVariables;
+        // A3: the armies under Mire (0 a hero, map.heroes index; 1 an army, map.armies index) until the new day.
+        std::set<std::pair<int32_t, size_t>> mired;
         // What the setup screen chose, for the Scenario Information window: the player difficulty
         // (game +0x64C, 0 easy .. 4 impossible) and each colour's team (player +0x2B8; -1 for a colour
         // not in the game, one team per colour without a setup).
@@ -2008,6 +2021,13 @@ namespace
         struct HeroState
         {
             int32_t experience{ 0 }; // +0x630
+            // K1: the level the hero has reached (+0x6A0) - behind its experience's level until its level-ups are taken (FUN_0072BCA0); 0 until
+            // its record starts. And the level its last level-up offering Combat was at (+0x69C).
+            int32_t level{ 0 };
+            int32_t combatOfferLevel{ 0 };
+            // C12b: the hero fell in a battle its army won (t_hero +0x614): it stays in the army as a tombstone - its rings show the "dead" picture
+            // (FUN_00729AA0 -> FUN_0073BB30) - until it is raised again.
+            bool dead{ false };
             int32_t damage{ 0 }; // +0x18: Training Grounds +3, Ruby of Offense +6
             int32_t defense{ 0 }; // +0x20: Arena +3, Sapphire of Defense +6
             int32_t speed{ 0 }; // +0x28: Mercenary Camp +1, Emerald of Speed +2
@@ -2038,6 +2058,13 @@ namespace
                 // A creature stack's pack (t_creature_stack's backpack): artifacts it bought in a
                 // town's equipment shop. It carries them but cannot use them.
                 std::vector<std::string> artifacts;
+                // A1: the top creature's wounds (t_creature_stack +0xA8; a hero slot: the hero's own), brought back from battle and healed by Bind Wound, Heal &c.
+                int32_t wounds{ 0 };
+                // A2: spell effects that last until the next battle (vtable +0xE4(effect, 1)): the boosts cast from the book.
+                std::vector<int32_t> spellEffects;
+                // K3d: what it has left of its day's land movement, as a share of that day (heroes4.exe t_creature_stack +0x70,
+                // kept in the member's own points: the army's points are the share x the member's day). 1 a whole day.
+                float landShare{ 1.0f };
                 bool empty() const
                 {
                     return !hero && count <= 0;
@@ -2078,11 +2105,8 @@ namespace
             // map.objects index): heroes4.exe's per-hero visited set, FUN_0072C480 / FUN_0072C4E0.
             std::set<size_t> visited;
             bool started{ false }; // set from the map's hero once (its level and bonuses)
-            // Movement points left today. Every land army gets 1500 a day: a hero's
-            // FUN_00731A60 = 1500 x (the table at 0x0098912C for its movement skill level: 100 without
-            // it, 125 / 150 / 200 / 250 / 300) + its artifacts' percentage, and each creature's
-            // FUN_00651170 = 1500 on land; the army goes as far as its slowest member
-            // (ADVENTURE_MAP.md 49). ❓ Not yet: the skill and artifact bonuses, boats.
+            // Movement points left today where the army is (ashore its land pool, aboard its sea pool). On land it is its
+            // slowest member's rest (K3d, SKILLS.md 10b: refreshLand from the slots' landShare); 1500 until its members are filled in.
             int32_t movement{ 1500 };
             // Current spell points (t_hero +0x798); -1 until first needed, which fills them to the
             // maximum. The day's mana-source share already taken, in percent of the maximum (+0x7E8,
@@ -2141,12 +2165,165 @@ namespace
                 const int32_t table = mastery >= 0 && mastery < 5 ? percent[static_cast<size_t>( mastery )] : 100;
                 return 1500 * table / 100 + ( lighthouse ? 1000 : 0 );
             }
+            // K3: the best of the members' land multipliers (FUN_006427D0, at least 1.0); a hero's (vtable +0x4C, FUN_00731AD0) is the
+            // table at 0x00989144 by its Pathfinding mastery (100 to Expert, 125 Master, 150 Grandmaster) + its artifacts' (🟡 not
+            // in), / 100; a creature's 1.0. 🟡 Only the leading hero's own Pathfinding.
+            int32_t landPercent() const
+            {
+                static constexpr std::array<int32_t, 6> percent{ 100, 100, 100, 100, 125, 150 };
+                return percent[static_cast<size_t>( std::clamp( skillMastery( 15 ), -1, 4 ) + 1 )];
+            }
+            // K3d: a member's own land movement (FUN_00651180): its Move (vtable +0x18: the creature table's Move x 100, a hero's
+            // 2400, FUN_0072A260) x 11 / 25 + 1200, at most 3000, + its bonus (+0x24: the movement boosters' timed effects).
+            int32_t memberOwnLand( const ArmySlot & slot ) const
+            {
+                int32_t move = 2400;
+                if ( !slot.hero ) {
+                    const std::vector<std::string> * row = creatureRow( slot.creature );
+                    move = row != nullptr && row->size() > 12 ? std::atoi( ( *row )[12].c_str() ) * 100 : 0;
+                }
+                int32_t own = std::min( 3000, move * 11 / 25 + 1200 );
+                for ( const TimedBonus & bonus : movementBonuses )
+                    own += bonus.amount;
+                return own;
+            }
+            // K3d: a member's day on land in the army's points (FUN_006511C0 x its own, + 0.5 rounded down, FUN_00641EE0): the
+            // multiplier x its own; a hero (vtable +0x14) slower than the army's fastest creature (FUN_0063FCE0, the creatures'
+            // best own, vtable +0x58) goes at that creature's pace.
+            int32_t memberDayLand( const ArmySlot & slot ) const
+            {
+                int32_t own = memberOwnLand( slot );
+                if ( slot.hero )
+                    for ( const ArmySlot & other : army )
+                        if ( !other.empty() && !other.hero )
+                            own = std::max( own, memberOwnLand( other ) );
+                return ( own * landPercent() + 50 ) / 100;
+            }
+            int32_t memberLeftLand( const ArmySlot & slot ) const
+            {
+                return static_cast<int32_t>( slot.landShare * static_cast<float>( memberDayLand( slot ) ) + 0.5f );
+            }
+            // The army's day on land: its slowest member's (FUN_00641EE0). An army whose members are not filled in yet has the
+            // flat 1500 (x the multiplier); fillArmy gives its members the share of that day its pool holds.
             int32_t dailyLand() const
             {
-                int32_t total = 1500;
-                for ( const TimedBonus & bonus : movementBonuses )
-                    total += bonus.amount;
-                return total;
+                int32_t lowest = -1;
+                for ( const ArmySlot & slot : army )
+                    if ( !slot.empty() ) {
+                        const int32_t member = memberDayLand( slot );
+                        lowest = lowest < 0 ? member : std::min( lowest, member );
+                    }
+                if ( lowest < 0 ) {
+                    int32_t total = 1500;
+                    for ( const TimedBonus & bonus : movementBonuses )
+                        total += bonus.amount;
+                    lowest = total * landPercent() / 100;
+                }
+                return lowest;
+            }
+            // The land pool: `movement` ashore, `restMovement` aboard (-1 a whole day).
+            // K3d: it is the slowest member's land movement left (FUN_00641E10); refreshLand sets it from the members' shares.
+            void refreshLand()
+            {
+                int32_t left = -1;
+                bool whole = true;
+                for ( const ArmySlot & slot : army )
+                    if ( !slot.empty() ) {
+                        const int32_t member = memberLeftLand( slot );
+                        left = left < 0 ? member : std::min( left, member );
+                        whole = whole && slot.landShare >= 1.0f;
+                    }
+                if ( left < 0 )
+                    return;
+                if ( !aboard() )
+                    movement = left;
+                else
+                    restMovement = whole ? -1 : left;
+            }
+            // A step's cost off every member (FUN_00641D40 with the cost taken away: each member's share less cost / its day,
+            // below 0.0 none); when the step costs all the army has, the day is over for every member (FUN_004FF180).
+            void spendLand( const int32_t cost )
+            {
+                if ( cost >= movement ) {
+                    zeroLand();
+                    return;
+                }
+                addLand( -cost );
+            }
+            // Movement given to the army on land (a booster's FUN_00641FC0 adds it to every member).
+            void addLand( const int32_t amount )
+            {
+                bool any = false;
+                for ( ArmySlot & slot : army )
+                    if ( !slot.empty() ) {
+                        const int32_t memberDay = memberDayLand( slot );
+                        if ( memberDay > 0 )
+                            slot.landShare = std::max( 0.0f, slot.landShare + static_cast<float>( amount ) / static_cast<float>( memberDay ) );
+                        any = true;
+                    }
+                if ( any )
+                    refreshLand();
+                else if ( !aboard() )
+                    movement = std::max( 0, movement + amount );
+            }
+            // Movement given to every member in its own points (FUN_00641FC0's add to +0x70, Endurance's 300): its share grows by
+            // amount / its own. Aboard, the sea pool gains it as before.
+            void addOwnLand( const int32_t amount )
+            {
+                bool any = false;
+                for ( ArmySlot & slot : army )
+                    if ( !slot.empty() ) {
+                        const int32_t own = memberOwnLand( slot );
+                        if ( own > 0 )
+                            slot.landShare = std::max( 0.0f, slot.landShare + static_cast<float>( amount ) / static_cast<float>( own ) );
+                        any = true;
+                    }
+                if ( aboard() || !any )
+                    movement = std::max( 0, movement + amount );
+                if ( any )
+                    refreshLand();
+            }
+            // A movement booster: its bonus raises every member's own (+0x24, FUN_00651E90 kind 5) and the same amount is added
+            // to what each has left (FUN_00641FC0).
+            void addMovementBonus( const TimedBonus & bonus )
+            {
+                std::array<float, 7> leftOwn{};
+                for ( size_t i = 0; i < army.size(); ++i )
+                    leftOwn[i] = army[i].landShare * static_cast<float>( memberOwnLand( army[i] ) );
+                movementBonuses.push_back( bonus );
+                bool any = false;
+                for ( size_t i = 0; i < army.size(); ++i )
+                    if ( !army[i].empty() ) {
+                        const int32_t own = memberOwnLand( army[i] );
+                        if ( own > 0 )
+                            army[i].landShare = std::max( 0.0f, ( leftOwn[i] + static_cast<float>( bonus.amount ) ) / static_cast<float>( own ) );
+                        any = true;
+                    }
+                if ( aboard() || !any )
+                    movement = std::max( 0, movement + bonus.amount );
+                if ( any )
+                    refreshLand();
+            }
+            void zeroLand()
+            {
+                for ( ArmySlot & slot : army )
+                    slot.landShare = 0.0f;
+                if ( !aboard() )
+                    movement = 0;
+                else
+                    restMovement = 0;
+            }
+            // The new day: every member has its whole day again (FUN_00651070's end).
+            void newDayLand()
+            {
+                for ( ArmySlot & slot : army )
+                    slot.landShare = 1.0f;
+            }
+            // K3: the terrain discount its Pathfinding gives (0x0098915C).
+            int32_t pathfindingDiscount() const
+            {
+                static constexpr std::array<int32_t, 6> discount{ 0, 25, 50, 100, 100, 100 };
+                return discount[static_cast<size_t>( std::clamp( skillMastery( 15 ), -1, 4 ) + 1 )];
             }
             // The day's movement where the hero is now.
             int32_t dailyMovement() const
@@ -2595,11 +2772,452 @@ namespace
         return skills;
     }
 
+    // H1 (SKILLS.md 7g): the 48 hero classes' primary skills, the class records at 0x00989440 (id, keyword, alignment, skills;
+    // FUN_007374D0 keeps them by id at 0x00ABCA58, 0x38 bytes a class) - the eleven base classes and the 37 combined ones.
+    const std::array<std::vector<int32_t>, 48> & classPrimarySkills()
+    {
+        static const std::array<std::vector<int32_t>, 48> skills{ { { 0 },    { 4 },    { 3 },    { 5 },    { 0 },    { 6 },    { 2 },    { 7 },    { 1 },    { 8 },
+                                                                    { 1 },    { 0, 4 }, { 1, 4 }, { 2, 4 }, { 3, 4 }, { 4, 5 }, { 0, 5 }, { 1, 5 }, { 2, 5 }, { 3, 5 },
+                                                                    { 5, 7 }, { 5, 8 }, { 0, 6 }, { 1, 6 }, { 2, 6 }, { 3, 6 }, { 4, 6 }, { 5, 6 }, { 6, 8 }, { 0, 7 },
+                                                                    { 1, 7 }, { 2, 7 }, { 3, 7 }, { 4, 7 }, { 6, 7 }, { 7, 8 }, { 0, 8 }, { 1, 8 }, { 2, 8 }, { 3, 8 },
+                                                                    { 4, 8 }, { 2, 3 }, { 0, 1 }, { 0, 3 }, { 1, 3 }, { 1, 2 }, { 0, 2 }, { 4, 5, 6, 7, 8 } } };
+        return skills;
+    }
+
+    // The classes' keywords (the records' second field), in id order; the strings.text row of each is its name (FUN_00737750).
+    const std::array<const char *, 48> & classKeywords()
+    {
+        static const std::array<const char *, 48> keywords{ "knight",       "priest",       "lord",        "mage",       "death_knight", "necromancer",  "thief",
+                                                            "sorcerer",     "archer",       "druid",       "barbarian",  "crusader",     "paladin",      "prophet",
+                                                            "cardinal",     "monk",         "illusionist", "battle_mage", "seer",        "wizard_king",  "wizard",
+                                                            "enchanter",    "reaver",       "assassin",    "ninja",      "dark_lord",    "dark_priest",  "shadow_mage",
+                                                            "demonologist", "pyromancer",   "fireguard",   "fire_diviner", "witch_king", "heretic",      "lich",
+                                                            "warlock",      "warden",       "green_knight", "bard",      "beast_lord",   "summoner",     "guildmaster",
+                                                            "general",      "lord_commander", "warlord",   "ranger",     "field_marshal", "archmage" };
+        return keywords;
+    }
+
+    // FUN_00737D30: how well the skills fit class `heroClass` - each primary skill's tree weighs the sum of (mastery + 1) over the hero's skills
+    // in it (FUN_00853B60), the class takes its primary skills' trees, less a penalty by how many it has (0x00989A40: one 0, two 1, three or more 3).
+    int32_t classFit( const int32_t heroClass, const std::vector<std::pair<int32_t, int32_t>> & skills )
+    {
+        std::array<int32_t, 9> weight{};
+        for ( const auto & [skill, mastery] : skills )
+            weight[static_cast<size_t>( primarySkillOf( skill ) )] += mastery + 1;
+        static constexpr std::array<int32_t, 6> penalty{ 0, 0, 1, 3, 3, 3 };
+        const std::vector<int32_t> & primaries = classPrimarySkills()[static_cast<size_t>( heroClass )];
+        int32_t sum = 0;
+        for ( const int32_t primary : primaries )
+            sum += weight[static_cast<size_t>( primary )];
+        return sum - penalty[std::min<size_t>( primaries.size(), 5 )];
+    }
+
+    // FUN_00737DF0: the class the skills fit best (the last of equal fits; -1 when none fits above 0).
+    int32_t bestClass( const std::vector<std::pair<int32_t, int32_t>> & skills )
+    {
+        int32_t best = -1, bestFit = 0;
+        for ( int32_t heroClass = 0; heroClass < 48; ++heroClass ) {
+            const int32_t fit = classFit( heroClass, skills );
+            if ( bestFit <= fit ) {
+                bestFit = fit;
+                best = heroClass;
+            }
+        }
+        return best;
+    }
+
+    // K1 (SKILLS.md 8): table.skill_weights.h4d - how much each class wants each skill when a level-up draws one (FUN_007370E0 fills
+    // [class][skill] at 0x00ABAF10 from it, FUN_00737CD0 reads it). Rows by class keyword, columns by skill keyword ("combat" is Melee,
+    // "toughness" the Combat primary, as everywhere).
+    const std::map<std::string, std::vector<std::string>> & keywordTable( const std::string & resource );
+    const std::array<std::array<int32_t, 36>, 48> & skillWeights()
+    {
+        static const std::array<std::array<int32_t, 36>, 48> weights = []() {
+            std::array<std::array<int32_t, 36>, 48> result{};
+            const auto & table = keywordTable( "table.skill_weights.h4d" );
+            const auto header = table.find( "class" );
+            if ( header == table.end() )
+                return result;
+            std::vector<int32_t> columnSkill;
+            for ( const std::string & name : header->second ) {
+                int32_t skill = -1;
+                for ( size_t id = 0; id < skillKeywords.size(); ++id )
+                    if ( name == skillKeywords[id] )
+                        skill = static_cast<int32_t>( id );
+                columnSkill.push_back( skill );
+            }
+            for ( size_t heroClass = 0; heroClass < 48; ++heroClass ) {
+                const auto row = table.find( classKeywords()[heroClass] );
+                if ( row == table.end() )
+                    continue;
+                for ( size_t column = 0; column < columnSkill.size() && column < row->second.size(); ++column )
+                    if ( columnSkill[column] >= 0 )
+                        result[heroClass][static_cast<size_t>( columnSkill[column] )] = std::atoi( row->second[column].c_str() );
+            }
+            return result;
+        }();
+        return weights;
+    }
+
+    // K1: the draws a level-up makes, on the game's LCG (DAT_00AC16F8: x 0x343FD + 0x269EC3, bits 16-30) - each caller keeps its own seed.
+    uint32_t skillDraw( uint32_t & seed, const uint32_t range )
+    {
+        seed = seed * 0x343FDu + 0x269EC3u;
+        return range == 0 ? 0 : ( seed >> 16 & 0x7FFFu ) % range;
+    }
+
+    // K1: whether the scenario lets heroes learn `skill` (the map's skill restrictions; every skill without them).
+    bool skillAllowed( const std::vector<uint8_t> & allowedSkills, const int32_t skill )
+    {
+        if ( allowedSkills.empty() )
+            return true;
+        const size_t byte = static_cast<size_t>( skill ) / 8;
+        return byte < allowedSkills.size() && ( allowedSkills[byte] >> ( skill % 8 ) & 1 ) != 0;
+    }
+
+    // K1 (SKILLS.md 8a), FUN_0072AA10: the skills a level-up offers - (skill, the mastery it would reach) - for a hero of `heroClass` at `level`
+    // (the level it is leaving). `combatOfferLevel` (t_hero +0x69C) is the level the Combat skill was last offered at, moved on when it is
+    // offered again.
+    // - Two advances in trees the hero has (FUN_0072B010), a third when it has all five trees it may have. Each: every skill not offered yet
+    //   whose tree the hero has, that it can take one mastery further (a new one only when the map allows it); while fewer than two are
+    //   offered the class's own trees are preferred, then trees not offered yet; one of what is left at random. (The original also draws a
+    //   tree at random and then forgets it - the draw is kept for the same sequence.)
+    // - Combat, one mastery further, at most every third level (fewer than five trees, or Combat already had; the map allowing it).
+    // - Fewer than three: another advance when a sixth of the sum of (mastery + 1) over its skills is under its tree count, else (fewer than
+    //   five trees) a new tree, drawn by the class's weights (FUN_0072A880 -> FUN_0072A770).
+    // - Two or more and no new tree: done. Else filled up to three by the weights over every skill it could take (a skill it has weighs at
+    //   least 2), then at random.
+    std::vector<std::pair<int32_t, int32_t>> levelUpChoices( const std::vector<std::pair<int32_t, int32_t>> & skills, const int32_t heroClass, const int32_t level,
+                                                             int32_t & combatOfferLevel, const std::vector<uint8_t> & allowedSkills, uint32_t & seed )
+    {
+        std::vector<std::pair<int32_t, int32_t>> offered;
+        std::array<bool, 36> taken{};
+        const int32_t trees = primaryCount( skills );
+        const auto requirementsMet = [&skills]( const int32_t skill, const int32_t mastery ) {
+            for ( const auto & [other, needed] : skillRequirements( skill, mastery ) )
+                if ( masteryOf( skills, other ) < needed )
+                    return false;
+            return true;
+        };
+        const auto add = [&]( const std::pair<int32_t, int32_t> & choice ) {
+            taken[static_cast<size_t>( choice.first )] = true;
+            offered.push_back( choice );
+        };
+        const auto bitCount = []( uint32_t mask ) {
+            int32_t count = 0;
+            for ( ; mask != 0; mask &= mask - 1 )
+                ++count;
+            return count;
+        };
+        const std::array<int32_t, 36> & weights = skillWeights()[static_cast<size_t>( std::clamp( heroClass, 0, 47 ) )];
+        // FUN_0072A770: one of `candidates` by the class's weights; none when they all weigh nothing.
+        const auto weighted = [&]( const std::vector<std::pair<int32_t, int32_t>> & candidates ) -> std::optional<std::pair<int32_t, int32_t>> {
+            const auto weightOf = [&]( const int32_t skill ) {
+                const int32_t weight = weights[static_cast<size_t>( skill )];
+                return masteryOf( skills, skill ) >= 0 && weight < 2 ? 2 : weight;
+            };
+            int32_t total = 0;
+            for ( const auto & candidate : candidates )
+                total += weightOf( candidate.first );
+            if ( total == 0 )
+                return std::nullopt;
+            int32_t left = static_cast<int32_t>( skillDraw( seed, static_cast<uint32_t>( total ) ) );
+            for ( const auto & candidate : candidates ) {
+                left -= weightOf( candidate.first );
+                if ( left < 0 )
+                    return candidate;
+            }
+            return std::nullopt;
+        };
+        // FUN_0072B010: an advance in a tree the hero has.
+        const auto advanceInTree = [&]() {
+            std::vector<std::pair<int32_t, int32_t>> candidates;
+            uint32_t present = 0;
+            for ( int32_t skill = 0; skill < 36; ++skill ) {
+                const int32_t next = masteryOf( skills, skill ) + 1;
+                if ( taken[static_cast<size_t>( skill )] || masteryOf( skills, primarySkillOf( skill ) ) < 0 || next >= 5 || !requirementsMet( skill, next ) )
+                    continue;
+                if ( next == 0 && !skillAllowed( allowedSkills, skill ) )
+                    continue;
+                candidates.emplace_back( skill, next );
+                present |= 1u << primarySkillOf( skill );
+            }
+            if ( candidates.empty() )
+                return;
+            uint32_t notOffered = 0x1FFu;
+            for ( const auto & choice : offered )
+                notOffered &= ~( 1u << primarySkillOf( choice.first ) );
+            if ( offered.size() < 2 ) {
+                uint32_t own = 0;
+                for ( const int32_t primary : classPrimarySkills()[static_cast<size_t>( std::clamp( heroClass, 0, 47 ) )] )
+                    own |= 1u << primary;
+                if ( ( own & present ) != 0 )
+                    present &= own;
+            }
+            if ( ( notOffered & present ) != 0 )
+                present &= notOffered;
+            skillDraw( seed, static_cast<uint32_t>( bitCount( present ) ) ); // the tree it draws and does not use
+            candidates.erase( std::remove_if( candidates.begin(), candidates.end(),
+                                              [present]( const auto & candidate ) { return ( present >> primarySkillOf( candidate.first ) & 1 ) == 0; } ),
+                              candidates.end() );
+            add( candidates[skillDraw( seed, static_cast<uint32_t>( candidates.size() ) )] );
+        };
+        // Every skill it could take now (FUN_0072AA10's fill).
+        const auto anyCandidates = [&]() {
+            std::vector<std::pair<int32_t, int32_t>> candidates;
+            for ( int32_t skill = 0; skill < 36; ++skill ) {
+                const int32_t next = masteryOf( skills, skill ) + 1;
+                if ( taken[static_cast<size_t>( skill )] || next >= 5 || ( next == 0 && !skillAllowed( allowedSkills, skill ) ) )
+                    continue;
+                if ( trees >= 5 && skill < 9 && next == 0 )
+                    continue;
+                if ( requirementsMet( skill, next ) )
+                    candidates.emplace_back( skill, next );
+            }
+            return candidates;
+        };
+
+        advanceInTree();
+        advanceInTree();
+        if ( trees == 5 )
+            advanceInTree();
+        const int32_t combat = masteryOf( skills, 1 );
+        if ( offered.size() < 3 && !taken[1] && combat < 4 && ( trees < 5 || combat >= 0 ) && level >= combatOfferLevel + 3 && skillAllowed( allowedSkills, 1 ) )
+            add( { 1, combat + 1 } );
+        bool newTree = false;
+        if ( offered.size() < 3 ) {
+            int32_t worth = 0;
+            for ( int32_t skill = 0; skill < 36; ++skill )
+                worth += masteryOf( skills, skill ) + 1;
+            if ( worth / 6 < trees )
+                advanceInTree();
+            else if ( trees < 5 ) {
+                std::vector<std::pair<int32_t, int32_t>> candidates;
+                for ( int32_t primary = 0; primary < 9; ++primary )
+                    if ( !taken[static_cast<size_t>( primary )] && masteryOf( skills, primary ) < 0 && skillAllowed( allowedSkills, primary ) && requirementsMet( primary, 0 ) )
+                        candidates.emplace_back( primary, 0 );
+                if ( const auto pick = weighted( candidates ) )
+                    add( *pick );
+                newTree = true;
+            }
+        }
+        if ( offered.size() < 2 || newTree ) {
+            while ( offered.size() < 3 ) {
+                const auto pick = weighted( anyCandidates() );
+                if ( !pick )
+                    break;
+                add( *pick );
+            }
+            while ( offered.size() < 3 ) {
+                const std::vector<std::pair<int32_t, int32_t>> candidates = anyCandidates();
+                if ( candidates.empty() )
+                    break;
+                add( candidates[skillDraw( seed, static_cast<uint32_t>( candidates.size() ) )] );
+            }
+        }
+        if ( std::any_of( offered.begin(), offered.end(), []( const auto & choice ) { return choice.first == 1; } ) )
+            combatOfferLevel = level;
+        return offered;
+    }
+
+    // K1, FUN_0072BCA0 without a dialog (a computer's hero, a map hero levelled up at game start): Combat when its mastery is at most a third
+    // of the level less one, else Magic Resistance at most a sixth less one, else one at random. Index into `offered`, -1 for none.
+    int32_t automaticSkillChoice( const std::vector<std::pair<int32_t, int32_t>> & offered, const int32_t level, uint32_t & seed )
+    {
+        if ( offered.empty() )
+            return -1;
+        for ( size_t i = 0; i < offered.size(); ++i )
+            if ( offered[i].first == 1 && offered[i].second <= level / 3 - 1 )
+                return static_cast<int32_t>( i );
+        for ( size_t i = 0; i < offered.size(); ++i )
+            if ( offered[i].first == 14 && offered[i].second <= level / 6 - 1 )
+                return static_cast<int32_t>( i );
+        return static_cast<int32_t>( skillDraw( seed, static_cast<uint32_t>( offered.size() ) ) );
+    }
+
+    // K1, FUN_0072B670 (FUN_00730A30 calls it when a player's hero learns): the combined class the skills fit best, when it fits better than
+    // the hero's own. Returns the new class, or `heroClass` unchanged.
+    int32_t classAfterLearning( const int32_t heroClass, const std::vector<std::pair<int32_t, int32_t>> & skills )
+    {
+        const int32_t best = bestClass( skills );
+        if ( best == heroClass || best < 11 || heroClass < 0 || classFit( best, skills ) <= classFit( heroClass, skills ) )
+            return heroClass;
+        return best;
+    }
+
+    // K1b (SKILLS.md 8c): the spells skills give, FUN_00556D80's table (0x00AA0C30, 32-byte entries: what it needs, (skill, mastery) pairs;
+    // the spells, one of which is given). Built in this order: Basic Chaos Magic (0x0097C9DC), Basic Death Magic (0x0097C9F0), Basic Life
+    // Magic (0x0097CA00), Basic Nature Magic (0x0097CA0C), Basic Order Magic (0x0097CA20); then each summoning spell at 0x0097CA2C with Nature
+    // Magic and Demonology both at its level - 1 (FUN_00864DC0).
+    struct SkillSpellGift
+    {
+        std::vector<std::pair<int32_t, int32_t>> needs;
+        std::vector<int32_t> spells;
+    };
+    const std::vector<SkillSpellGift> & skillSpellGifts()
+    {
+        static const std::vector<SkillSpellGift> gifts = []() {
+            std::vector<SkillSpellGift> table{ { { { 7, 0 } }, { 13, 14, 44, 55, 71 } }, // Bloodlust, Sparks, Fire Aura, Haste, Magic Arrow
+                                               { { { 6, 0 } }, { 23, 111, 125, 128 } }, // Curse, Poison, Raise Skeletons, Disrupting Ray
+                                               { { { 4, 0 } }, { 8, 10, 58 } }, // Bind Wound, Bless, Spiritual Armor
+                                               { { { 8, 0 } }, { 104, 151, 169, 173, 177 } }, // Speed, Stone Skin, Summon Leprechaun / Sprite / Wolf
+                                               { { { 5, 0 } }, { 109, 115, 72 } } }; // Blur, Precision, Magic Fist
+            for ( const int32_t spell : { 168, 159, 167, 161, 162 } ) { // Summon Imp, Cerberus, Ice Demon, Venom Spawn, Devil
+                const int32_t mastery = std::max( 0, Game::Spells::info( spell ).level - 1 );
+                table.push_back( { { { 8, mastery }, { 28, mastery } }, { spell } } );
+            }
+            return table;
+        }();
+        return gifts;
+    }
+
+    // K1b, FUN_00730A30's gifts: the spells a hero with `skills` and `known` spells gets for learning `skill` at `mastery`. Each entry whose
+    // need of that skill this learning meets for the first time, whose other needs the hero meets already, and none of whose spells it knows,
+    // gives one of its spells at random.
+    std::vector<int32_t> spellsFromLearning( const std::vector<std::pair<int32_t, int32_t>> & skills, const std::set<int32_t> & known, const int32_t skill,
+                                             const int32_t mastery, uint32_t & seed )
+    {
+        std::vector<int32_t> given;
+        for ( const SkillSpellGift & gift : skillSpellGifts() ) {
+            const bool meetsNow = std::any_of( gift.needs.begin(), gift.needs.end(), [&]( const auto & need ) {
+                return need.first == skill && mastery >= need.second && masteryOf( skills, need.first ) < need.second;
+            } );
+            if ( !meetsNow )
+                continue;
+            const bool othersMet = std::all_of( gift.needs.begin(), gift.needs.end(),
+                                                [&]( const auto & need ) { return need.first == skill || need.second <= masteryOf( skills, need.first ); } );
+            if ( !othersMet || std::any_of( gift.spells.begin(), gift.spells.end(), [&known]( const int32_t spell ) { return known.count( spell ) != 0; } ) )
+                continue;
+            given.push_back( gift.spells[skillDraw( seed, static_cast<uint32_t>( gift.spells.size() ) )] );
+        }
+        return given;
+    }
+
+    // K1b, FUN_00730A30(pair, game, shown): a hero learns `skill` at `mastery` - nothing when it has that already or it would be a sixth tree;
+    // the spells it gives are learned; `shown` (a player's hero learning where it is shown: level-ups, the universities, the schools' and
+    // altars' dialogs, the library and war institute) also lets the hero take a better combined class (FUN_0072B670). Witch huts, scripts and
+    // a hero's setup learn without it (FUN_00730D80). Returns the spells given, or nullopt when nothing was learned.
+    std::optional<std::vector<int32_t>> learnSkill( std::vector<std::pair<int32_t, int32_t>> & skills, std::set<int32_t> & spells, int32_t & heroClass,
+                                                    const int32_t skill, const int32_t mastery, uint32_t & seed, const bool shown )
+    {
+        if ( skill < 0 || skill >= 36 || mastery < 0 || mastery > 4 || masteryOf( skills, skill ) >= mastery )
+            return std::nullopt;
+        if ( masteryOf( skills, primarySkillOf( skill ) ) < 0 && primaryCount( skills ) > 4 )
+            return std::nullopt;
+        const std::vector<int32_t> given = spellsFromLearning( skills, spells, skill, mastery, seed );
+        setSkillMastery( skills, skill, mastery );
+        spells.insert( given.begin(), given.end() );
+        if ( shown )
+            heroClass = classAfterLearning( heroClass, skills );
+        return given;
+    }
+
+    // K1b, FUN_00728960 / FUN_007315D0: a new hero with no skills of its own learns its class's starting skills (FUN_00730A30 each, not
+    // shown) - which gives a magic class its school's random first spell. The skills and the spells it ends with.
+    void learnClassSkills( const H4Map::Hero & hero, std::vector<std::pair<int32_t, int32_t>> & skills, std::set<int32_t> & spells, uint32_t & seed )
+    {
+        int32_t heroClass = hero.heroClass;
+        skills.clear();
+        H4Map::Hero bare = hero;
+        bare.customSkills.clear();
+        for ( const auto & [skill, mastery] : startingSkills( bare ) )
+            learnSkill( skills, spells, heroClass, skill, mastery, seed, false );
+    }
+
+    // H1 (SKILLS.md 7g), FUN_007315D0 when the hero is set up at game start: a map hero whose level the editor left 0 starts at the level its skills
+    // are worth (FUN_007384C0: 1 + the sum of (mastery + 1) over its skills, less the same over its class's starting skills, at most 40); then it
+    // takes the combined class its skills fit best (FUN_00737DF0, FUN_00729750) when that fits better than its own. K1: a level the editor set
+    // above what the skills are worth is reached through level-ups with the skills drawn and picked by themselves (FUN_0072BCA0 with no game,
+    // no dialog), before the class is settled; the skills become the hero's custom skills.
+    std::vector<int32_t> startingSpells( const H4Map::Hero & hero );
+    void settleHeroClassAndLevel( H4Map::Hero & hero, const std::vector<uint8_t> & allowedSkills, uint32_t seed )
+    {
+        std::vector<std::pair<int32_t, int32_t>> skills = startingSkills( hero );
+        hero.heroClass = hero.mainClass < 11 ? hero.mainClass : -1;
+        hero.combatOfferLevel = 0;
+        if ( hero.heroClass < 0 )
+            return;
+        // K1b: the spells it knows (the map's mask), and those its skills give it as it learns them: a hero with no skills of its own learns
+        // its class's (FUN_007315D0 -> FUN_00730A30), its level-ups too; they go into the mask.
+        const std::vector<int32_t> mapSpells = startingSpells( hero );
+        std::set<int32_t> spells( mapSpells.begin(), mapSpells.end() );
+        const auto keepSpells = [&hero, &spells]() {
+            for ( const int32_t spell : spells )
+                if ( spell >= 0 && spell < static_cast<int32_t>( hero.spellMask.size() * 8 ) )
+                    hero.spellMask[static_cast<size_t>( spell / 8 )] |= static_cast<uint8_t>( 1u << ( spell % 8 ) );
+        };
+        if ( hero.customSkills.empty() ) {
+            learnClassSkills( hero, skills, spells, seed );
+            keepSpells();
+        }
+        int32_t level = 1;
+        for ( const auto & skill : skills )
+            level += skill.second + 1;
+        static const std::array<std::vector<int32_t>, 11> classSkills{ { { 0, 10 }, { 4, 21 }, { 3, 18 }, { 5, 24 }, { 0, 9 }, { 6, 27 }, { 2, 17 }, { 7, 30 }, { 1, 13 }, { 8, 33 }, { 1, 12, 14 } } };
+        level -= static_cast<int32_t>( classSkills[static_cast<size_t>( hero.heroClass )].size() );
+        level = std::clamp( level, 1, 40 );
+        if ( hero.startLevel == 0 )
+            hero.startLevel = static_cast<uint8_t>( level );
+        else if ( level < hero.startLevel ) {
+            int32_t combatOffer = 0;
+            for ( ; level < hero.startLevel; ++level ) {
+                const std::vector<std::pair<int32_t, int32_t>> offered = levelUpChoices( skills, hero.heroClass, level, combatOffer, allowedSkills, seed );
+                const int32_t pick = automaticSkillChoice( offered, level, seed );
+                int32_t unchangedClass = hero.heroClass; // not shown: no class change here (the class is settled below)
+                if ( pick >= 0 )
+                    learnSkill( skills, spells, unchangedClass, offered[static_cast<size_t>( pick )].first, offered[static_cast<size_t>( pick )].second, seed, false );
+            }
+            keepSpells();
+            hero.combatOfferLevel = combatOffer;
+            hero.customSkills.assign( 36, 255 );
+            for ( const auto & [skill, mastery] : skills )
+                hero.customSkills[static_cast<size_t>( skill )] = static_cast<uint8_t>( mastery );
+        }
+        const int32_t best = bestClass( skills );
+        if ( best > 10 && classFit( hero.heroClass, skills ) < classFit( best, skills ) )
+            hero.heroClass = best;
+    }
+
+    // The class's name: strings.text's row of its keyword (FUN_00737750), else the keyword with capitals.
+    std::string heroClassName( const int32_t heroClass )
+    {
+        if ( heroClass < 0 || heroClass >= 48 )
+            return {};
+        std::string name = Game::Town::stringsText( classKeywords()[static_cast<size_t>( heroClass )] );
+        if ( name.empty() || name == classKeywords()[static_cast<size_t>( heroClass )] ) {
+            name = classKeywords()[static_cast<size_t>( heroClass )];
+            for ( size_t i = 0; i < name.size(); ++i ) {
+                if ( name[i] == '_' )
+                    name[i] = ' ';
+                if ( i == 0 || name[i - 1] == ' ' )
+                    name[i] = static_cast<char>( std::toupper( static_cast<unsigned char>( name[i] ) ) );
+            }
+        }
+        return name;
+    }
+
+    // " <class name>" for the hero's title line (its settled class, else its base class), "" for none.
+    std::string classLabel( const int32_t heroClass, const uint8_t mainClass )
+    {
+        const std::string name = heroClassName( heroClass >= 0 ? heroClass : mainClass < 11 ? mainClass : -1 );
+        return name.empty() ? name : " " + name;
+    }
+
+    // H1: the spells the map hero starts knowing - the record's 24-byte mask (bit i = spell i; FUN_00728DB0 copies it to t_hero +0x780).
+    std::vector<int32_t> startingSpells( const H4Map::Hero & hero )
+    {
+        std::vector<int32_t> spells;
+        for ( int32_t spell = 0; spell < 24 * 8; ++spell )
+            if ( ( hero.spellMask[static_cast<size_t>( spell / 8 )] >> ( spell % 8 ) & 1 ) != 0 && Game::Spells::info( spell ).level > 0 )
+                spells.push_back( spell );
+        return spells;
+    }
+
     // The hero's skills in the order the army info panel shows them (FUN_0064D7E0): each primary
     // skill's tree weighs the sum of (mastery + 1) over the hero's skills in it; heavier trees come
     // first, a tie goes to the lower primary id, and within a tree the lower skill id (the primary)
-    // leads. The panel has room for the first eight.
-    std::vector<std::pair<int32_t, int32_t>> panelSkillOrder( std::vector<std::pair<int32_t, int32_t>> skills )
+    // leads. The panel has room for the first eight (`limit`); the army dialog's grid for twenty (H1).
+    std::vector<std::pair<int32_t, int32_t>> panelSkillOrder( std::vector<std::pair<int32_t, int32_t>> skills, const size_t limit = 8 )
     {
         std::array<int32_t, 9> weight{};
         for ( const auto & [skill, mastery] : skills )
@@ -2612,8 +3230,8 @@ namespace
                 return weight[static_cast<size_t>( treeA )] > weight[static_cast<size_t>( treeB )];
             return treeA < treeB;
         } );
-        if ( skills.size() > 8 )
-            skills.resize( 8 );
+        if ( skills.size() > limit )
+            skills.resize( limit );
         return skills;
     }
 
@@ -2923,6 +3541,12 @@ namespace
                 }
             }
             taken.insert( hero.keyword );
+        }
+        // H1: its starting level and class from its skills (FUN_007315D0).
+        for ( H4Map::Hero & hero : map.heroes ) {
+            settleHeroClassAndLevel( hero, map.allowedSkills, map.gameSeed ^ ( static_cast<uint32_t>( &hero - map.heroes.data() ) * 0x9E3779B9u ) );
+            std::cout << "Hero " << hero.keyword << ": level " << static_cast<int>( hero.startLevel ) << classLabel( hero.heroClass, hero.mainClass ) << ", "
+                      << startingSkills( hero ).size() << " skills, " << startingSpells( hero ).size() << " spells" << std::endl;
         }
     }
 
@@ -3327,10 +3951,97 @@ namespace Game
     // A mine's production a day by material (the table at 0x0098CBB8, FUN_0079C6E0).
     constexpr std::array<int32_t, H4Map::MATERIAL_COUNT> mineProduction{ 1000, 2, 2, 1, 1, 1, 1 };
 
-    // A kingdom's income a day (FUN_007E10F0, the Kingdom Overview's "/day" figures): its mines' production
-    // and its towns' gold (FUN_0089A2B0). 🟡 Not here: what its armies' and garrisons' members produce
-    // (vtable +0x60 - estates, artifacts), which the engine does not pay yet either.
-    std::array<int32_t, H4Map::MATERIAL_COUNT> dailyIncome( const H4Map::MapData & map, const size_t player )
+    // K4 (SKILLS.md 11): what a hero produces on day `day` (t_hero vtable +0x60, FUN_0072D6F0; the game's day +0xEC, 0 the first):
+    // Estates (skill 18, t_hero +0x738) gold = the table at 0x0098902C (none 0, then 100 / 200 / 300 / 400 / 500) x (level + 9) / 10;
+    // Mining (skill 19, +0x73C) each other material k = 1..6 (wood, ore, crystal, sulfur, mercury, gems) (level + 9) x the table at
+    // 0x0098905C (wood and ore 8 / 8 / 8 / 12 / 16, the four others 0 / 2 / 4 / 5 / 6 from Basic) / 200 a day, the rest r of / 200
+    // given as one more on the days its running total (offset + day) x r / 200 steps up - the offset per material (200 / r) x
+    // (k - 1) / 2 for wood and ore, (200 / r) x (k - 3) / 4 for the others, so they do not all come on one day. 🟡 Artifacts' production
+    // (FUN_00725690).
+    std::array<int32_t, H4Map::MATERIAL_COUNT> heroProduction( const std::vector<std::pair<int32_t, int32_t>> & skills, const int32_t level, const int32_t day )
+    {
+        std::array<int32_t, H4Map::MATERIAL_COUNT> produced{};
+        int32_t estates = -1, mining = -1;
+        for ( const auto & [skill, mastery] : skills ) {
+            if ( skill == 18 )
+                estates = mastery;
+            if ( skill == 19 )
+                mining = mastery;
+        }
+        static constexpr std::array<int32_t, 6> estatesGold{ 0, 100, 200, 300, 400, 500 };
+        produced[H4Map::MATERIAL_GOLD] += estatesGold[static_cast<size_t>( std::clamp( estates, -1, 4 ) + 1 )] * ( level + 9 ) / 10;
+        if ( mining >= 0 && mining <= 4 ) {
+            static constexpr std::array<std::array<int32_t, 5>, 6> perTwoHundred{ { { 8, 8, 8, 12, 16 },
+                                                                                    { 8, 8, 8, 12, 16 },
+                                                                                    { 0, 2, 4, 5, 6 },
+                                                                                    { 0, 2, 4, 5, 6 },
+                                                                                    { 0, 2, 4, 5, 6 },
+                                                                                    { 0, 2, 4, 5, 6 } } };
+            for ( int32_t k = 1; k < 7; ++k ) {
+                const int32_t total = ( level + 9 ) * perTwoHundred[static_cast<size_t>( k - 1 )][static_cast<size_t>( mining )];
+                produced[static_cast<size_t>( k )] += total / 200;
+                const int32_t rest = total % 200;
+                if ( rest == 0 )
+                    continue;
+                const int32_t period = 200 / rest;
+                const int32_t offset = k < 3 ? ( k - 1 ) * period / 2 : ( k - 3 ) * period / 4;
+                if ( ( offset + day - 1 ) * rest / 200 < ( offset + day ) * rest / 200 )
+                    ++produced[static_cast<size_t>( k )];
+            }
+        }
+        return produced;
+    }
+
+    // K4: a map hero's production on `day` when it has an owner and is alive (the hero's new day FUN_0072DA20 pays it wherever it is -
+    // on the map, riding in an army or in a garrison - through the army's / garrison's new day, FUN_00640220 with the game's +0xEC).
+    // Its state: the played army's (heroes[player]) when it is the hero the screen plays, else parked.
+    // A map hero still in the game: on the map, in a town's garrison, or riding in an army that is on the map (the played one, a hero's
+    // standing on the map, a heroless one on the map). A hero beaten in battle is only hidden (level -1) and is in none of them.
+    bool heroInPlay( const H4Map::MapData & map, const Kingdom & kingdom, const size_t index )
+    {
+        if ( map.heroes[index].level >= 0 )
+            return true;
+        const auto rides = [index]( const Kingdom::HeroState & state ) {
+            return std::any_of( state.army.begin(), state.army.end(),
+                                [index]( const Kingdom::HeroState::ArmySlot & slot ) { return slot.hero && slot.heroIndex == static_cast<int32_t>( index ); } );
+        };
+        for ( const H4Map::PlacedObject & object : map.objects )
+            if ( object.level >= 0 && object.townReady )
+                for ( const auto & [creature, count] : object.townGarrison )
+                    if ( creature == H4Map::PlacedObject::TOWN_GARRISON_HERO && count == static_cast<int32_t>( index ) )
+                        return true;
+        for ( const Kingdom::HeroState & state : kingdom.heroes )
+            if ( state.started && rides( state ) )
+                return true;
+        for ( size_t leader = 0; leader < kingdom.parked.size() && leader < map.heroes.size(); ++leader )
+            if ( map.heroes[leader].level >= 0 && rides( kingdom.parked[leader] ) )
+                return true;
+        for ( const auto & [armyIndex, state] : kingdom.parkedArmies )
+            if ( armyIndex < map.armies.size() && map.armies[armyIndex].level >= 0 && rides( state ) )
+                return true;
+        return false;
+    }
+
+    std::array<int32_t, H4Map::MATERIAL_COUNT> mapHeroProduction( const H4Map::MapData & map, const Kingdom & kingdom, const size_t index, const int32_t day )
+    {
+        const H4Map::Hero & hero = map.heroes[index];
+        if ( hero.player >= 6 || !heroInPlay( map, kingdom, index ) )
+            return {};
+        const Kingdom::HeroState * state = index < kingdom.parked.size() ? &kingdom.parked[index] : nullptr;
+        if ( index == kingdom.activeHero && !kingdom.activeArmy && kingdom.heroes[hero.player].started )
+            state = &kingdom.heroes[hero.player];
+        if ( state != nullptr && state->dead )
+            return {};
+        const bool known = state != nullptr && state->started;
+        const int32_t level = known && state->level > 0 ? state->level
+                                                        : levelOfExperience( std::max( known ? state->experience : 0, experienceForLevel( hero.startLevel ) ) );
+        return heroProduction( known && state->skillsSet ? state->skills : startingSkills( hero ), level, day );
+    }
+
+    // A kingdom's income a day (FUN_007E10F0, the Kingdom Overview's "/day" figures): its mines' production,
+    // its towns' gold (FUN_0089A2B0) and what its heroes produce (vtable +0x60, K4: Estates, Mining).
+    // 🟡 Not here: the creatures that produce (+0x60 of creature type 0x2F) and the artifacts.
+    std::array<int32_t, H4Map::MATERIAL_COUNT> dailyIncome( const H4Map::MapData & map, const Kingdom & kingdom, const size_t player )
     {
         std::array<int32_t, H4Map::MATERIAL_COUNT> income{};
         for ( const H4Map::PlacedObject & object : map.objects ) {
@@ -3344,7 +4055,198 @@ namespace Game
                     income[static_cast<size_t>( site.material )] += mineProduction[static_cast<size_t>( site.material )];
             }
         }
+        for ( size_t index = 0; index < map.heroes.size(); ++index )
+            if ( map.heroes[index].player == player ) {
+                const std::array<int32_t, H4Map::MATERIAL_COUNT> produced = mapHeroProduction( map, kingdom, index, kingdom.day );
+                for ( size_t m = 0; m < income.size(); ++m )
+                    income[m] += produced[m];
+            }
         return income;
+    }
+
+    // K1 (SKILLS.md 8), FUN_0072BCA0: a hero whose experience has reached a level above its own goes up one level at a time. Each level offers
+    // the skills of levelUpChoices; the player's hero picks one in the level-up dialog (FUN_0084E780), any other takes automaticSkillChoice;
+    // the skill is learned (FUN_00730A30) - the player's hero then takes the combined class its skills fit better (FUN_0072B670) - and its
+    // spell points keep the share of the maximum they had. Headless: H4_LEVEL_UP_PICK=<index> picks without the dialog (the offers printed),
+    // H4_LEVEL_UP_SHOT=<file> saves the first dialog and picks the first offer.
+    // The rolled offer of a school (vtable +0x70, from its mask and the map's allowed skills with FUN_0083CE40): `count` different skills of
+    // `category`, fixed for the game (rolled at the first visit or right-click from the game seed and the object's index).
+    const std::vector<int32_t> & schoolOffer( H4Map::PlacedObject & object, const size_t objectIndex, const uint32_t gameSeed, const uint64_t category, const size_t count )
+    {
+        if ( object.offeredSkills.empty() ) {
+            const uint64_t mask = ( object.skillMask != 0 ? object.skillMask : category ) & category;
+            std::vector<int32_t> pool;
+            for ( int32_t skill = 0; skill < 36; ++skill )
+                if ( ( mask >> skill & 1u ) != 0 )
+                    pool.push_back( skill );
+            uint32_t seed = gameSeed ^ ( static_cast<uint32_t>( objectIndex ) * 0x9E3779B9u );
+            while ( !pool.empty() && object.offeredSkills.size() < count ) {
+                seed = seed * 0x343FDu + 0x269EC3u;
+                const size_t pick = ( seed >> 16 & 0x7FFFu ) % pool.size();
+                object.offeredSkills.push_back( pool[pick] );
+                pool.erase( pool.begin() + static_cast<std::ptrdiff_t>( pick ) );
+            }
+            std::sort( object.offeredSkills.begin(), object.offeredSkills.end() );
+        }
+        return object.offeredSkills;
+    }
+
+    uint32_t & skillSeedOf( const H4Map::MapData & map, Kingdom & kingdom )
+    {
+        if ( kingdom.skillSeed == 0 )
+            kingdom.skillSeed = ( map.gameSeed ^ 0x5C111u ) | 1u;
+        return kingdom.skillSeed;
+    }
+
+    // K1b: what FUN_00730A30 shows a player after a shown learning (game +0x108, a local game): the class it took (FUN_007AD090, a message
+    // with hero_new_class_text.misc "%hero_name has become a level %level %hero_class."), then the spells it was given (FUN_006BEF30:
+    // hero_learned_spell.misc "%Hero_name has learned %spell_list from %his studies of %skill_name." - the hero's name and pronouns
+    // (FUN_00738FD0), the spells' names (FUN_0073A1F0), the skill as learned (FUN_008544C0) - with the spells' icons). Headless runs
+    // (H4_LEVEL_UP_PICK / H4_LEVEL_UP_SHOT) only print them.
+    void showLearningMessages( const H4Map::Hero & hero, const uint32_t gameSeed, const int32_t level, const int32_t skill, const int32_t mastery,
+                               const bool classChanged, const std::vector<int32_t> & spells )
+    {
+        const bool headless = std::getenv( "H4_LEVEL_UP_PICK" ) != nullptr || std::getenv( "H4_LEVEL_UP_SHOT" ) != nullptr;
+        const bool female = hero.gender == 0; // H4HeroGender: 0 female, 1 male
+        const std::string name = heroDisplayName( hero, gameSeed );
+        const auto fill = [&]( std::string text, std::vector<std::pair<std::string, std::string>> tokens ) {
+            for ( const auto & pair : std::vector<std::pair<std::string, std::string>>{ { "%hero_name", name }, { "%Hero_name", name },
+                                                                                       { "%himself", female ? "herself" : "himself" }, { "%him", female ? "her" : "him" },
+                                                                                       { "%His", female ? "Her" : "His" }, { "%his", female ? "her" : "his" },
+                                                                                       { "%He", female ? "She" : "He" }, { "%he", female ? "she" : "he" } } )
+                tokens.push_back( pair );
+            for ( const auto & [token, value] : tokens )
+                for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
+                    text.replace( at, token.size(), value );
+            return text;
+        };
+        if ( classChanged ) {
+            const std::string text = fill( Game::Town::stringsText( "hero_new_class_text.misc" ),
+                                           { { "%level", std::to_string( level ) }, { "%hero_class", heroClassName( hero.heroClass ) } } );
+            std::cout << text << std::endl;
+            if ( !headless )
+                Game::showAdventureMessage( "", text, {} );
+        }
+        if ( !spells.empty() ) {
+            static constexpr std::array<const char *, 5> sets{ "life", "order", "death", "chaos", "nature" };
+            std::vector<std::string> names;
+            std::vector<Game::AdventureStat> icons;
+            for ( const int32_t spell : spells ) {
+                const Game::Spells::Info & info = Game::Spells::info( spell );
+                names.push_back( info.name );
+                if ( info.school >= 0 && info.school < 5 )
+                    icons.push_back( { info.name, 0, "", info.name, std::string( "layers.icons.spells." ) + sets[static_cast<size_t>( info.school )] + ".52.h4d" } );
+            }
+            const std::string text = fill( Game::Town::stringsText( "hero_learned_spell.misc" ),
+                                           { { "%spell_list", joinList( names ) }, { "%skill_name", skillDisplayName( skill, mastery ) } } );
+            std::cout << text << std::endl;
+            if ( !headless )
+                Game::showAdventureStatMessage( "", text, icons );
+        }
+    }
+
+    void takeLevelUps( H4Map::MapData & map, Kingdom & kingdom, const size_t heroIndex, Kingdom::HeroState & state, const bool player )
+    {
+        if ( heroIndex >= map.heroes.size() )
+            return;
+        H4Map::Hero & hero = map.heroes[heroIndex];
+        if ( state.level <= 0 ) { // a record from before levels were kept: it is where its experience is
+            state.level = levelOfExperience( std::max( state.experience, experienceForLevel( hero.startLevel ) ) );
+            return;
+        }
+        const int32_t target = levelOfExperience( state.experience );
+        if ( state.level >= target )
+            return;
+        if ( !state.skillsSet ) {
+            state.skills = startingSkills( hero );
+            state.skillsSet = true;
+        }
+        skillSeedOf( map, kingdom );
+        const std::string name = heroDisplayName( hero, map.gameSeed );
+        while ( state.level < target ) {
+            const int32_t heroClass = hero.heroClass >= 0 ? hero.heroClass : hero.mainClass < 11 ? hero.mainClass : 0;
+            const std::vector<std::pair<int32_t, int32_t>> offered
+                = levelUpChoices( state.skills, heroClass, state.level, state.combatOfferLevel, map.allowedSkills, kingdom.skillSeed );
+            std::string offers;
+            for ( const auto & [skill, mastery] : offered )
+                offers += ( offers.empty() ? "" : ", " ) + skillDisplayName( skill, mastery );
+            int32_t pick = -1;
+            const char * headlessPick = std::getenv( "H4_LEVEL_UP_PICK" );
+            const char * shot = std::getenv( "H4_LEVEL_UP_SHOT" );
+            if ( !player )
+                pick = automaticSkillChoice( offered, state.level, kingdom.skillSeed );
+            else if ( headlessPick != nullptr )
+                pick = offered.empty() ? -1 : std::clamp( std::atoi( headlessPick ), 0, static_cast<int32_t>( offered.size() ) - 1 );
+            else {
+                // What a pick makes of the hero (FUN_00850F50): its skills with the pick, the class they would give it, its numbers at the new level.
+                const int32_t newLevel = state.level + 1;
+                Game::LevelUpDialog dialog;
+                dialog.heroName = name;
+                dialog.portrait = heroPortrait52( heroKeyword( hero, map.gameSeed ), 82 );
+                dialog.offered = offered;
+                dialog.previewOf = [&]( const int32_t index ) {
+                    Game::LevelUpPreview preview;
+                    preview.skills = state.skills;
+                    if ( index >= 0 && static_cast<size_t>( index ) < offered.size() ) {
+                        setSkillMastery( preview.skills, offered[static_cast<size_t>( index )].first, offered[static_cast<size_t>( index )].second );
+                        preview.chosenSkill = offered[static_cast<size_t>( index )].first;
+                    }
+                    std::string text = Game::Town::stringsText( "skill_choice_new_class.misc" );
+                    const auto replace = [&text]( const std::string & token, const std::string & value ) {
+                        for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
+                            text.replace( at, token.size(), value );
+                    };
+                    replace( "%hero_name", name );
+                    replace( "%level", std::to_string( newLevel ) );
+                    replace( "%hero_class", heroClassName( classAfterLearning( heroClass, preview.skills ) ) );
+                    preview.levelText = text;
+                    // FUN_0072A040 / FUN_0072A0E0 / FUN_0072A180: 16-24 damage and 100 hit points, a tenth more a level; Fountain of Strength
+                    // (0x99) and of Vigor (0x39) a quarter more. 🟡 Without the artifacts' terms (FUN_00725860, FUN_00726740).
+                    int32_t low = 16 + ( 16 * newLevel - 16 ) / 10;
+                    int32_t high = 24 + ( 24 * newLevel - 24 ) / 10;
+                    int32_t hitPoints = ( 100 * ( ( 100 * newLevel - 100 ) / 10 + 100 ) ) / 100;
+                    if ( state.fountainEffects.count( 0x99 ) != 0 ) {
+                        low += low / 4;
+                        high += ( high + 3 ) / 4;
+                    }
+                    if ( state.fountainEffects.count( 0x39 ) != 0 )
+                        hitPoints += ( hitPoints + 2 ) / 4;
+                    preview.damage = std::to_string( low ) + "-" + std::to_string( high );
+                    preview.hitPoints = std::to_string( hitPoints );
+                    return preview;
+                };
+                dialog.skillIcon = []( const int32_t skill, const int32_t mastery, const int32_t size ) { return skillIconSprite( skill, mastery, size ); };
+                dialog.skillTexts = []( const int32_t skill, const int32_t mastery ) -> std::pair<std::string, std::string> {
+                    const auto & table = keywordTable( "table.skills.h4d" );
+                    const auto row = table.find( std::string( skillKeywords[static_cast<size_t>( skill )] ) + "_" + masteryKeywords[static_cast<size_t>( std::clamp( mastery, 0, 4 ) )] );
+                    return { skillDisplayName( skill, mastery ), row != table.end() && row->second.size() >= 2 ? row->second[1] : std::string() };
+                };
+                if ( shot != nullptr )
+                    Game::setObjectDialogPreview( shot );
+                pick = Game::showLevelUpDialog( dialog );
+            }
+            const int32_t oldMaximum = state.maxSpellPoints();
+            ++state.level;
+            if ( pick >= 0 && static_cast<size_t>( pick ) < offered.size() ) {
+                // K1b: learned as FUN_00730A30 does - the spells it gives, and for the player's hero (shown) the class and the messages.
+                const auto [skill, mastery] = offered[static_cast<size_t>( pick )];
+                int32_t newClass = heroClass;
+                if ( const auto given = learnSkill( state.skills, state.spells, newClass, skill, mastery, kingdom.skillSeed, player ) ) {
+                    const bool classChanged = newClass != heroClass;
+                    hero.heroClass = newClass;
+                    if ( player )
+                        showLearningMessages( hero, map.gameSeed, state.level, skill, mastery, classChanged, *given );
+                }
+            }
+            // The spell points keep their share of the maximum (FUN_0072BCA0's +0x7EC).
+            if ( state.spellPointsLeft >= 0 && oldMaximum > 0 ) {
+                const int32_t maximum = state.maxSpellPoints();
+                state.spellPointsLeft = maximum - maximum * ( ( oldMaximum - state.spellPointsLeft ) * 100 / oldMaximum ) / 100;
+            }
+            std::cout << "Level up: " << name << " is level " << state.level << classLabel( hero.heroClass, hero.mainClass ) << "; offered " << ( offers.empty() ? "nothing" : offers )
+                      << "; took " << ( pick >= 0 ? skillDisplayName( offered[static_cast<size_t>( pick )].first, offered[static_cast<size_t>( pick )].second ) : "nothing" )
+                      << std::endl;
+        }
     }
 
     // Returns true when an army left a Sanctuary (the screen has to show it again).
@@ -3368,6 +4270,7 @@ namespace Game
             for ( auto ease = state.terrainEase.begin(); ease != state.terrainEase.end(); )
                 ease = --ease->second <= 0 ? state.terrainEase.erase( ease ) : std::next( ease );
             state.lighthouse = ownsLighthouse( player );
+            state.newDayLand(); // K3d: every member has its whole day again
             state.movement = state.dailyMovement();
             state.restMovement = -1; // the other pool starts the day full
             state.dayEffects.clear();
@@ -3376,10 +4279,20 @@ namespace Game
         };
         for ( size_t player = 0; player < kingdom.heroes.size(); ++player )
             newDay( kingdom.heroes[player], player );
+        kingdom.mired.clear();
         for ( size_t index = 0; index < kingdom.parked.size(); ++index )
             newDay( kingdom.parked[index], index < map.heroes.size() ? map.heroes[index].player : 6 );
         for ( auto & [index, army] : kingdom.parkedArmies )
             newDay( army, index < map.armies.size() ? map.armies[index].player : 6 );
+        // K4: each hero with an owner pays what it produces (FUN_0072DA20 -> vtable +0x60 -> FUN_007E3E00), on the new day's number.
+        for ( size_t index = 0; index < map.heroes.size(); ++index ) {
+            const size_t owner = map.heroes[index].player;
+            if ( owner >= kingdom.materials.size() )
+                continue;
+            const std::array<int32_t, H4Map::MATERIAL_COUNT> produced = mapHeroProduction( map, kingdom, index, kingdom.day );
+            for ( size_t m = 0; m < produced.size(); ++m )
+                kingdom.materials[owner][m] += produced[m];
+        }
         // Caravans on the road come a day closer; the screen settles those that have arrived (daysLeft 0)
         // once the day has begun (settleCaravans: it needs the towns' gates).
         for ( Kingdom::Caravan & caravan : kingdom.caravans )
@@ -3489,6 +4402,13 @@ namespace Game
     int32_t heroMastery( const H4Map::Hero & hero, const Kingdom::HeroState * state, const int32_t skill )
     {
         return state != nullptr && state->skillsSet ? state->skillMastery( skill ) : masteryOf( startingSkills( hero ), skill );
+    }
+
+    // A5 (ADVENTURE_MAP.md §59f): a hero's scouting level - its Scouting mastery, and at least 3 while it has the Visions effect (0xB7, cast today).
+    int32_t heroScouting( const H4Map::Hero & hero, const Kingdom::HeroState * state )
+    {
+        const int32_t mastery = heroMastery( hero, state, 2 );
+        return state != nullptr && state->dayEffects.count( 0xB7 ) != 0 ? std::max( mastery, 3 ) : mastery;
     }
 
     int32_t heroSight( const H4Map::Hero & hero, const Kingdom::HeroState * state )
@@ -3630,7 +4550,7 @@ namespace Game
             }
         };
         const auto heroSees = [&]( Sight & sight, const size_t index, const Kingdom::HeroState * state ) {
-            sight.add( heroSight( map.heroes[index], state ), heroMastery( map.heroes[index], state, 2 ) );
+            sight.add( heroSight( map.heroes[index], state ), heroScouting( map.heroes[index], state ) );
         };
         const auto armySight = [&]( Sight & sight, const Kingdom::HeroState & state, const int32_t ownHero ) {
             for ( const Kingdom::HeroState::ArmySlot & slot : state.army ) {
@@ -4062,6 +4982,9 @@ namespace Game
         const MoveCursor boatMoveCursor = loadMoveCursor( "layers.cursor.boat_move.h4d" );
         const MoveCursor boatActivateCursor = loadMoveCursor( "layers.cursor.boat_activate.h4d" );
         const MoveCursor anchorCursor = loadMoveCursor( "layers.cursor.anchor.h4d" );
+        // A3: the cast cursor over an army a map spell (Mire) can be cast on. 🟡 The original's map cursor for it is not traced: the battle's cast_spell.
+        const MoveCursor castCursor = loadMoveCursor( "layers.cursor.combat.cast_spell.h4d" );
+        int32_t mapSpellTargeting = -1; // the spell waiting for a target on the map (Mire), -1 none
         struct MenuButtonArt {
             engine4heroes::Sprite normal;
             engine4heroes::Sprite glow;
@@ -4467,10 +5390,12 @@ namespace Game
         // which hero it is (its own heroIndex, else the army's hero `heroIndex`).
         const auto toTownArmy = []( const Kingdom::HeroState & state, const int32_t heroIndex ) {
             Game::TownArmy army{};
-            for ( size_t i = 0; i < army.size(); ++i )
+            for ( size_t i = 0; i < army.size(); ++i ) {
                 army[i] = { state.army[i].hero, state.army[i].creature, state.army[i].count,
                             state.army[i].hero ? ( state.army[i].heroIndex >= 0 ? state.army[i].heroIndex : heroIndex ) : -1,
                             state.army[i].hero ? std::vector<std::string>{} : state.army[i].artifacts };
+                army[i].landShare = state.army[i].landShare; // K3d
+            }
             return army;
         };
         const auto fromTownArmy = []( const Game::TownArmy & army, Kingdom::HeroState & state ) {
@@ -4484,6 +5409,7 @@ namespace Game
                 state.army[i].count = army[i].empty() || army[i].hero ? 0 : army[i].count;
                 state.army[i].heroIndex = army[i].hero ? army[i].heroIndex : -1;
                 state.army[i].artifacts = army[i].empty() || army[i].hero ? std::vector<std::string>{} : army[i].artifacts;
+                state.army[i].landShare = army[i].empty() ? 1.0f : army[i].landShare; // K3d
             }
             state.armyFilled = true;
         };
@@ -4510,6 +5436,7 @@ namespace Game
             for ( Kingdom::HeroState::ArmySlot & slot : state.army )
                 slot.hero = false;
             state.movement = movement;
+            state.refreshLand(); // K3d: its slowest member's rest (the gate army's members keep theirs)
             state.started = true;
             map.armies.push_back( std::move( stack ) );
             kingdom.parkedArmies[map.armies.size() - 1] = state;
@@ -4802,6 +5729,9 @@ namespace Game
                 return;
             state.armyFilled = true;
             state.army = {};
+            // K3d: the day the army had without its members, and what its land pool holds of it.
+            const int32_t dayBefore = state.dailyLand();
+            const int32_t poolBefore = state.aboard() ? state.restMovement : state.movement;
             if ( hero != nullptr )
                 for ( const H4Map::ArmyStack & stack : map.armies )
                     if ( stack.hasHero && stack.level == hero->level && stack.row == hero->row && stack.col == hero->col )
@@ -4822,6 +5752,21 @@ namespace Game
                         state.army[slot] = { false, record->creatures[i].first, record->creatures[i].second };
                 }
             }
+            // K3d: each member has that share of its own day (a whole one for an army not played yet).
+            const float share = poolBefore < 0 || dayBefore <= 0 ? 1.0f : std::clamp( static_cast<float>( poolBefore ) / static_cast<float>( dayBefore ), 0.0f, 1.0f );
+            for ( ArmySlotInfo & slot : state.army )
+                slot.landShare = share;
+            state.refreshLand();
+        };
+        // K3d: what an army without a hero has left today: its state's land pool, else (never played) its members' whole day.
+        const auto armyMovementLeft = [&]( const size_t index ) -> int32_t {
+            if ( const auto parked = kingdom.parkedArmies.find( index ); parked != kingdom.parkedArmies.end() )
+                return parked->second.movement;
+            if ( index >= map.armies.size() )
+                return dailyLandMovement;
+            Kingdom::HeroState fresh;
+            fillArmy( fresh, nullptr, &map.armies[index] );
+            return fresh.movement;
         };
         if ( heroPlayer < kingdom.heroes.size() )
             fillArmy( kingdom.heroes[heroPlayer], heroPlayed ? &startingHero : nullptr, playingArmy ? &map.armies[*kingdom.activeArmy] : nullptr );
@@ -4843,6 +5788,17 @@ namespace Game
             if ( kingdom.parked.size() < map.heroes.size() )
                 kingdom.parked.resize( map.heroes.size() );
             return &kingdom.parked[static_cast<size_t>( index )];
+        };
+        // K3: the played army's terrain discount - the best Pathfinding among its living heroes (FUN_0063FE30 takes the members' lowest cost).
+        const auto armyTerrainDiscount = [&]() {
+            int32_t best = 0;
+            for ( const ArmySlotInfo & slot : army ) {
+                const int32_t index = slotHero( slot );
+                const Kingdom::HeroState * state = index >= 0 ? heroStateOf( index ) : nullptr;
+                if ( state != nullptr && !state->dead )
+                    best = std::max( best, state->skillsSet ? state->pathfindingDiscount() : 0 );
+            }
+            return best;
         };
         // A caravan's route from map.objects[from] (a dwelling, or a town) to the town map.objects[to] for
         // `player` (TOWN_UI_PLAN.md B11b; heroes4.exe FUN_0068DEE0 / FUN_0068E0D0, TOWN_SCREEN.md 9): the cheapest
@@ -4887,8 +5843,10 @@ namespace Game
             const auto flooded = [&]( const std::unordered_set<TileCoord, TileCoordHash> & blocked ) {
                 const bool wasSea = seaMode;
                 const uint32_t wasEased = easedTerrainMask;
+                const int32_t wasDiscount = terrainDiscount;
                 seaMode = false;
                 easedTerrainMask = 0;
+                terrainDiscount = 0;
                 // Only the ground the player's team has seen (heroes4.exe's caravan path mode 2).
                 const auto team = kingdom.sight.find( kingdom.teamOf( player ) );
                 const std::vector<uint8_t> * sight
@@ -4896,6 +5854,7 @@ namespace Game
                 std::vector<int64_t> costs = floodCosts( map, level, starts, blocked, sight );
                 seaMode = wasSea;
                 easedTerrainMask = wasEased;
+                terrainDiscount = wasDiscount;
                 return costs;
             };
             const auto cheapest = [&]( const std::vector<int64_t> & costs ) {
@@ -5325,6 +6284,19 @@ namespace Game
         std::map<int32_t, engine4heroes::Sprite> slotHeroPortraits;
         const auto slotHeroPortrait = [&]( const ArmySlotInfo & slot ) -> const engine4heroes::Sprite * {
             const int32_t index = slotHero( slot );
+            // A fallen hero's ring: the gravestone (the "dead" portrait of layers.portraits.death.52, FUN_0073BB30).
+            if ( const Kingdom::HeroState * fallen = heroStateOf( index ); fallen != nullptr && fallen->dead ) {
+                static const engine4heroes::Sprite grave = []() {
+                    std::vector<std::string> names;
+                    std::vector<engine4heroes::Sprite> images = loadLayers( "layers.portraits.death.52.h4d", &names );
+                    for ( size_t i = 0; i < images.size() && i < names.size(); ++i )
+                        if ( names[i] == "dead" )
+                            return images[i];
+                    return engine4heroes::Sprite();
+                }();
+                if ( !grave.empty() )
+                    return &grave;
+            }
             if ( index < 0 || static_cast<size_t>( index ) >= map.heroes.size() || ( heroPlayed && static_cast<size_t>( index ) == kingdom.activeHero ) )
                 return &heroPortrait52Art;
             auto found = slotHeroPortraits.find( index );
@@ -5574,7 +6546,7 @@ namespace Game
                     if ( !ringPortraits[k].empty() )
                         engine4heroes::Blit( ringPortraits[k], display, ring.x + ringArt.portrait.x, ring.y + ringArt.portrait.y );
                     const auto parkedArmy = kingdom.parkedArmies.find( ownArmies[a] );
-                    const int32_t movement = parkedArmy != kingdom.parkedArmies.end() ? parkedArmy->second.movement : dailyLandMovement;
+                    const int32_t movement = armyMovementLeft( ownArmies[a] );
                     blitBar( ringArt.moveBar, ring, played ? shownRingFill.first : moveFill( movement ) );
                     blitBar( ringArt.strengthBar, ring, played ? shownRingFill.second : strengthFill( ownArmyStrength[a] ) );
                     blitAt( !played || selectedTown >= 0 || ringArt.highlight.empty() ? ringArt.frame : ringArt.highlight, ring );
@@ -5815,9 +6787,6 @@ namespace Game
             }
             return icons;
         };
-        // The hero's class name: strings.text row "<class keyword>" (FUN_0072B460 -> FUN_00737750).
-        static constexpr std::array<const char *, 11> heroClassNames{ "Knight", "Priest", "Lord", "Mage", "Death Knight", "Necromancer",
-                                                                      "Thief", "Sorcerer", "Archer", "Druid", "Barbarian" };
         // The slot whose stack is being dragged away whole: drawn empty meanwhile.
         int32_t liftedArmySlot = -1;
         std::tuple<int32_t, int32_t, int32_t> shownArmyInfo{ -1, -1, -1 };
@@ -5882,7 +6851,8 @@ namespace Game
             // holders (record +0xC0). It has no class line: FUN_0064CC00 hides that window unless
             // the slot is a hero, and gives it the record's +0xA4 text - the Long Help Text
             // (FUN_006555C0 keeps column 26, Short Help, at +0x94 and column 27 at +0xA4) - as help.
-            // Move is "%i / %i", the army's movement left and its day's movement, in hundreds.
+            // Move is "%i / %i" in hundreds (K3d, FUN_0064CC00 as the army window's FUN_0053EEB0): the shown member's own land movement
+            // left and its own day (FUN_006426C0 x its +0x70 / x its own, + 0.5 rounded down); at sea the army's pool and day.
             // The Damage box adds FUN_00725860 to both ends: for a hero, its artifacts' damage
             // bonus (a t_artifact visitor over the equipped slots); a creature gets 0. ❓ Not yet:
             // artifacts are carried but not equipped, so it is 0 here too.
@@ -5895,7 +6865,7 @@ namespace Game
                 const int32_t level = heroShown != nullptr ? levelOfExperience( heroShown->experience ) : 1;
                 name = heroDisplayName( shownHero, map.gameSeed );
                 classLine = "Level " + std::to_string( level )
-                            + ( shownHero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[shownHero.mainClass] : std::string() );
+                            + classLabel( shownHero.heroClass, shownHero.mainClass );
                 health = std::to_string( ( 100 * ( ( 100 * level - 100 ) / 10 + 100 ) ) / 100 );
                 damage = std::to_string( 16 + ( 16 * level - 16 ) / 10 ) + "-" + std::to_string( 24 + ( 24 * level - 24 ) / 10 );
                 Kingdom::HeroState shownState = heroShown != nullptr ? *heroShown : Kingdom::HeroState{};
@@ -5935,7 +6905,10 @@ namespace Game
             write( "creature_health", health, engine4heroes::FontSize::SMALL, 2 );
             write( "creature_damage", damage, engine4heroes::FontSize::SMALL, 2 );
             if ( !emptyArmy )
-                write( "creature_move", std::to_string( movement / 100 ) + " / " + std::to_string( dailyLandMovement / 100 ), engine4heroes::FontSize::SMALL, 2 );
+                write( "creature_move",
+                       std::to_string( ( hero == nullptr || hero->aboard() || slot.empty() ? movement : hero->memberLeftLand( slot ) ) / 100 ) + " / "
+                           + std::to_string( ( hero == nullptr ? dailyLandMovement : hero->aboard() || slot.empty() ? hero->dailyMovement() : hero->memberDayLand( slot ) ) / 100 ),
+                       engine4heroes::FontSize::SMALL, 2 );
             write( "creature_mana", mana, engine4heroes::FontSize::SMALL, 2 );
             // Morale and luck: the slot's bonuses from map objects (ArmySlot::bonuses). ❓ Not yet:
             // the rest of what sets them (the army's alignments, skills, artifacts).
@@ -6974,8 +7947,22 @@ namespace Game
         // - most of them do, the game rolls it at start - falls back to the coloured marker.
         // A played heroless army walks as its leading creature (the adventure map's own creature
         // actor, as ObjectRenderer::addArmies draws a stack without a hero).
+        // A hero that fell (its army won, C12b) lies as a tombstone in its army: the army walks as its leading creature (the imps, say), as a
+        // heroless army does.
+        int32_t fallenLeader = -1;
+        if ( heroPlayed && heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].dead ) {
+            std::vector<std::pair<uint16_t, uint16_t>> creatures;
+            std::vector<uint8_t> slots;
+            for ( size_t i = 0; i < army.size(); ++i )
+                if ( !army[i].hero && army[i].creature >= 0 && army[i].count > 0 ) {
+                    creatures.emplace_back( static_cast<uint16_t>( army[i].creature ), static_cast<uint16_t>( army[i].count ) );
+                    slots.push_back( static_cast<uint8_t>( i ) );
+                }
+            fallenLeader = AdvActor::leaderCreature( creatures, slots );
+        }
         const std::string landActor = idle ? std::string() : playingArmy ? AdvActor::creatureResource( armyLeader )
-                                                  : AdvActor::heroResource( startingHero.mainClass, startingHero.gender, startingHero.portrait );
+                                      : fallenLeader >= 0 ? AdvActor::creatureResource( fallenLeader )
+                                                          : AdvActor::heroResource( startingHero.mainClass, startingHero.gender, startingHero.portrait );
         // On a ship (ADVENTURE_MAP.md 58) the army is drawn as the ship, in its faction's art. A hero
         // the map saves aboard (a ship at its start tile with the hero on board) starts that way: the
         // ship becomes the hero's, and is no longer a separate object on the map.
@@ -7218,7 +8205,7 @@ namespace Game
                 spent += stepCost( map, heroLevel, previous, path[i] );
                 // Red exactly where the walk stops (outOfMovement): the first step past what is
                 // left, except a first step from a full day's movement, which is always taken.
-                const bool beyondToday = stopped || ( spent > available && !( i == 0 && available >= dailyLandMovement ) );
+                const bool beyondToday = stopped || ( spent > available && !( i == 0 && available >= ( heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].dailyMovement() : dailyLandMovement ) ) );
                 stopped = beyondToday || ( penalty && changesElement( previous, path[i] ) );
                 const AdvObject::Model * model = nullptr;
                 if ( i + 1 == path.size() ) {
@@ -7548,6 +8535,31 @@ namespace Game
         // (0x1C) for a treasure chest. The music is held while the dialog is open.
         int visitDialogSound = AudioId::NONE;
         std::minstd_rand pickUpSoundRandom( static_cast<uint32_t>( std::chrono::steady_clock::now().time_since_epoch().count() ) );
+        // K1b: a hero (map.heroes index, its record) learns a skill as FUN_00730A30 does (learnSkill: the spells it gives; shown, the class
+        // and the player's messages after it). False when nothing was learned.
+        const auto learnFor = [&]( const size_t heroIndex, Kingdom::HeroState & state, const int32_t skill, const int32_t mastery, const bool shown ) {
+            if ( heroIndex >= map.heroes.size() )
+                return false;
+            H4Map::Hero & learner = map.heroes[heroIndex];
+            if ( !state.skillsSet ) {
+                state.skills = startingSkills( learner );
+                state.skillsSet = true;
+            }
+            const int32_t heroClass = learner.heroClass >= 0 ? learner.heroClass : learner.mainClass < 11 ? learner.mainClass : -1;
+            int32_t newClass = heroClass;
+            const auto given = learnSkill( state.skills, state.spells, newClass, skill, mastery, skillSeedOf( map, kingdom ), shown );
+            if ( !given )
+                return false;
+            learner.heroClass = newClass;
+            terrainDiscount = armyTerrainDiscount(); // K3: a new Pathfinding mastery counts at once
+            const int32_t level = state.level > 0 ? state.level : levelOfExperience( std::max( state.experience, experienceForLevel( learner.startLevel ) ) );
+            if ( shown )
+                showLearningMessages( learner, map.gameSeed, level, skill, mastery, newClass != heroClass, *given );
+            else
+                for ( const int32_t spell : *given )
+                    std::cout << "Learned " << Game::Spells::info( spell ).name << " from " << skillDisplayName( skill, mastery ) << std::endl;
+            return true;
+        };
         // After a visit changed the map (an object claimed, built or taken away): the scene, the
         // materials panel and what can be heard.
         const auto refreshAfterVisit = [&]() {
@@ -7607,13 +8619,26 @@ namespace Game
         const auto combatHero = [&]( const int32_t heroIndex, const std::vector<std::pair<int32_t, int32_t>> & skills ) {
             Game::CombatArmy::Stack stack;
             stack.hero = true;
-            stack.ranged = true;
+            stack.count = 1; // C11a: a hero fights as a stack of one (FUN_00467ED0)
             stack.movement = 2400; // FUN_0072A260
             stack.speed = 6; // FUN_0072A270, + the hero's bonus
             if ( heroIndex >= 0 && static_cast<size_t>( heroIndex ) < map.heroes.size() ) {
                 const H4Map::Hero & hero = map.heroes[static_cast<size_t>( heroIndex )];
                 const bool archer = std::any_of( skills.begin(), skills.end(), []( const auto & skill ) { return skill.first == 13; } );
                 stack.figure = AdvActor::heroCombatResource( hero.mainClass, hero.gender, hero.portrait, archer );
+                // C11c: who it is, for the panel and the dialog.
+                {
+                    const std::string keyword = heroKeyword( hero, map.gameSeed );
+                    stack.heroName = heroDisplayName( hero, map.gameSeed );
+                    stack.heroClass = heroClassName( hero.heroClass >= 0 ? hero.heroClass : hero.mainClass < 11 ? hero.mainClass : -1 );
+                    stack.portrait52 = std::make_shared<const engine4heroes::Sprite>( heroPortrait52( keyword, 52 ) );
+                    stack.portrait82 = std::make_shared<const engine4heroes::Sprite>( heroPortrait52( keyword, 82 ) );
+                    for ( const auto & [skill, mastery] : skills ) {
+                        if ( stack.skillIcons.size() >= 5 )
+                            break;
+                        stack.skillIcons.push_back( std::make_shared<const engine4heroes::Sprite>( skillIconSprite( skill, mastery, 52 ) ) );
+                    }
+                }
                 // C8b: its level and Charm / Diplomacy, for the surrender cost (COMBAT.md 15a).
                 const Kingdom::HeroState * state = heroStateOf( heroIndex );
                 stack.level = levelOfExperience( std::max( state != nullptr ? state->experience : 0, experienceForLevel( hero.startLevel ) ) );
@@ -7622,6 +8647,42 @@ namespace Game
                         stack.charm = mastery;
                     else if ( skill == 20 )
                         stack.diplomacy = mastery;
+                    else if ( skill == 12 )
+                        stack.melee = mastery;
+                    else if ( skill == 13 )
+                        stack.archery = mastery;
+                    else if ( skill == 1 )
+                        stack.toughness = mastery;
+                    else if ( skill == 14 )
+                        stack.resistance = mastery;
+                    else if ( skill == 0 )
+                        stack.tactics = mastery;
+                    else if ( skill == 9 )
+                        stack.offense = mastery;
+                    else if ( skill == 10 )
+                        stack.defense = mastery;
+                    else if ( skill == 11 )
+                        stack.leadership = mastery;
+                }
+                // C11a: the map's bonuses (a hero without a played state has the map record's), Archery to shoot, the speed bonus.
+                stack.damageBonus = state != nullptr ? state->damage : hero.attackBonus;
+                stack.defenseBonus = state != nullptr ? state->defense : hero.defenseBonus;
+                stack.speed = std::max( 1, 6 + ( state != nullptr ? state->speed : hero.speedBonus ) );
+                stack.ranged = stack.archery >= 0;
+                if ( state != nullptr ) {
+                    stack.maxSpellPoints = state->maxSpellPoints();
+                    stack.spellPoints = std::min( state->currentSpellPoints(), stack.maxSpellPoints );
+                    // S1: the combat spells it knows, each with its power for the hero (FUN_00865200: its level, the school's power skill and Sorcery).
+                    for ( const int32_t spell : state->spells ) {
+                        const Game::Spells::Info & info = Game::Spells::info( spell );
+                        if ( info.level <= 0 || !info.combat )
+                            continue;
+                        const int32_t percent = Game::Spells::powerPercent( spell, masteryOf( state->skills, Game::Spells::powerSkill( info.school ) ), masteryOf( state->skills, 32 ) );
+                        stack.spells.emplace_back( spell, Game::Spells::power( spell, std::max( stack.level, 1 ), percent ) );
+                    }
+                }
+                else {
+                    stack.maxSpellPoints = stack.spellPoints = 10; // 🟡 a hero without a played state: the base 10 (its skills are not read)
                 }
             }
             return stack;
@@ -7660,18 +8721,309 @@ namespace Game
                     side.creatures.emplace_back( slot.creature, slot.count );
                     side.slots[i] = combatCreature( slot.creature, slot.count );
                 }
+                side.slots[i].wounds = slot.wounds;
+                side.slots[i].effects = slot.spellEffects;
                 // C9: the slot's bonuses from map objects (FUN_006518D0 morale, FUN_006517E0 luck).
                 side.slots[i].morale = slot.bonusTotal( 1 );
                 side.slots[i].luck = slot.bonusTotal( 0 );
             }
             return side;
         };
+        // U2 (ADVENTURE_MAP.md §59b): the spell-target dialog over some members of the played army - each in its army ring at full size
+        // (army_frame, army_frame_highlight for the selected entry, the portrait marker inside; not the 92% the adventure panel uses), its name and
+        // its health line (current_health.misc). Returns the picked member's slot, or -1 when cancelled.
+        const auto chooseArmyMember = [&]( const int32_t spell, const std::vector<size_t> & members, const bool manaLine = false ) -> int32_t {
+            struct FullRings
+            {
+                engine4heroes::Sprite frame;
+                engine4heroes::Sprite highlight;
+                engine4heroes::Rect portrait{ 19, 11, 52, 52 };
+            };
+            static const FullRings fullRings = []() {
+                FullRings art;
+                std::vector<std::string> names;
+                const std::vector<engine4heroes::Sprite> images = loadLayers( "layers.adventure.army_rings.h4d", &names );
+                for ( size_t i = 0; i < images.size() && i < names.size(); ++i ) {
+                    std::string name = names[i];
+                    std::transform( name.begin(), name.end(), name.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    if ( name == "army_frame" )
+                        art.frame = images[i];
+                    else if ( name == "army_frame_highlight" )
+                        art.highlight = images[i];
+                    else if ( name == "portrait" )
+                        art.portrait = { images[i].x(), images[i].y(), images[i].width(), images[i].height() };
+                }
+                return art;
+            }();
+            std::vector<Game::SpellTarget> targets;
+            for ( const size_t member : members ) {
+                const ArmySlotInfo & slot = army[member];
+                Game::SpellTarget target;
+                int32_t total = 1;
+                if ( slot.hero ) {
+                    const int32_t index = slotHero( slot );
+                    const Kingdom::HeroState * state = heroStateOf( index );
+                    const int32_t level = state != nullptr && index >= 0 && static_cast<size_t>( index ) < map.heroes.size()
+                                              ? levelOfExperience( std::max( state->experience, experienceForLevel( map.heroes[static_cast<size_t>( index )].startLevel ) ) )
+                                              : 1;
+                    total = 100 * ( ( std::max( level, 1 ) * 100 - 100 ) / 10 + 100 ) / 100;
+                    target.name
+                        = index >= 0 && static_cast<size_t>( index ) < map.heroes.size() ? heroDisplayName( map.heroes[static_cast<size_t>( index )], map.gameSeed ) : std::string( "Hero" );
+                    target.portrait = slotHeroPortrait( slot );
+                }
+                else {
+                    if ( const Game::Town::CreatureInfo * creature = Game::Town::creatureInfoById( slot.creature ); creature != nullptr )
+                        total = std::max( creature->hitPoints, 1 );
+                    target.name = creatureName( slot.creature, slot.count != 1 );
+                    if ( !target.name.empty() )
+                        target.name[0] = static_cast<char>( std::toupper( static_cast<unsigned char>( target.name[0] ) ) );
+                    target.portrait = creatureIcon( slot.creature );
+                }
+                if ( !fullRings.frame.empty() ) {
+                    target.ring = &fullRings.frame;
+                    target.ringHighlight = fullRings.highlight.empty() ? nullptr : &fullRings.highlight;
+                    target.portraitInRing = { fullRings.portrait.x - fullRings.frame.x(), fullRings.portrait.y - fullRings.frame.y() };
+                }
+                target.health = fillText( Game::Town::stringsText( "current_health.misc" ),
+                                          { { "current_hits", std::to_string( std::max( 0, total - slot.wounds ) ) }, { "total_hits", std::to_string( total ) } } );
+                // Mana's variant (vtable 0x00979F5C, FUN_0066ADF0): the hero's spell points instead.
+                if ( manaLine && slot.hero )
+                    if ( const Kingdom::HeroState * state = heroStateOf( slotHero( slot ) ) )
+                        target.health = fillText( Game::Town::stringsText( "current_spell_points.misc" ),
+                                                  { { "spell_points", std::to_string( state->currentSpellPoints() ) }, { "maximum_spell_points", std::to_string( state->maxSpellPoints() ) } } );
+                targets.push_back( std::move( target ) );
+            }
+            const int32_t answer
+                = Game::showSpellTargetDialog( fillText( Game::Town::stringsText( "cast_spell.misc" ), { { "spell_name", Game::Spells::info( spell ).name } } ), targets );
+            return answer < 0 || static_cast<size_t>( answer ) >= members.size() ? -1 : static_cast<int32_t>( members[static_cast<size_t>( answer )] );
+        };
+        // A1 (ADVENTURE_MAP.md §59a): the adventure heals on the played army. The targets are the heroes alive with wounds (deliberate, user
+        // 2026-10-15: heroes only, the creature stacks keep their wounds); the healing is the spell's power for the caster (Regeneration, and a power
+        // at or over the wounds, heals them all). A single-target spell heals one - with several wounded the spell-target dialog asks which when
+        // `ask` - Divine Intervention and Mass Healing all of them. Returns 0 for no target, 1 healed, 2 the dialog was cancelled.
+        const auto healArmy = [&]( const int32_t spell, const int32_t casterLevel, const Kingdom::HeroState & caster, const bool ask ) {
+            const Game::Spells::Info & info = Game::Spells::info( spell );
+            const int32_t power = Game::Spells::power( spell, casterLevel,
+                                                       Game::Spells::powerPercent( spell, masteryOf( caster.skills, Game::Spells::powerSkill( info.school ) ), masteryOf( caster.skills, 32 ) ) );
+            std::vector<size_t> wounded;
+            for ( size_t member = 0; member < army.size(); ++member ) {
+                const ArmySlotInfo & slot = army[member];
+                if ( !slot.hero || slot.wounds <= 0 )
+                    continue;
+                const Kingdom::HeroState * state = heroStateOf( slotHero( slot ) );
+                if ( state != nullptr && state->dead )
+                    continue;
+                wounded.push_back( member );
+            }
+            if ( wounded.empty() )
+                return 0;
+            if ( spell != 0x1E && spell != 0x58 ) {
+                size_t picked = wounded.front();
+                if ( ask && ( wounded.size() > 1 || std::getenv( "H4_TEST_TARGET_SHOT" ) != nullptr ) ) {
+                    const int32_t answer = chooseArmyMember( spell, wounded );
+                    if ( answer < 0 )
+                        return 2;
+                    picked = static_cast<size_t>( answer );
+                }
+                wounded = { picked };
+            }
+            for ( const size_t member : wounded ) {
+                int32_t & wounds = army[member].wounds;
+                wounds = ( spell == 0x83 || power >= wounds ) ? 0 : wounds - power;
+            }
+            return 1;
+        };
+        // A2 (ADVENTURE_MAP.md §59c, FUN_00507E00): the potion-like boosts cast from the book - Freezing Attack 0x31, Health 0x39, Luck 0x46,
+        // Morale 0x67, Immortality 0x74, Speed 0x92, Strength 0x99 - put an effect on one member of the army until its next battle. The effect is
+        // FUN_00865580(spell): the spell's own id but Luck -> Fortune 0x30, Morale -> Mirth 0x94, Immortality -> Guardian Angel 0x35. The targets are
+        // the members alive without it (creature stacks too); none: no_spell_targets; several: the spell-target dialog. Returns as healArmy.
+        const auto boostEffect = []( const int32_t spell ) { return spell == 0x46 ? 0x30 : spell == 0x67 ? 0x94 : spell == 0x74 ? 0x35 : spell; };
+        const auto boostArmy = [&]( const int32_t spell, const bool ask ) {
+            const int32_t effect = boostEffect( spell );
+            std::vector<size_t> members;
+            for ( size_t member = 0; member < army.size(); ++member ) {
+                const ArmySlotInfo & slot = army[member];
+                if ( slot.empty() || std::find( slot.spellEffects.begin(), slot.spellEffects.end(), effect ) != slot.spellEffects.end() )
+                    continue;
+                if ( slot.hero ) {
+                    const Kingdom::HeroState * state = heroStateOf( slotHero( slot ) );
+                    if ( state != nullptr && state->dead )
+                        continue;
+                }
+                members.push_back( member );
+            }
+            if ( members.empty() )
+                return 0;
+            size_t picked = members.front();
+            if ( ask && ( members.size() > 1 || std::getenv( "H4_TEST_TARGET_SHOT" ) != nullptr ) ) {
+                const int32_t answer = chooseArmyMember( spell, members );
+                if ( answer < 0 )
+                    return 2;
+                picked = static_cast<size_t>( answer );
+            }
+            army[picked].spellEffects.push_back( effect );
+            return 1;
+        };
+        // A6 (ADVENTURE_MAP.md §59g), Mana (FUN_00506EE0): the targets are the army's living heroes; none: no_spell_targets; several: the spell-target
+        // dialog with each one's spell points (current_spell_points.misc). The picked hero gains the spell's power at level 0 and 100% (25) over its
+        // current points, no cap; the caster then pays the cost. Returns as healArmy.
+        const auto manaArmy = [&]( const bool ask ) {
+            std::vector<size_t> heroes;
+            for ( size_t member = 0; member < army.size(); ++member ) {
+                const ArmySlotInfo & slot = army[member];
+                if ( !slot.hero )
+                    continue;
+                const Kingdom::HeroState * state = heroStateOf( slotHero( slot ) );
+                if ( state != nullptr && !state->dead )
+                    heroes.push_back( member );
+            }
+            if ( heroes.empty() )
+                return 0;
+            size_t picked = heroes.front();
+            if ( ask && ( heroes.size() > 1 || std::getenv( "H4_TEST_TARGET_SHOT" ) != nullptr ) ) {
+                const int32_t answer = chooseArmyMember( 0x4C, heroes, true );
+                if ( answer < 0 )
+                    return 2;
+                picked = static_cast<size_t>( answer );
+            }
+            Kingdom::HeroState * target = heroStateOf( slotHero( army[picked] ) );
+            if ( target == nullptr )
+                return 0;
+            target->spellPointsLeft = target->currentSpellPoints() + Game::Spells::power( 0x4C, 0, 100 );
+            return 1;
+        };
+        // A3 (ADVENTURE_MAP.md §59d): Mire. FUN_00508300 puts the map into a target mode (vtable 0x00979DFC): a click on an army casts it
+        // (FUN_00505C20) when FUN_00505F40 allows it - another team's army (or a neutral one) on the caster's level within 15 tiles (sqrt(dx² + dy²)
+        // <= the double at 0x00979E18) with a member that has no Mire and resists it less than 100%. Each such member rolls rand() % 100 against its
+        // magic resistance (vtable +0x6C(.., 0x65)): resisted, or Mire (0x65) until its next turn; then the cost. The members: the hero (if any) and
+        // the creature stacks of its army record. 🟡 The engine keeps it per army (`Kingdom::mired`, cleared by the new day) and no army of
+        // another player moves on the map yet; heroes resist nothing (their artifacts and skills are C11).
+        const auto mireMembers = [&]( const EnemyArmy & enemy ) {
+            std::vector<std::pair<bool, int32_t>> members; // (hero, creature)
+            const H4Map::ArmyStack * record = enemy.army ? &map.armies[*enemy.army] : nullptr;
+            if ( enemy.hero ) {
+                members.emplace_back( true, -1 );
+                const H4Map::Hero & hero = map.heroes[*enemy.hero];
+                for ( const H4Map::ArmyStack & stack : map.armies )
+                    if ( stack.hasHero && stack.level == hero.level && stack.row == hero.row && stack.col == hero.col )
+                        record = &stack;
+            }
+            if ( record != nullptr )
+                for ( const auto & [creature, count] : record->creatures )
+                    if ( count > 0 )
+                        members.emplace_back( false, creature );
+            return members;
+        };
+        const auto mireResistance = [&]( const std::pair<bool, int32_t> & member ) {
+            if ( member.first )
+                return 0;
+            CombatArmies::Figure figure;
+            figure.stack = combatCreature( member.second, 1 );
+            return CombatEffects::magicResistance( figure, 0x65 );
+        };
+        const auto mireKey = []( const EnemyArmy & enemy ) {
+            return enemy.hero ? std::pair<int32_t, size_t>{ 0, *enemy.hero } : std::pair<int32_t, size_t>{ 1, enemy.army.value_or( 0 ) };
+        };
+        const auto mireTarget = [&]( const TileCoord & tile ) -> std::optional<EnemyArmy> {
+            const auto found = enemyAt.find( tile );
+            if ( found == enemyAt.end() || viewLevel != heroLevel )
+                return std::nullopt;
+            const double dr = tile.row - heroRow, dc = tile.col - heroCol;
+            if ( std::sqrt( dr * dr + dc * dc ) > 15.0 || kingdom.mired.count( mireKey( found->second ) ) != 0 )
+                return std::nullopt;
+            for ( const auto & member : mireMembers( found->second ) )
+                if ( mireResistance( member ) < 100 )
+                    return found->second;
+            return std::nullopt;
+        };
+        // Casts Mire on the army at `tile` (a valid target): returns how many members it took hold on.
+        const auto castMire = [&]( const TileCoord & tile ) {
+            const std::optional<EnemyArmy> enemy = mireTarget( tile );
+            if ( !enemy )
+                return -1;
+            static uint32_t lcg = map.gameSeed ^ 0x5EEDu;
+            int32_t mired = 0, resisted = 0;
+            for ( const auto & member : mireMembers( *enemy ) ) {
+                lcg = lcg * 0x343FDu + 0x269EC3u;
+                if ( static_cast<int32_t>( ( lcg >> 16 ) & 0x7FFFu ) % 100 < mireResistance( member ) )
+                    ++resisted;
+                else
+                    ++mired;
+            }
+            if ( mired > 0 )
+                kingdom.mired.insert( mireKey( *enemy ) );
+            std::cout << "Mire on the army at " << tile.row << "," << tile.col << ": " << mired << " members mired, " << resisted << " resisted" << std::endl;
+            return mired;
+        };
+        const auto summonShip = [&]( const Kingdom::HeroState & caster ) -> const char * {
+            // A4, Summon Ship (FUN_00507910; ADVENTURE_MAP.md §59e): the caster's own empty ship nearest by level difference, then
+            // by dx² + dy² (FUN_005057A0) - none: no_boats_available - comes to a free spot of water by the army (FUN_004F9EA0)
+            // - none: not_adjacent_to_water. 🟡 The engine looks at the eight tiles round the army (the original's search,
+            // FUN_004F9F40 -> FUN_004F9BE0, is not followed); an army aboard a ship is refused.
+            H4Map::Ship * ship = nullptr;
+            int64_t best = 0;
+            for ( H4Map::Ship & candidate : map.ships ) {
+                if ( candidate.player != heroPlayer || candidate.heroOnBoard )
+                    continue;
+                const int64_t levels = std::abs( candidate.level - heroLevel );
+                const int64_t dr = candidate.row - heroRow, dc = candidate.col - heroCol;
+                const int64_t score = levels * 1000000000LL + dr * dr + dc * dc;
+                if ( ship == nullptr || score < best ) {
+                    ship = &candidate;
+                    best = score;
+                }
+            }
+            std::optional<TileCoord> spot;
+            if ( ship != nullptr && !caster.aboard() )
+                for ( int32_t dRow = -1; dRow <= 1 && !spot; ++dRow )
+                    for ( int32_t dCol = -1; dCol <= 1 && !spot; ++dCol ) {
+                        const TileCoord tile{ heroRow + dRow, heroCol + dCol };
+                        if ( ( dRow == 0 && dCol == 0 ) || tile.row < 0 || tile.col < 0 || tile.row >= map.dimension || tile.col >= map.dimension )
+                            continue;
+                        if ( !seaWater( map, heroLevel, tile.row, tile.col ) )
+                            continue;
+                        const bool taken = std::any_of( map.ships.begin(), map.ships.end(),
+                                                        [&]( const H4Map::Ship & other ) { return other.level == heroLevel && other.row == tile.row && other.col == tile.col; } )
+                                           || std::any_of( map.heroes.begin(), map.heroes.end(),
+                                                           [&]( const H4Map::Hero & other ) { return other.level == heroLevel && other.row == tile.row && other.col == tile.col; } )
+                                           || std::any_of( map.armies.begin(), map.armies.end(), [&]( const H4Map::ArmyStack & other ) {
+                                                  return other.level == heroLevel && other.row == tile.row && other.col == tile.col && !other.creatures.empty();
+                                              } );
+                        if ( !taken )
+                            spot = tile;
+                    }
+            if ( ship == nullptr )
+                return "no_boats_available.misc";
+            else if ( !spot )
+                return "not_adjacent_to_water.misc";
+            else {
+                if ( ship->level == viewLevel ) {
+                    boardableShips.erase( TileCoord{ ship->row, ship->col } );
+                    occupied.erase( TileCoord{ ship->row, ship->col } );
+                }
+                std::cout << "Summon Ship: the ship at " << ship->row << "," << ship->col << " (level " << ship->level << ") comes to " << spot->row << ","
+                          << spot->col << std::endl;
+                ship->row = spot->row;
+                ship->col = spot->col;
+                ship->level = heroLevel;
+                if ( heroLevel == viewLevel ) {
+                    boardableShips.insert( *spot );
+                    occupied.insert( *spot );
+                }
+                baseScene = ObjectRenderer::prepare( map, viewLevel );
+                addSceneArmies( baseScene );
+                return static_cast<const char *>( nullptr );
+            }
+            return "no_boats_available.misc";
+        };
         // C9, FUN_00572F90 -> FUN_00652170: a battle ends the "until the next battle" bonuses of every member of both
         // armies (COMBAT.md 17a). 🟡 Here whenever the battle screen is left, as the battle's end comes with C12; the map's
         // armies keep none.
         const auto clearBattleBonuses = [&]() {
-            for ( ArmySlotInfo & slot : army )
+            for ( ArmySlotInfo & slot : army ) {
                 slot.bonuses.clear();
+                slot.spellEffects.clear();
+            }
         };
         // An army of the map (wandering creatures, another player's hero and escort), slots as the file keeps them.
         const auto mapCombatArmy = [&]( Game::CombatArmy & side, const H4Map::ArmyStack * record, const int32_t heroIndex ) {
@@ -8160,10 +9512,15 @@ namespace Game
             Kingdom::HeroState & hero = kingdom.heroes[heroPlayer];
             hero.started = true;
             hero.experience = std::max( hero.experience, experienceForLevel( startingHero.startLevel ) );
+            hero.level = levelOfExperience( hero.experience );
+            hero.combatOfferLevel = startingHero.combatOfferLevel;
             hero.damage += startingHero.attackBonus;
             hero.defense += startingHero.defenseBonus;
             hero.speed += startingHero.speedBonus;
             hero.spellPoints += startingHero.spellPointsBonus;
+            // H1: the spells the map gives it.
+            for ( const int32_t spell : startingSpells( startingHero ) )
+                hero.spells.insert( spell );
         }
         if ( heroPlayer < kingdom.heroes.size() && !playingArmy && !kingdom.heroes[heroPlayer].skillsSet ) {
             kingdom.heroes[heroPlayer].skills = startingSkills( startingHero );
@@ -8171,7 +9528,32 @@ namespace Game
         }
         if ( startedAboard )
             kingdom.heroes[heroPlayer].movement = kingdom.heroes[heroPlayer].dailySea();
+        // K3 headless: H4_TEST_SKILL=<skill>,<mastery> gives the played hero that skill when the screen opens (its day's land movement
+        // worked out again).
+        if ( const char * given = std::getenv( "H4_TEST_SKILL" ); given != nullptr && heroPlayer < kingdom.heroes.size() && !playingArmy ) {
+            int32_t skill = -1, mastery = -1;
+            std::sscanf( given, "%d,%d", &skill, &mastery );
+            if ( skill >= 0 && skill < 36 && mastery >= 0 && mastery <= 4 ) {
+                setSkillMastery( kingdom.heroes[heroPlayer].skills, skill, mastery );
+                if ( !kingdom.heroes[heroPlayer].aboard() )
+                    kingdom.heroes[heroPlayer].movement = kingdom.heroes[heroPlayer].dailyLand();
+                std::cout << "Test skill: " << skillDisplayName( skill, mastery ) << ", movement " << kingdom.heroes[heroPlayer].movement << std::endl;
+            }
+        }
         easedTerrainMask = !playingArmy && heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].terrainEaseMask() : 0;
+        terrainDiscount = armyTerrainDiscount(); // K3
+        // K3 headless: with H4_TEST_SKILL, a straight step (no roads) onto the map's first rough, swamp, snow and sand tile, priced.
+        if ( std::getenv( "H4_TEST_SKILL" ) != nullptr && !map.levels.empty() ) {
+            const H4Map::TileGrid & grid = map.levels[0];
+            for ( const int32_t terrain : { 2, 3, 5, 6 } )
+                for ( int32_t r = 1, found = 0; r < grid.size() && !found; ++r )
+                    for ( int32_t c = 0; c < grid.size() && !found; ++c )
+                        if ( ( grid.at( r, c ).terrainCode & 0x1F ) == terrain && ( grid.at( r, c ).roadCode & 3 ) == 0 ) {
+                            found = 1;
+                            std::cout << "Test skill: a step onto terrain " << terrain << " costs " << stepCost( map, 0, TileCoord{ r - 1, c }, TileCoord{ r, c } )
+                                      << " (discount " << terrainDiscount << ")" << std::endl;
+                        }
+        }
         // The hero boosters (ADVENTURE_MAP.md 45): Learning Stone, Arena, Training Grounds, Mercenary
         // Camp, Dream Teacher, the magic gems and the Tree of Knowledge. False for any other object.
         const auto visitHeroBooster = [&]( const size_t visitableIndex ) -> bool {
@@ -8510,8 +9892,7 @@ namespace Game
                 const auto running = std::find_if( state.movementBonuses.begin(), state.movementBonuses.end(),
                                                    [&source]( const Kingdom::HeroState::TimedBonus & bonus ) { return bonus.source == source; } );
                 if ( running == state.movementBonuses.end() ) {
-                    state.movement += amount;
-                    state.movementBonuses.push_back( { amount, days, source } );
+                    state.addMovementBonus( { amount, days, source } ); // K3d: into every member's own and rest
                     changed = true;
                 }
                 else if ( days > running->days ) {
@@ -8556,8 +9937,7 @@ namespace Game
                 const auto running = std::find_if( state.movementBonuses.begin(), state.movementBonuses.end(),
                                                    [&boostSource]( const Kingdom::HeroState::TimedBonus & bonus ) { return bonus.source == boostSource; } );
                 if ( running == state.movementBonuses.end() ) {
-                    state.movement += 200;
-                    state.movementBonuses.push_back( { 200, 7, boostSource } );
+                    state.addMovementBonus( { 200, 7, boostSource } ); // K3d
                     changed = true;
                 }
                 else if ( running->days < 7 ) {
@@ -8565,6 +9945,7 @@ namespace Game
                     changed = true;
                 }
                 easedTerrainMask = !playingArmy ? state.terrainEaseMask() : 0;
+                terrainDiscount = armyTerrainDiscount(); // K3
                 const std::string text = heroText( adventureObjectText( "pathfinder", key, changed ? "initial" : "empty" ) );
                 std::cout << adventureObjectText( "pathfinder", key, "name" ) << where << ": " << text << std::endl;
                 const std::string title = adventureObjectText( "pathfinder", key, "name" );
@@ -9183,24 +10564,7 @@ namespace Game
             };
             // The rolled offer of a school (vtable +0x70, from its mask and the map's allowed skills
             // with FUN_0083CE40): `count` different skills of `category`, fixed for the game.
-            const auto offer = [&]( const uint64_t category, const size_t count ) {
-                if ( object.offeredSkills.empty() ) {
-                    const uint64_t mask = ( object.skillMask != 0 ? object.skillMask : category ) & category;
-                    std::vector<int32_t> pool;
-                    for ( int32_t skill = 0; skill < 36; ++skill )
-                        if ( ( mask >> skill & 1u ) != 0 )
-                            pool.push_back( skill );
-                    uint32_t seed = map.gameSeed ^ ( static_cast<uint32_t>( objectIndex ) * 0x9E3779B9u );
-                    while ( !pool.empty() && object.offeredSkills.size() < count ) {
-                        seed = seed * 0x343FDu + 0x269EC3u;
-                        const size_t pick = ( seed >> 16 & 0x7FFFu ) % pool.size();
-                        object.offeredSkills.push_back( pool[pick] );
-                        pool.erase( pool.begin() + static_cast<std::ptrdiff_t>( pick ) );
-                    }
-                    std::sort( object.offeredSkills.begin(), object.offeredSkills.end() );
-                }
-                return object.offeredSkills;
-            };
+            const auto offer = [&]( const uint64_t category, const size_t count ) { return schoolOffer( object, objectIndex, map.gameSeed, category, count ); };
             constexpr uint64_t mightPrimaries = 0x0Fu, magicPrimaries = 0x1F0u;
             constexpr uint64_t mightSecondaries = 0x1FFE00u, magicSecondaries = 0xFFFE00000ull;
 
@@ -9241,16 +10605,18 @@ namespace Game
                 const int32_t mastery = masteryOf( hero.skills, skill ) + 1;
                 const std::string text = fill( adventureObjectText( "teacher", minor, "Initial" ) );
                 std::cout << name << where << ": " << text << " (teaches " << skillDisplayName( skill, mastery ) << ")" << std::endl;
-                visitDialog = [&kingdom, &takeOffMap, &refreshAfterVisit, &visitables, &drawArmyInfo, name, text, skill, mastery, minor, player, visitableIndex, skillStat]() {
+                visitDialog = [&kingdom, &takeOffMap, &refreshAfterVisit, &visitables, &drawArmyInfo, &learnFor, name, text, skill, mastery, minor, player, visitableIndex,
+                               skillStat]() {
                     const std::vector<Game::TeacherOffer> offers{ { skillIconSprite( skill, mastery, 82 ), skillDisplayName( skill, mastery ) } };
                     if ( Game::showTeacherDialog( "altars", name, text, offers, "" ) < 0 )
                         return;
-                    setSkillMastery( kingdom.heroes[player].skills, skill, mastery );
                     takeOffMap( visitables[visitableIndex] );
                     refreshAfterVisit();
-                    drawArmyInfo( true );
                     std::cout << name << ": learned " << skillDisplayName( skill, mastery ) << std::endl;
+                    // FUN_0066E480: the learned_skill message, then the learning (FUN_00730DA0, shown).
                     Game::showAdventureStatMessage( name, adventureObjectText( "teacher", minor, "learned_skill" ), { skillStat( skill, mastery ) } );
+                    learnFor( kingdom.activeHero, kingdom.heroes[player], skill, mastery, true );
+                    drawArmyInfo( true );
                 };
                 return true;
             }
@@ -9298,7 +10664,7 @@ namespace Game
                     std::cout << skillDisplayName( course, 0 ) << ( course == courses.back() ? ")" : ", " );
                 std::cout << std::endl;
                 const std::string initial = text( "Initial" );
-                visitDialog = [&kingdom, &drawMaterials, &drawArmyInfo, name, initial, courses, player, objectIndex, fee, fill, minor, skillStat]() {
+                visitDialog = [&kingdom, &drawMaterials, &drawArmyInfo, &learnFor, name, initial, courses, player, objectIndex, fee, fill, minor, skillStat]() {
                     Kingdom::HeroState & student = kingdom.heroes[player];
                     // What a course means for the hero (the university_* texts) and what it would teach.
                     const auto status = [&]( const int32_t course, int32_t & teaches ) -> std::string {
@@ -9348,14 +10714,14 @@ namespace Game
                             continue;
                         }
                         const int32_t mastery = masteryOf( student.skills, teaches ) + 1;
-                        setSkillMastery( student.skills, teaches, mastery );
                         student.studied.insert( { objectIndex, courses[static_cast<size_t>( picked )] } );
                         kingdom.materials[player][0] -= fee;
                         drawMaterials( true );
-                        drawArmyInfo( true );
                         std::cout << name << ": learned " << skillDisplayName( teaches, mastery ) << std::endl;
                         Game::showAdventureStatMessage( name, fill( objectTextFor( "school", minor, "Paid" ), { { "%skill_name", skillDisplayName( teaches, mastery ) } } ),
                                                         { skillStat( teaches, mastery ) } );
+                        learnFor( kingdom.activeHero, student, teaches, mastery, true ); // FUN_007660A0 -> FUN_00730DA0
+                        drawArmyInfo( true );
                     }
                 };
                 return true;
@@ -9382,7 +10748,7 @@ namespace Game
                 }
                 const std::string initial = text( "Initial" );
                 std::cout << name << where << ": " << initial << std::endl;
-                visitDialog = [&kingdom, &drawMaterials, &drawArmyInfo, name, initial, courses, player, objectIndex, fee, text, minor, skillStat, fill]() {
+                visitDialog = [&kingdom, &drawMaterials, &drawArmyInfo, &learnFor, name, initial, courses, player, objectIndex, fee, text, minor, skillStat, fill]() {
                     Kingdom::HeroState & student = kingdom.heroes[player];
                     std::vector<Game::TeacherOffer> offers;
                     for ( const int32_t course : courses )
@@ -9400,14 +10766,14 @@ namespace Game
                         Game::showAdventureMessage( name, text( "denied" ), {} );
                         return;
                     }
-                    setSkillMastery( student.skills, course, 0 );
                     student.visited.insert( objectIndex );
                     kingdom.materials[player][0] -= fee;
                     drawMaterials( true );
-                    drawArmyInfo( true );
                     std::cout << name << ": learned " << skillDisplayName( course, 0 ) << std::endl;
                     Game::showAdventureStatMessage( name, fill( objectTextFor( "school", minor, "paid" ), { { "%skill_name", skillDisplayName( course, 0 ) } } ),
                                                     { skillStat( course, 0 ) } );
+                    learnFor( kingdom.activeHero, student, course, 0, true ); // FUN_006F20A0 -> FUN_00730DA0
+                    drawArmyInfo( true );
                 };
                 return true;
             }
@@ -9440,7 +10806,7 @@ namespace Game
                 const std::string initial = text( "Initial" );
                 std::cout << name << where << ": " << initial << " (" << raisable.size() << " skills can be raised)" << std::endl;
                 const uint32_t roll = map.gameSeed ^ static_cast<uint32_t>( objectIndex * 2654435761u ) ^ static_cast<uint32_t>( kingdom.day );
-                visitDialog = [&kingdom, &drawMaterials, &drawArmyInfo, name, initial, raisable, player, objectIndex, fee, text, skillStat, roll]() {
+                visitDialog = [&kingdom, &drawMaterials, &drawArmyInfo, &learnFor, name, initial, raisable, player, objectIndex, fee, text, skillStat, roll]() {
                     if ( Game::showTeacherDialog( "war_institute", name, initial, {}, std::to_string( fee ) ) < 0 )
                         return;
                     if ( kingdom.materials[player][0] < fee ) {
@@ -9450,13 +10816,13 @@ namespace Game
                     Kingdom::HeroState & student = kingdom.heroes[player];
                     const int32_t skill = raisable[roll % raisable.size()];
                     const int32_t mastery = masteryOf( student.skills, skill ) + 1;
-                    setSkillMastery( student.skills, skill, mastery );
                     student.visited.insert( objectIndex );
                     kingdom.materials[player][0] -= fee;
                     drawMaterials( true );
-                    drawArmyInfo( true );
                     std::cout << name << ": raised " << skillDisplayName( skill, mastery ) << std::endl;
                     Game::showAdventureStatMessage( name, text( "accept" ), { skillStat( skill, mastery ) } );
+                    learnFor( kingdom.activeHero, student, skill, mastery, true ); // FUN_008C9FD0 -> FUN_00730DA0
+                    drawArmyInfo( true );
                 };
                 return true;
             }
@@ -9485,11 +10851,12 @@ namespace Game
             }
             const std::string initial = fill( objectTextFor( "school", minor, "Initial" ), skillToken );
             std::cout << name << where << ": " << initial << " (" << skillDisplayName( skill, 0 ) << ")" << std::endl;
-            visitDialog = [&kingdom, &drawArmyInfo, name, initial, skill, player, minor, fill, skillToken, skillStat]() {
+            visitDialog = [&kingdom, &drawArmyInfo, &learnFor, name, initial, skill, player, minor, fill, skillToken, skillStat]() {
                 const std::vector<Game::TeacherOffer> offers{ { skillIconSprite( skill, 0, 82 ), skillDisplayName( skill, 0 ) } };
                 if ( Game::showTeacherDialog( "beastmaster", name, initial, offers, "" ) < 0 )
                     return;
-                setSkillMastery( kingdom.heroes[player].skills, skill, 0 );
+                // FUN_0058AE80 learns through FUN_00730D80 - not shown: the spells it gives, but no class change and no message of it.
+                learnFor( kingdom.activeHero, kingdom.heroes[player], skill, 0, false );
                 drawArmyInfo( true );
                 std::cout << name << ": learned " << skillDisplayName( skill, 0 ) << std::endl;
                 Game::showAdventureStatMessage( name, fill( objectTextFor( "school", minor, "accept" ), skillToken ), { skillStat( skill, 0 ) } );
@@ -9550,6 +10917,9 @@ namespace Game
                 visitDialog = [title, text]() { Game::showAdventureMessage( title, text, {} ); };
                 return true;
             }
+            // K1b: set up as a map hero is (FUN_007315D0: its level, its class skills and their spells, a set level's level-ups, its class).
+            // 🟡 That a prisoner goes through the same setup is assumed.
+            settleHeroClassAndLevel( freed, map.allowedSkills, skillSeedOf( map, kingdom ) ^ static_cast<uint32_t>( map.heroes.size() * 0x9E3779B9u ) );
             // The hero rides with the army, off the map like a garrison's (level -1).
             freed.level = -1;
             freed.row = 0;
@@ -9561,11 +10931,15 @@ namespace Game
             Kingdom::HeroState & state = kingdom.parked[index];
             state.started = true;
             state.experience = experienceForLevel( std::max<int32_t>( 1, freed.startLevel ) );
+            state.level = levelOfExperience( state.experience );
+            state.combatOfferLevel = freed.combatOfferLevel;
             state.damage += freed.attackBonus;
             state.defense += freed.defenseBonus;
             state.speed += freed.speedBonus;
             state.spellPoints += freed.spellPointsBonus;
             state.skills = startingSkills( freed );
+            for ( const int32_t spell : startingSpells( freed ) )
+                state.spells.insert( spell );
             state.skillsSet = true;
             state.armyFilled = true;
             *slot = ArmySlotInfo{};
@@ -9868,7 +11242,8 @@ namespace Game
                     Kingdom::HeroState & state = kingdom.parked[index];
                     state.started = true;
                     state.experience = experienceForLevel( 1 );
-                    state.skills = startingSkills( hired );
+                    state.level = 1;
+                    learnClassSkills( hired, state.skills, state.spells, skillSeedOf( map, kingdom ) ); // K1b: FUN_00728960, a magic class's first spell
                     state.skillsSet = true;
                     state.armyFilled = true;
                     *slot = ArmySlotInfo{};
@@ -10445,15 +11820,8 @@ namespace Game
                 Kingdom::HeroState * state = hero >= 0 ? heroStateOf( hero ) : nullptr;
                 if ( state == nullptr )
                     return;
-                const int32_t skill = static_cast<int32_t>( value( 0 ) ), mastery = static_cast<int32_t>( value( 1 ) );
-                bool known = false;
-                for ( auto & [id, level] : state->skills )
-                    if ( id == skill ) {
-                        level = std::max( level, mastery );
-                        known = true;
-                    }
-                if ( !known )
-                    state->skills.emplace_back( skill, mastery );
+                // K1b: FUN_0082B680 -> FUN_00730D80, learned not shown (a higher mastery kept, a sixth tree refused, the spells it gives).
+                learnFor( static_cast<size_t>( hero ), *state, static_cast<int32_t>( value( 0 ) ), static_cast<int32_t>( value( 1 ) ), false );
                 return;
             }
             if ( name == "detonate" ) {
@@ -10579,6 +11947,9 @@ namespace Game
             return true;
         };
         const auto pickUpMaterial = [&]( const size_t visitableIndex ) {
+            // K3b: a visit tells its player what the object holds (the dwelling's FUN_0043CF10 sets its known byte; ADVENTURE_MAP.md 63).
+            if ( visitableIndex < visitables.size() && heroPlayer < 6 )
+                map.objects[visitables[visitableIndex].object].knownBy |= static_cast<uint8_t>( 1u << heroPlayer );
             if ( visitArtifact( visitableIndex ) || visitResourceSite( visitableIndex ) || visitHeroBooster( visitableIndex ) || visitBonusSite( visitableIndex )
                  || visitTravelSite( visitableIndex ) || visitSkillSite( visitableIndex )
                  || visitShrine( visitableIndex ) || visitLookoutSite( visitableIndex )
@@ -10911,8 +12282,8 @@ namespace Game
             state.swapMovementPools( true );
             // Boarding ends the day's movement unless the army has the Seaman's Hat (FUN_00522560, 58h).
             if ( shipChangePenalty() ) {
+                state.zeroLand(); // K3d: every member's share of the land day too
                 state.movement = 0;
-                state.restMovement = 0;
             }
             seaMode = true;
             heroActor = AdvActor::shipResource( state.ship );
@@ -10946,7 +12317,7 @@ namespace Game
             const int32_t left = kingdom.heroes[heroPlayer].movement;
             if ( left <= 0 )
                 return true;
-            if ( pendingPath.empty() || left >= dailyLandMovement )
+            if ( pendingPath.empty() || left >= kingdom.heroes[heroPlayer].dailyMovement() ) // K3d: the army's own whole day
                 return false;
             return stepCost( map, heroLevel, TileCoord{ heroRow, heroCol }, pendingPath.front() ) > left;
         };
@@ -10970,7 +12341,11 @@ namespace Game
                 if ( heroPlayer < kingdom.heroes.size() ) {
                     int32_t & left = kingdom.heroes[heroPlayer].movement;
                     const int32_t cost = stepCost( map, heroLevel, TileCoord{ heroRow, heroCol }, heroStepTo );
-                    left = cost < left ? left - cost : 0;
+                    // K3d: on land the cost comes off every member (spendLand), the army keeping its slowest member's rest.
+                    if ( kingdom.heroes[heroPlayer].aboard() )
+                        left = cost < left ? left - cost : 0;
+                    else
+                        kingdom.heroes[heroPlayer].spendLand( cost );
                 }
                 occupied.erase( TileCoord{ heroRow, heroCol } );
                 deckStands.erase( { heroLevel, heroRow, heroCol } );
@@ -10984,7 +12359,7 @@ namespace Game
                     droppedShip.reset();
                     // Landing ends the day's movement unless the army has the Seaman's Hat (FUN_005214D0, 58h).
                     if ( heroPlayer < kingdom.heroes.size() && shipChangePenalty() ) {
-                        kingdom.heroes[heroPlayer].movement = 0;
+                        kingdom.heroes[heroPlayer].zeroLand(); // K3d: the members' shares too
                         kingdom.heroes[heroPlayer].restMovement = 0;
                     }
                 }
@@ -11124,7 +12499,7 @@ namespace Game
                     left = 0;
                 if ( left <= 0 )
                     return true;
-                return left < dailyLandMovement && stepCost( map, heroLevel, heroStepTo, next ) > left;
+                return left < kingdom.heroes[heroPlayer].dailyMovement() && stepCost( map, heroLevel, heroStepTo, next ) > left;
             };
 
             const auto beginStep = [&]() {
@@ -11869,6 +13244,21 @@ namespace Game
         engine4heroes::Point armyDragStart{ 0, 0 };
         constexpr int32_t cursorDrag = -5;
         const auto updateCursor = [&]( const engine4heroes::Point & step ) {
+            if ( mapSpellTargeting >= 0 ) {
+                constexpr int32_t cursorCast = -11;
+                const bool valid = ( viewport & events.getMouseCursorPos() ) && mireTarget( screenToTile( events.getMouseCursorPos() ) ).has_value();
+                const int32_t wantedCast = valid ? cursorCast : cursorPointer;
+                if ( wantedCast == shownCursor )
+                    return;
+                shownCursor = wantedCast;
+                if ( valid && !castCursor.images.empty() ) {
+                    const engine4heroes::Sprite & image = castCursor.images.front();
+                    Cursor::Get().setCustomImage( image, { castCursor.hotspot.x - image.x(), castCursor.hotspot.y - image.y() } );
+                }
+                else
+                    Cursor::Get().SetThemes( Cursor::POINTER, true );
+                return;
+            }
             if ( armyDragActive && armyDragFrom >= 0 ) {
                 if ( shownCursor == cursorDrag )
                     return;
@@ -12024,7 +13414,7 @@ namespace Game
                                                       : std::max( kingdom.parked[heroIndex].experience, experienceForLevel( hero.startLevel ) );
                     return { portrait,
                              heroDisplayName( hero, map.gameSeed ) + ", level " + std::to_string( levelOfExperience( experience ) )
-                                 + ( hero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[hero.mainClass] : std::string() ),
+                                 + classLabel( hero.heroClass, hero.mainClass ),
                              {} };
                 }
             }
@@ -12038,7 +13428,7 @@ namespace Game
                 const engine4heroes::Rect strengthBar{ ring.x + ringArt.strengthBar.x(), ring.y + ringArt.strengthBar.y(), ringArt.strengthBar.width(),
                                                        ringArt.strengthBar.height() };
                 if ( contains( moveBar, point ) )
-                    return fromTable( moveBar, "shared", "army_ring_distance", { { "distance", std::to_string( dailyLandMovement / 100 ) } } );
+                    return fromTable( moveBar, "shared", "army_ring_distance", { { "distance", std::to_string( ( playingArmy && kingdom.activeArmy == ownArmies[k - ownHeroes.size()] ? ringMovement() : armyMovementLeft( ownArmies[k - ownHeroes.size()] ) ) / 100 ) } } );
                 if ( contains( strengthBar, point ) )
                     return fromTable( strengthBar, "shared", "army_ring_strength" );
                 const engine4heroes::Rect portrait{ ring.x + ringArt.portrait.x, ring.y + ringArt.portrait.y, ringArt.portrait.width, ringArt.portrait.height };
@@ -12101,7 +13491,10 @@ namespace Game
                 const int32_t total = source.count + ( target.empty() ? 0 : target.count );
                 // The target keeps its pack; a new stack starts without one (🟡 the original's split
                 // of a stack's pack is not traced).
-                target = { false, source.creature, dest, -1, {}, target.empty() ? std::vector<std::string>{} : target.artifacts };
+                const float keptShare = target.empty() ? source.landShare : std::min( target.landShare, source.landShare ); // K3d: FUN_0063D300's lower rest
+                const int32_t keptWounds = target.empty() ? 0 : target.wounds;
+                target = { false, source.creature, dest, -1, {}, target.empty() ? std::vector<std::string>{} : target.artifacts, keptWounds };
+                target.landShare = keptShare;
                 source.count = total - dest;
                 if ( source.count <= 0 )
                     source = {};
@@ -12109,6 +13502,7 @@ namespace Game
             }
             if ( sameCreature ) {
                 target.count += source.count;
+                target.landShare = std::min( target.landShare, source.landShare ); // K3d: the merged stack keeps the lower rest (FUN_0063D300)
                 target.artifacts.insert( target.artifacts.end(), source.artifacts.begin(), source.artifacts.end() );
                 source = {};
             }
@@ -12159,6 +13553,38 @@ namespace Game
             const H4Map::Hero * hero{ nullptr };
             Kingdom::HeroState * state{ nullptr };
         };
+        // The adventure spell book of a hero (t_spellbook_window, FUN_00868980): its known spells with their cost and line, castable when `canCast`
+        // and the adventure dispatch FUN_00508FD0 handles the spell (its cases; Water Walk is not one) and the points cover the cost. `startFilter`:
+        // the bookmark - 5 the Adventure Spells (mode 2, the Cast Spell button), 4 All (mode 0: the army screen, the Kingdom Overview; UI.md).
+        const auto adventureBook = [&]( const Kingdom::HeroState & caster, const H4Map::Hero & casterHero, const bool canCast, const int32_t startFilter ) {
+            const int32_t casterLevel = levelOfExperience( std::max( caster.experience, experienceForLevel( casterHero.startLevel ) ) );
+            static const std::set<int32_t> dispatched{ 0x4C, 0x6C, 0x84, 0xB5, 8, 0x38, 0x83, 0x1E, 0x58, 0x31, 0x39, 0x46, 0x67, 0x74, 0x92, 0x99, 0x65, 0x9E, 0xB7 };
+            Game::SpellBookView book;
+            book.spellPoints = caster.currentSpellPoints();
+            book.maxSpellPoints = caster.maxSpellPoints();
+            book.startFilter = startFilter;
+            book.title = []( const std::string & item ) { return interfaceHelp( "spellbook", item ).first; };
+            for ( const int32_t spell : caster.spells ) {
+                const Game::Spells::Info & info = Game::Spells::info( spell );
+                if ( info.level <= 0 )
+                    continue;
+                const int32_t percent = Game::Spells::powerPercent( spell, masteryOf( caster.skills, Game::Spells::powerSkill( info.school ) ), masteryOf( caster.skills, 32 ) );
+                const int32_t power = Game::Spells::power( spell, casterLevel, percent );
+                Game::SpellBookSpell entry;
+                entry.spell = spell;
+                entry.cost = info.cost;
+                entry.line = fillText( info.spellBookText, { { "Spell_Name", info.name },
+                                                             { "Spell_name", info.name },
+                                                             { "spell_name", info.name },
+                                                             { "creatures", std::to_string( power ) + ( power == 1 ? " creature" : " creatures" ) },
+                                                             { "power", std::to_string( power ) } } );
+                entry.castable = canCast && info.adventure && dispatched.count( spell ) != 0 && info.cost <= book.spellPoints;
+                book.spells.push_back( std::move( entry ) );
+            }
+            return book;
+        };
+        // U4: a spell picked in a book opened elsewhere (the army screen) waits here for the Cast Spell path to carry it out.
+        int32_t pendingBookSpell = -1;
         const auto showArmyScreen = [&]( const std::string & previewPath, ArmyMeeting * meeting = nullptr, std::array<ArmySlotInfo, 7> * upperRow = nullptr,
                                          const int32_t firstSelected = -1 ) {
             // `upperRow`: another row than the played army above (a town's garrison, with the army at its
@@ -12484,13 +13910,13 @@ namespace Game
                     const int32_t level = state != nullptr ? levelOfExperience( state->experience ) : 1;
                     name = heroDisplayName( *view.hero, map.gameSeed );
                     classLine = "Level " + std::to_string( level )
-                                + ( view.hero->mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[view.hero->mainClass] : std::string() );
+                                + classLabel( view.hero->heroClass, view.hero->mainClass );
                     if ( !view.portrait82.empty() ) {
                         engine4heroes::Blit( view.portrait82, display, view.portraitX, view.portraitY );
                     }
                     // Skills: the panel's order, four to a row (skill_1..4, then skill_row_2..5).
                     const std::vector<std::pair<int32_t, int32_t>> all = state != nullptr && state->skillsSet ? state->skills : startingSkills( *view.hero );
-                    const std::vector<std::pair<int32_t, int32_t>> ordered = panelSkillOrder( all );
+                    const std::vector<std::pair<int32_t, int32_t>> ordered = panelSkillOrder( all, 20 );
                     for ( size_t i = 0; i < ordered.size() && i < 20; ++i ) {
                         const auto & [skill, mastery] = ordered[i];
                         const std::map<std::string, engine4heroes::Sprite> & icons = skillIcons[static_cast<size_t>( primarySkillOf( skill ) )];
@@ -12746,7 +14172,7 @@ namespace Game
                         }
                         portrait = creatureIcon( leader );
                         const auto parkedArmy = kingdom.parkedArmies.find( ownArmies[a] );
-                        movement = shown ? ringMovement() : parkedArmy != kingdom.parkedArmies.end() ? parkedArmy->second.movement : dailyLandMovement;
+                        movement = shown ? ringMovement() : armyMovementLeft( ownArmies[a] );
                         strength = shown ? armyStrength() : ownArmyStrength[a];
                     }
                     if ( portrait != nullptr && !portrait->empty() && portraitMarker != nullptr )
@@ -12947,6 +14373,22 @@ namespace Game
                     paint();
                     continue;
                 }
+                // U4: the SpellBook button (heroes4.exe 0x005386B3: the book in mode 0, on the All bookmark). A spell picked closes the screen
+                // and is cast as from the Cast Spell button; inside a town it is refused (cant_cast_in_town.misc). An army without a hero has no book.
+                if ( heroState != nullptr && heroPlayed && kingdom.activeHero < map.heroes.size() && events.MouseClickLeft( area( "SpellBook_Released" ) ) ) {
+                    AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
+                    const int32_t picked = Game::showSpellBook( adventureBook( *heroState, map.heroes[kingdom.activeHero], true, 4 ) );
+                    if ( picked >= 0 && upperRow != nullptr ) {
+                        const std::string name = Game::Spells::info( picked ).name;
+                        Game::showInformationMessage( fillText( Game::Town::stringsText( "cant_cast_in_town.misc" ), { { "Spell_name", name }, { "spell_name", name } } ) );
+                    }
+                    else if ( picked >= 0 && closeRows() ) {
+                        pendingBookSpell = picked;
+                        break;
+                    }
+                    paint();
+                    continue;
+                }
                 // The formations, the row moves, split mode and potion sorting.
                 bool changed = false;
                 for ( size_t i = 0; i < formationNames.size(); ++i )
@@ -13117,7 +14559,7 @@ namespace Game
             const auto consider = [&]( const H4Map::Hero & hero, const int32_t heroRow_, const int32_t heroCol_, const Kingdom::HeroState * state ) {
                 const double distance = std::hypot( static_cast<double>( heroRow_ - row ), static_cast<double>( heroCol_ - col ) );
                 if ( distance <= heroSight( hero, state ) )
-                    best = std::max( best, heroMastery( hero, state, 2 ) );
+                    best = std::max( best, heroScouting( hero, state ) );
             };
             for ( size_t i = 0; i < map.heroes.size(); ++i ) {
                 const H4Map::Hero & hero = map.heroes[i];
@@ -13131,7 +14573,19 @@ namespace Game
             return best;
         };
         std::string armyViewCapture; // set by the "@troops" capture: the window is saved there and closed
-        const auto showArmyView = [&]( const std::array<ArmySlotInfo, 7> & slots, const uint8_t owner, const int32_t detail ) {
+        // K3c: what the army window's button asked for, carried out by the screen's loop once the window has closed - 1 the played army's
+        // screen, 2 another hero's (map.heroes index), 3 an army without a hero (map.armies index), 4 a town's screen (map.objects index).
+        struct ArmyViewRequest
+        {
+            int32_t kind{ 0 };
+            size_t index{ 0 };
+        };
+        std::optional<ArmyViewRequest> armyViewRequest;
+        // K3c (ADVENTURE_MAP.md 63): `button` - what the window shows, for its button at detail 4 (FUN_0053B9B0): 1 an army ("army_info", the
+        // Army art), 2 a town ("open_town", the Town art), 3 a garrison ("open_garrison", the Town art), 0 none; `open` runs after the window
+        // closed when it is clicked (FUN_0053EC10 / FUN_0053ECD0 / FUN_0053ED70).
+        const auto showArmyView = [&]( const std::array<ArmySlotInfo, 7> & slots, const uint8_t owner, const int32_t detail, const int32_t button = 0,
+                                       const std::function<void()> & open = {} ) {
             const std::map<std::string, engine4heroes::Sprite> layout = layerByName( "layers.dialog.army_right_click.h4d" );
             const auto background = layout.find( "background" );
             if ( background == layout.end() )
@@ -13278,7 +14732,7 @@ namespace Game
                     const int32_t level = levelOfExperience( std::max( state != nullptr ? state->experience : 0, hero != nullptr ? experienceForLevel( hero->startLevel ) : 0 ) );
                     if ( hero != nullptr ) {
                         levelLine = heroDisplayName( *hero, map.gameSeed ) + ", Level " + std::to_string( level )
-                                    + ( hero->mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[hero->mainClass] : std::string() );
+                                    + classLabel( hero->heroClass, hero->mainClass );
                         if ( hero->mainClass < 11 )
                             alignment = alignmentNames[hero->mainClass < 10 ? hero->mainClass / 2 : 5];
                         // Its first five skills from Master Scouting on.
@@ -13369,6 +14823,8 @@ namespace Game
                 }
                 if ( closeArt.size() >= 4 )
                     engine4heroes::Blit( closeArt[3], display, closeArea.x, closeArea.y );
+                if ( detail >= 4 && button != 0 )
+                    blitPart( button == 1 ? "Army_Released" : "Town_Released" );
                 display.render();
             };
             paint();
@@ -13377,15 +14833,41 @@ namespace Game
                 engine4heroes::Copy( snapshot, display );
                 return;
             }
+            // K3c: the Army / Town button (FUN_0053B9B0, only at detail 4), its looks following the pointer.
+            const bool hasButton = detail >= 4 && button != 0;
+            const std::string buttonArt = button == 1 ? "Army_" : "Town_";
+            const engine4heroes::Rect buttonArea = hasButton ? area( ( buttonArt + "Released" ).c_str() ) : engine4heroes::Rect{ 0, 0, 0, 0 };
+            int32_t shownButton = 0; // 0 released, 1 highlighted, 2 pressed
+            bool opened = false;
             int32_t shownClose = 3;
             bool rightWasDown = true; // the right press that opened the window
             while ( events.HandleEvents( true, true ) ) {
                 const engine4heroes::Point mouse = events.getMouseCursorPos();
                 const bool rightDown = ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_MASK( SDL_BUTTON_RIGHT ) ) != 0;
+                if ( hasButton && rightDown && !rightWasDown && ( buttonArea & mouse ) ) {
+                    // Its right-click help (table.interface army_right_click, FUN_0074BE10).
+                    const char * item = button == 1 ? "open_army" : button == 2 ? "open_town" : "open_garrison";
+                    Game::showRightClickHelp( interfaceHelp( "army_right_click", item ).second, buttonArea.x + buttonArea.width / 2, buttonArea.y + buttonArea.height );
+                    rightWasDown = true;
+                    paint();
+                    continue;
+                }
+                if ( hasButton && events.MouseClickLeft( buttonArea ) ) {
+                    opened = true;
+                    break;
+                }
                 if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) || events.MouseClickLeft( closeArea )
                      || ( rightDown && !rightWasDown ) )
                     break;
                 rightWasDown = rightDown;
+                if ( hasButton ) {
+                    const int32_t state = events.isMouseLeftButtonPressedAndHeldInArea( buttonArea ) ? 2 : ( buttonArea & mouse ) ? 1 : 0;
+                    if ( state != shownButton ) {
+                        shownButton = state;
+                        blitPart( ( buttonArt + ( state == 2 ? "Pressed" : state == 1 ? "Highlighted" : "Released" ) ).c_str() );
+                        display.render( buttonArea );
+                    }
+                }
                 const int32_t closeState = events.isMouseLeftButtonPressedAndHeldInArea( closeArea ) ? 2 : ( closeArea & mouse ) ? 1 : 3;
                 if ( closeArt.size() >= 4 && closeState != shownClose ) {
                     shownClose = closeState;
@@ -13397,10 +14879,14 @@ namespace Game
                         selected = static_cast<int32_t>( i );
                         paint();
                         shownClose = 3;
+                        shownButton = 0;
                     }
             }
             engine4heroes::Copy( snapshot, display );
             display.render();
+            // The window closes first (FUN_0071F5F0), then what the button opens.
+            if ( opened && open )
+                open();
         };
         // The army on a tile of the shown level, if the player can see one there: its window (showArmyView). True when shown.
         const auto openArmyViewAt = [&]( const TileCoord & tile ) {
@@ -13410,7 +14896,7 @@ namespace Game
                 for ( ArmySlotInfo & slot : slots )
                     if ( slot.hero && slot.heroIndex < 0 && heroPlayed )
                         slot.heroIndex = static_cast<int32_t>( kingdom.activeHero );
-                showArmyView( slots, heroPlayer, 4 );
+                showArmyView( slots, heroPlayer, 4, 1, [&]() { armyViewRequest = ArmyViewRequest{ 1, 0 }; } );
                 return true;
             }
             for ( size_t i = 0; i < map.heroes.size(); ++i ) {
@@ -13425,7 +14911,11 @@ namespace Game
                     fillArmy( filled, &hero, nullptr );
                     state = &filled;
                 }
-                showArmyView( state->army, hero.player, armyDetail( hero.row, hero.col, hero.player ) );
+                // FUN_0053EC10: the screen only for an army with an owner.
+                showArmyView( state->army, hero.player, armyDetail( hero.row, hero.col, hero.player ), 1, [&, i]() {
+                    if ( map.heroes[i].player < 6 )
+                        armyViewRequest = ArmyViewRequest{ 2, i };
+                } );
                 return true;
             }
             for ( size_t i = 0; i < map.armies.size(); ++i ) {
@@ -13442,10 +14932,380 @@ namespace Game
                     fillArmy( filled, nullptr, &stack );
                     state = &filled;
                 }
-                showArmyView( state->army, stack.player, armyDetail( stack.row, stack.col, stack.player ) );
+                showArmyView( state->army, stack.player, armyDetail( stack.row, stack.col, stack.player ), 1, [&, i]() {
+                    if ( map.armies[i].player < 6 )
+                        armyViewRequest = ArmyViewRequest{ 3, i };
+                } );
                 return true;
             }
             return false;
+        };
+        // K3b (ADVENTURE_MAP.md 63): a right click on the map that is not on an army (heroes4.exe FUN_004F64B0): the object under it, when the
+        // player has seen its tile, gets its own right-click (adventure object vtable +0x94) - the base one (FUN_00875EC0) shows its
+        // table.adventure object "help" row with %object_name, the overrides below what they know of it; on bare ground the road, rock or
+        // terrain under it, "unexplored" where the player has not been, "off the map" past its edge. True when something was shown.
+        const auto mapRightClick = [&]( const TileCoord & tile, const engine4heroes::Point & pointer ) -> bool {
+            const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( viewLevel )];
+            const int32_t team = kingdom.teamOf( heroPlayer );
+            const auto show = [&]( const std::string & text, const std::vector<Game::HelpPicture> & pictures = {} ) {
+                if ( text.empty() )
+                    return false;
+                std::cout << "Right click " << tile.row << "," << tile.col << ": " << text << std::endl;
+                Game::showRightClickHelp( text, pointer.x, pointer.y, pictures, std::getenv( "H4_RIGHT_CLICK_SHOT" ) != nullptr ? std::getenv( "H4_RIGHT_CLICK_SHOT" ) : "" );
+                return true;
+            };
+            const auto replaced = []( std::string text, const std::vector<std::pair<std::string, std::string>> & tokens ) {
+                for ( const auto & [token, value] : tokens )
+                    for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
+                        text.replace( at, token.size(), value );
+                return text;
+            };
+            if ( tile.row < 0 || tile.col < 0 || tile.row >= grid.size() || tile.col >= grid.size() || !grid.at( tile.row, tile.col ).exists )
+                return show( Game::Town::stringsText( "off_the_map.description" ) );
+            if ( shroudEnabled() && kingdom.sightAt( team, viewLevel, tile.row, tile.col ) == Kingdom::SIGHT_UNSEEN )
+                return show( Game::Town::stringsText( "unexplored.description" ) );
+
+            // The object under the cursor (FUN_004F70E0): one that blocks the tile, else any whose footprint covers it - the last placed on top.
+            int32_t found = -1;
+            bool foundBlocks = false;
+            for ( size_t i = 0; i < map.objects.size(); ++i ) {
+                const H4Map::PlacedObject & candidate = map.objects[i];
+                if ( candidate.level != viewLevel || gateOpen( candidate ) )
+                    continue;
+                const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( candidate.name ) );
+                if ( model == nullptr )
+                    continue;
+                const int32_t dx = tile.row - ( candidate.row + 1 ), dy = tile.col - ( candidate.col + 1 );
+                if ( dx < 0 || dy < 0 || dx >= model->footprintHeight || dy >= model->footprintWidth )
+                    continue;
+                const bool blocks = model->blocksCell( dx, dy );
+                if ( blocks || !foundBlocks ) {
+                    found = static_cast<int32_t>( i );
+                    foundBlocks = blocks;
+                }
+            }
+            if ( found >= 0 ) {
+                H4Map::PlacedObject & object = map.objects[static_cast<size_t>( found )];
+                const std::string & type = object.majorType;
+                const std::string & minor = object.minorType;
+                const std::string name = objectTextFor( type, minor, "name" );
+                const auto text = [&]( const char * key ) { return replaced( objectTextFor( type, minor, key ), { { "%object_name", name } } ); };
+                const auto base = [&]() { return show( text( "help" ) ); }; // FUN_00875EC0
+                // FUN_004FAF40: the player's own or its team's object 4; else the best Scouting of its heroes that see it, -1 none.
+                const int32_t detail = armyDetail( object.row + 1, object.col + 1, object.owner );
+                const uint8_t bit = static_cast<uint8_t>( heroPlayer < 6 ? 1u << heroPlayer : 0u );
+                if ( detail >= 0 )
+                    object.knownBy |= bit;
+                const bool known = ( object.knownBy & bit ) != 0;
+                // %creatures (FUN_00739770 -> FUN_0074EB10): the stacks joined; "<n> <name>" when exact, else the count word with its
+                // article ("a few wolves"); %the_creatures with "the".
+                const auto creatureList = [&]( const std::vector<std::pair<int32_t, int32_t>> & stacks, const bool exact, const int32_t form ) {
+                    std::vector<std::string> parts;
+                    for ( const auto & [creature, count] : stacks )
+                        if ( creature >= 0 && count > 0 )
+                            parts.push_back( exact ? std::to_string( count ) + " " + creatureName( creature, count != 1 ) : countWord( count, form ) + " " + creatureName( creature, true ) );
+                    return joinList( parts );
+                };
+                // The selected army (FUN_004B5E90): the played one.
+                const bool hasArmy = !idle;
+                const auto armyHeroes = [&]() {
+                    std::vector<const Kingdom::HeroState *> heroes;
+                    if ( hasArmy )
+                        for ( const ArmySlotInfo & slot : army )
+                            if ( slot.hero )
+                                if ( const Kingdom::HeroState * state = heroStateOf( slotHero( slot ) ) )
+                                    heroes.push_back( state );
+                    return heroes;
+                };
+                // FUN_0084A250 / FUN_00849EB0: "help_visited" when the selected army has heroes and every one has used the object.
+                const auto usedByAll = [&]() {
+                    const std::vector<const Kingdom::HeroState *> heroes = armyHeroes();
+                    return !heroes.empty()
+                           && std::all_of( heroes.begin(), heroes.end(), [found]( const Kingdom::HeroState * state ) { return state->visited.count( static_cast<size_t>( found ) ) != 0; } );
+                };
+
+                // FUN_00442A60 (town, garrison) / FUN_0079D7B0 (a guarded mine): the army window on what stands there.
+                if ( type == "town" || type == "garrison" || ( type == "mine" && !object.guards.empty() ) ) {
+                    std::array<ArmySlotInfo, 7> slots{};
+                    if ( type == "mine" ) {
+                        for ( size_t i = 0; i < object.guards.size() && i < slots.size(); ++i ) {
+                            slots[i].creature = object.guards[i].first;
+                            slots[i].count = object.guards[i].second;
+                        }
+                    }
+                    else
+                        for ( size_t i = 0; i < slots.size(); ++i ) {
+                            const auto & [creature, count] = object.townGarrison[i];
+                            if ( creature == H4Map::PlacedObject::TOWN_GARRISON_HERO && count >= 0 ) {
+                                slots[i].hero = true;
+                                slots[i].heroIndex = count;
+                            }
+                            else if ( creature >= 0 && count > 0 ) {
+                                slots[i].creature = creature;
+                                slots[i].count = count;
+                            }
+                        }
+                    // K3c: a town's window has the Town button (FUN_0053ECD0: its town screen); 🟡 a garrison's "open_garrison" opens the
+                    // garrison window, not in the engine yet, so it is left out; a mine's guards are no army, so no button.
+                    const size_t objectIndex = static_cast<size_t>( found );
+                    showArmyView( slots, object.owner, detail < 0 && object.owner < 6 && kingdom.teamOf( object.owner ) == team ? 4 : std::max( detail, 0 ),
+                                  type == "town" ? 2 : 0, [&, objectIndex]() { armyViewRequest = ArmyViewRequest{ 4, objectIndex }; } );
+                    return true;
+                }
+                // FUN_00424D90 (abandoned mine), FUN_006498C0 (creature bank): known - its guards, or that it is empty; unknown - help.
+                // 🟡 The battle estimate the original adds at Expert Scouting needs the computer's simulator (COMBAT_PLAN C13b).
+                if ( type == "abandoned_mine" || type == "creature_bank" ) {
+                    if ( !known )
+                        return base();
+                    std::vector<std::pair<int32_t, int32_t>> stacks;
+                    if ( type == "creature_bank" ) {
+                        if ( object.bankReady )
+                            for ( const H4Map::PlacedObject::BankStack & stack : object.bankStacks )
+                                stacks.emplace_back( stack.creature, stack.count );
+                    }
+                    else
+                        for ( const auto & [creature, count] : object.guards )
+                            stacks.emplace_back( creature, count );
+                    if ( std::none_of( stacks.begin(), stacks.end(), []( const auto & s ) { return s.first >= 0 && s.second > 0; } ) )
+                        return show( text( "help_empty" ) );
+                    const std::string list = creatureList( stacks, detail >= 1, 1 );
+                    std::string capital = list;
+                    if ( !capital.empty() )
+                        capital[0] = static_cast<char>( std::toupper( static_cast<unsigned char>( capital[0] ) ) );
+                    return show( replaced( text( "help_visited" ), { { "%Creatures", capital }, { "%creatures", list } } ) );
+                }
+                // FUN_0043E0E0: a dwelling - a picture of its creature with the creatures waiting.
+                if ( type == "creature_dwelling" ) {
+                    const int32_t creature = H4Map::dwellingCreature( object );
+                    const int32_t waiting = std::max( 0, object.dwellingPopulation ) / 14;
+                    std::string message;
+                    if ( !known )
+                        message = text( "help" );
+                    else if ( object.owner < 6 && object.owner != heroPlayer && kingdom.teamOf( object.owner ) == team )
+                        message = text( "help_ally" );
+                    else if ( waiting < 1 )
+                        message = text( "help_empty" );
+                    else if ( object.owner != heroPlayer && !object.guards.empty() ) {
+                        std::vector<std::pair<int32_t, int32_t>> stacks( object.guards.begin(), object.guards.end() );
+                        message = replaced( text( "help_guarded" ), { { "%the_guards", creatureList( stacks, detail >= 1, detail >= 1 ? 1 : 2 ) } } );
+                    }
+                    else
+                        message = text( "help_visited" );
+                    const std::string plural = creature >= 0 ? creatureName( creature, true ) : std::string();
+                    std::string capital = plural;
+                    if ( !capital.empty() )
+                        capital[0] = static_cast<char>( std::toupper( static_cast<unsigned char>( capital[0] ) ) );
+                    message = replaced( message, { { "%Creature_name", capital },
+                                                   { "%creature_name", plural },
+                                                   { "%creatures", creature >= 0 ? std::to_string( waiting ) + " " + creatureName( creature, waiting != 1 ) : std::string() } } );
+                    std::vector<Game::HelpPicture> pictures;
+                    if ( const engine4heroes::Sprite * icon = creature >= 0 ? creatureIcon( creature ) : nullptr )
+                        pictures.push_back( { *icon, known ? std::to_string( waiting ) : std::string() } );
+                    return show( message, pictures );
+                }
+                // FUN_004444D0 / FUN_004698D0: what a chest, backpack, skeleton or survivor holds, seen with Scouting.
+                if ( ( type == "treasure" && ( minor == "mages_chest" || minor == "travelers_backpack" || minor == "sea_chest" ) ) || type == "corpse"
+                     || type == "shipwreck_survivor" ) {
+                    if ( detail < 0 )
+                        return base();
+                    std::vector<Game::HelpPicture> pictures;
+                    std::vector<std::string> rewards;
+                    if ( object.contents[H4Map::MATERIAL_GOLD] > 0 )
+                        rewards.push_back( std::to_string( object.contents[H4Map::MATERIAL_GOLD] ) + " gold" );
+                    for ( const std::string & artifact : object.contentArtifacts ) {
+                        rewards.push_back( Game::artifactDisplayName( artifact, true ) );
+                        pictures.push_back( { Game::artifactIcon( artifact ), Game::artifactDisplayName( artifact ) } );
+                    }
+                    const std::string an = object.contentArtifacts.empty() ? std::string( "nothing" ) : Game::artifactDisplayName( object.contentArtifacts.front(), true );
+                    return show( replaced( text( "scouting" ), { { "%an_artifact", an }, { "%reward_list", rewards.empty() ? std::string( "nothing" ) : joinList( rewards ) } } ),
+                                 pictures );
+                }
+                // FUN_00468140: a prison's hero, seen with Scouting - its portrait, name, level and class.
+                if ( type == "prison" && object.prisoner ) {
+                    if ( detail < 0 )
+                        return base();
+                    const H4Map::Hero & prisoner = *object.prisoner;
+                    const bool female = prisoner.gender == 0;
+                    const std::string heroName = heroDisplayName( prisoner, map.gameSeed );
+                    const int32_t level = std::max<int32_t>( 1, prisoner.startLevel );
+                    const std::string className = heroClassName( prisoner.heroClass >= 0 ? prisoner.heroClass : prisoner.mainClass < 11 ? prisoner.mainClass : -1 );
+                    const std::string message
+                        = replaced( text( "scouting" ), { { "%hero_class", className },  { "%class_name", className }, { "%level", std::to_string( level ) },
+                                                          { "%hero_name", heroName },    { "%Hero_name", heroName },   { "%him", female ? "her" : "him" },
+                                                          { "%he", female ? "she" : "he" }, { "%his", female ? "her" : "his" } } );
+                    return show( message, { { heroPortrait52( heroKeyword( prisoner, map.gameSeed ), 82 ), heroName } } );
+                }
+                // FUN_0046C7D0: a shrine - known, the spell it teaches with its picture; else help with the spell's level and school.
+                if ( type == "shrine" && object.taughtSpell >= 0 ) {
+                    const SpellInfo spell = spellInfo( object.taughtSpell );
+                    static constexpr std::array<const char *, 5> schoolNames{ "Life", "Order", "Death", "Chaos", "Nature" };
+                    static constexpr std::array<const char *, 5> sets{ "life", "order", "death", "chaos", "nature" };
+                    const std::string school = spell.school >= 0 && spell.school < 5 ? schoolNames[static_cast<size_t>( spell.school )] : "";
+                    if ( !known )
+                        return show( replaced( text( "help" ), { { "%spell_level", std::to_string( spell.level ) }, { "%magic_type", school } } ) );
+                    std::vector<Game::HelpPicture> pictures;
+                    if ( spell.school >= 0 && spell.school < 5 ) {
+                        const std::map<std::string, engine4heroes::Sprite> icons
+                            = layerByName( std::string( "layers.icons.spells." ) + sets[static_cast<size_t>( spell.school )] + ".52.h4d" );
+                        std::string key = spell.name;
+                        std::transform( key.begin(), key.end(), key.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                        if ( const auto icon = icons.find( key ); icon != icons.end() )
+                            pictures.push_back( { icon->second, spell.name } );
+                    }
+                    return show( replaced( text( "help_visited" ), { { "%spell_name", spell.name } } ), pictures );
+                }
+                // FUN_0046DEC0: a sign or ocean bottle, once known, shows its own message.
+                if ( type == "sign" || type == "ocean_bottle" )
+                    return known && !object.message.empty() ? show( object.message ) : base();
+                // FUN_00473170 / FUN_004735A0: a temple - what praying would do for the selected army.
+                if ( type == "temple" ) {
+                    const int32_t templeAlignment = alignmentOfName( minor );
+                    const std::string source = minor.empty() ? type : type + "." + minor;
+                    const char * key = "help.pray.some";
+                    if ( hasArmy && templeAlignment >= 0 ) {
+                        bool friendly = false, gains = false, opposed = false;
+                        for ( const ArmySlotInfo & slot : army ) {
+                            if ( slot.empty() )
+                                continue;
+                            int32_t alignment = -1;
+                            bool soulless = false;
+                            if ( slot.hero ) {
+                                const int32_t index = slotHero( slot );
+                                if ( index >= 0 && static_cast<size_t>( index ) < map.heroes.size() )
+                                    alignment = std::min<int32_t>( map.heroes[static_cast<size_t>( index )].mainClass / 2, 5 );
+                            }
+                            else {
+                                if ( const std::vector<std::string> * row = creatureRow( slot.creature ); row != nullptr && row->size() > 6 )
+                                    alignment = alignmentOfName( ( *row )[6] );
+                                for ( const char * ability : creatureAbilities( slot.creature ) )
+                                    soulless = soulless || std::string( ability ) == "undead" || std::string( ability ) == "mechanical";
+                            }
+                            if ( alignment < 0 )
+                                continue;
+                            if ( alignmentRelation( alignment, templeAlignment ) >= 2 ) {
+                                opposed = true;
+                                continue;
+                            }
+                            friendly = true;
+                            if ( !slot.hasBonusFrom( source ) && !soulless )
+                                gains = true;
+                        }
+                        key = !friendly ? "help.pray.negative" : !gains ? "help.pray.empty" : opposed ? "help.pray.some" : "help.pray.positive";
+                    }
+                    return show( text( key ) );
+                }
+                if ( type == "school" ) {
+                    constexpr uint64_t mightPrimaries = 0x0Fu, magicPrimaries = 0x1F0u;
+                    constexpr uint64_t mightSecondaries = 0x1FFE00u, magicSecondaries = 0xFFFE00000ull;
+                    const auto skillList = [&]( const std::vector<int32_t> & skills ) {
+                        std::vector<std::string> names;
+                        for ( const int32_t skill : skills )
+                            names.push_back( skillDisplayName( skill, 0 ) );
+                        return joinList( names );
+                    };
+                    // FUN_0058BC00: a witch or beastmaster hut - known, the skill's picture and help_visited.
+                    if ( minor == "witchs_hut" || minor == "beastmasters_hut" ) {
+                        const std::vector<int32_t> & skills = schoolOffer( object, static_cast<size_t>( found ), map.gameSeed, minor == "witchs_hut" ? magicPrimaries : mightPrimaries, 1 );
+                        if ( !known || skills.empty() )
+                            return base();
+                        return show( replaced( text( "help_visited" ), { { "%skill_name", skillDisplayName( skills.front(), 0 ) } } ),
+                                     { { skillIconSprite( skills.front(), 0, 82 ), skillDisplayName( skills.front(), 0 ) } } );
+                    }
+                    // FUN_00766D80 / FUN_0081A650: a university or school - known, the skills it teaches; a school unknown is a one-use object.
+                    const bool university = minor == "magic_university" || minor == "war_college";
+                    const bool school = minor == "school_of_magic" || minor == "school_of_war";
+                    if ( university || school ) {
+                        if ( known ) {
+                            const uint64_t category = minor == "magic_university" ? magicSecondaries : minor == "war_college" ? mightSecondaries
+                                                      : minor == "school_of_magic"   ? magicPrimaries
+                                                                                     : mightPrimaries;
+                            const std::vector<int32_t> & skills = schoolOffer( object, static_cast<size_t>( found ), map.gameSeed, category, university ? 4 : 2 );
+                            std::string message = objectTextFor( type, minor, "help_skills" );
+                            if ( message.empty() )
+                                message = objectTextFor( type, "magic_university", "help_skills" );
+                            return show( replaced( message, { { "%object_name", name }, { "%skill_list", skillList( skills ) } } ) );
+                        }
+                        if ( university )
+                            return base();
+                        return show( text( usedByAll() ? "help_visited" : "help" ) );
+                    }
+                    return base(); // the library and war institute (FUN_008CB2C0): help either way
+                }
+                // FUN_0075E2B0: a luck or morale object - help.empty while the selected army carries its bonus.
+                static const std::set<std::string> luckTypes{ "oyster", "clover_field", "dolphin_school", "faerie_ring", "rainbow", "buoy", "blattner_stone", "idol_of_fortune" };
+                if ( luckTypes.count( type ) != 0 || ( type == "fountain" && ( minor == "fountain_of_fortune" || minor == "fountain_of_youth" ) ) ) {
+                    const std::string source = minor.empty() ? type : type + "." + minor;
+                    const bool carried = hasArmy && std::any_of( army.begin(), army.end(), [&source]( const ArmySlotInfo & slot ) { return !slot.empty() && slot.hasBonusFrom( source ); } );
+                    return show( text( carried ? "help.empty" : "help" ) );
+                }
+                // FUN_00779F20: a mana source - help_visited when no hero of the selected army can draw on it today; %percentage its share.
+                if ( type == "mana_recharger" && minor != "mana_vortex" ) {
+                    static const std::map<std::string, int32_t> shares{
+                        { "magic_well", 35 }, { "fountain_of_magic", 50 }, { "magicians_pool", 65 }, { "scarlet_swan_lake", 80 }, { "magic_spring", 100 } };
+                    const auto share = shares.find( minor );
+                    const int32_t percent = share != shares.end() ? share->second : 35;
+                    bool usable = false;
+                    for ( const Kingdom::HeroState * state : armyHeroes() )
+                        usable = usable || ( !state->dead && state->currentSpellPoints() < state->maxSpellPoints() && state->manaRestoredPercent < percent );
+                    return show( replaced( text( usable ? "help" : "help_visited" ), { { "%percentage", std::to_string( percent ) + "%" } } ) );
+                }
+                // FUN_00791890 / FUN_008CC940: a resource pile or a weekly generator, with the name of its material.
+                if ( type == "material_pile" || type == "weekly_material_generator" ) {
+                    static constexpr std::array<const char *, H4Map::MATERIAL_COUNT> materialNames{ "gold", "wood", "ore", "crystal", "sulfur", "mercury", "gems" };
+                    const std::string material = object.material >= 0 && object.material < H4Map::MATERIAL_COUNT ? materialNames[static_cast<size_t>( object.material )] : "";
+                    return show( replaced( text( "help" ), { { "%material_name", material } } ) );
+                }
+                // FUN_007EE020: a seer's hut or quest gate / guard - unknown and out of sight, help; else the quest's text, or "completed".
+                if ( ( type == "seers_hut" || type == "quest_gate" || type == "quest_guard" ) && object.quest ) {
+                    const H4Map::Quest & quest = *object.quest;
+                    if ( ( quest.visited & bit ) == 0 && detail < 0 )
+                        return base();
+                    if ( ( quest.completed & bit ) != 0 )
+                        return show( text( "completed" ) );
+                    const std::string own = ( quest.visited & bit ) != 0 && !quest.progress.empty() ? quest.progress : quest.proposal;
+                    return show( own.empty() ? text( "help" ) : own );
+                }
+                // FUN_0080BA80: a sanctuary - help_full with an army inside.
+                if ( type == "sanctuary" || type == "port" )
+                    return show( text( object.sheltering() ? "help_full" : "help" ) );
+                // FUN_0084A250: the objects each hero may use once.
+                static const std::set<std::string> oneUse{ "academy", "arena", "training_grounds", "mercenary_camp", "sphinx", "tree_of_knowledge", "coliseum", "keymaster_tent",
+                                                           "sacred_grove" };
+                if ( oneUse.count( type ) != 0 )
+                    return show( text( usedByAll() ? "help_visited" : "help" ) );
+                // FUN_004306E0: an artifact - its name and its text.
+                if ( type == "artifact" && !object.contentArtifacts.empty() ) {
+                    const std::string & artifact = object.contentArtifacts.front();
+                    return show( Game::artifactDisplayName( artifact ) + ": " + Game::artifactHelpText( artifact ), { { Game::artifactIcon( artifact ), std::string() } } );
+                }
+                base();
+                return true; // an object without a help row shows nothing (FUN_00875EC0), and the ground under it is not described
+            }
+
+            // The ground (FUN_004F64B0): the road (tile word bits 6-7), else the rock (bits 8-9), else the terrain (bits 0-4, variant bit 5).
+            const H4Map::Tile & ground = grid.at( tile.row, tile.col );
+            static constexpr std::array<const char *, 4> roads{ "", "Road_1.description", "Road_2.description", "road_3.description" };
+            static constexpr std::array<const char *, 4> rocks{ "rock.none.terrain.description", "rock.cave.terrain.description", "rock.stone.terrain.description",
+                                                                "rock.none.terrain.description" };
+            static constexpr std::array<const char *, 19> terrains{ "water",       "grass",           "rough",          "swamp",         "volcanic",
+                                                                    "snow",        "sand",            "dirt",           "subterranean",  "water_river",
+                                                                    "lava_river",  "ice_river",       "all.special",    "life.special",  "order.special",
+                                                                    "death.special", "chaos.special", "nature.special", "combat.special" };
+            std::string key;
+            if ( ( ground.roadCode & 3 ) != 0 )
+                key = roads[static_cast<size_t>( ground.roadCode & 3 )];
+            else if ( ( ground.stoneCode & 3 ) != 0 )
+                key = rocks[static_cast<size_t>( ground.stoneCode & 3 )];
+            else {
+                const int32_t code = ground.terrainCode & 0x1F;
+                if ( code < static_cast<int32_t>( terrains.size() ) ) {
+                    key = terrains[static_cast<size_t>( code )];
+                    if ( code < 9 )
+                        key += ( ground.terrainCode & 0x20 ) != 0 ? "_2" : "_1";
+                    key += ".description";
+                }
+            }
+            return show( Game::Town::stringsText( key ) );
         };
         // A played army without a hero whose last stack was dismissed is gone: its record leaves
         // the map (no creatures, no level, so nothing draws, blocks or lists it) and another of the
@@ -13470,6 +15330,291 @@ namespace Game
                     return true;
                 }
             goIdle(); // the player's last army: nothing is left to play (🟡 defeat is not modelled)
+            return true;
+        };
+        // C12b (COMBAT.md 23): what a fought-out battle does to the map. The played army keeps its survivors (a slot with none left empties);
+        // the winner's hero gets the experience of the creatures that fell (the creatures' experience values x the number lost, shared by the
+        // heroes of the army - one here); the loser's army leaves the map, its hero too (hidden, as a hero in a garrison is); a played army
+        // that lost everything is gone and another is played (as disbandIfEmpty), the player's last one leaves nothing to play (defeat is not
+        // modelled). `defender`: the record of the enemy army (null for guards), `defenderHero`: its hero's map.heroes index (-1 none).
+        // True when the screen must be handed over (-7) or rebuilt (-6): `handOver` says which.
+        // K1: every hero of the player whose experience has reached a higher level takes its level-ups (takeLevelUps) - after a visit's
+        // dialog, a battle's result and the town screen, wherever experience came from. The played hero's record is kingdom.heroes, the
+        // others' kingdom.parked.
+        const auto takePendingLevelUps = [&]() {
+            if ( heroPlayed && heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].started )
+                takeLevelUps( map, kingdom, kingdom.activeHero, kingdom.heroes[heroPlayer], true );
+            for ( size_t i = 0; i < kingdom.parked.size() && i < map.heroes.size(); ++i )
+                if ( kingdom.parked[i].started && !( heroPlayed && i == kingdom.activeHero ) )
+                    takeLevelUps( map, kingdom, i, kingdom.parked[i], map.heroes[i].player == heroPlayer );
+            terrainDiscount = armyTerrainDiscount(); // K3: a Pathfinding taken at the level-up
+        };
+        const auto applyBattleResult = [&]( const Game::CombatReport & report, H4Map::ArmyStack * defender, const int32_t defenderHero,
+                                            bool & handOver ) -> bool {
+            handOver = false;
+            if ( report.outcome == Game::CombatOutcome::LEFT )
+                return false;
+            const bool playedWon = report.outcome == Game::CombatOutcome::WON;
+            // The survivors of the played army.
+            for ( size_t i = 0; i < army.size(); ++i ) {
+                // A1: the wounds every survivor carries out of the battle, a hero's too.
+                if ( !army[i].empty() && report.left[0][i] > 0 )
+                    army[i].wounds = report.wounds[0][i];
+                if ( army[i].hero || army[i].empty() || report.lost[0][i] <= 0 )
+                    continue;
+                army[i].count = report.left[0][i];
+                if ( army[i].count <= 0 ) {
+                    army[i].creature = -1;
+                    army[i].count = 0;
+                    army[i].wounds = 0;
+                }
+            }
+            // C12c: a retreat leaves the army's creatures behind (the question says "You will lose all your troops!"); a surrender pays the gold and the
+            // whole army - its heroes and creatures - returns to the town (wish_to_surrender: "Any heroes and creatures will return to %town_name").
+            // The town is the nearest of the player's (the same choice the battle was told, 🟡). A hero goes into its garrison (off the map, as a hero in a
+            // garrison is) with its state parked; the played army is then gone.
+            const bool leaves = report.outcome == Game::CombatOutcome::RETREATED || report.outcome == Game::CombatOutcome::SURRENDERED;
+            if ( leaves ) {
+                H4Map::PlacedObject * home = nullptr;
+                int64_t nearest = -1;
+                for ( const Town & town : towns ) {
+                    if ( town.owner != heroPlayer )
+                        continue;
+                    const int64_t dr = town.row - heroRow, dc = town.col - heroCol;
+                    if ( nearest < 0 || dr * dr + dc * dc < nearest ) {
+                        nearest = dr * dr + dc * dc;
+                        home = &map.objects[town.object];
+                    }
+                }
+                const auto intoGarrison = [&]( const std::pair<int32_t, int32_t> & stack ) {
+                    if ( home == nullptr )
+                        return;
+                    for ( auto & slot : home->townGarrison )
+                        if ( stack.first >= 0 && slot.first == stack.first ) {
+                            slot.second += stack.second;
+                            return;
+                        }
+                    for ( auto & slot : home->townGarrison )
+                        if ( slot.first < 0 ) {
+                            slot = stack;
+                            return;
+                        }
+                };
+                for ( ArmySlotInfo & slot : army ) {
+                    if ( slot.hero || slot.empty() )
+                        continue;
+                    if ( report.outcome == Game::CombatOutcome::SURRENDERED )
+                        intoGarrison( { slot.creature, slot.count } );
+                    slot.creature = -1;
+                    slot.count = 0;
+                }
+                if ( heroPlayed ) {
+                    if ( kingdom.parked.size() < map.heroes.size() )
+                        kingdom.parked.resize( map.heroes.size() );
+                    kingdom.parked[kingdom.activeHero] = kingdom.heroes[heroPlayer];
+                }
+                for ( const ArmySlotInfo & slot : army )
+                    if ( slot.hero && slotHero( slot ) >= 0 ) {
+                        const size_t index = static_cast<size_t>( slotHero( slot ) );
+                        hideHero( index );
+                        intoGarrison( { H4Map::PlacedObject::TOWN_GARRISON_HERO, static_cast<int32_t>( index ) } );
+                    }
+                if ( report.outcome == Game::CombatOutcome::SURRENDERED && heroPlayer < kingdom.materials.size() ) {
+                    int32_t & gold = kingdom.materials[heroPlayer][H4Map::MATERIAL_GOLD];
+                    gold = std::max( 0, gold - report.goldPaid );
+                    std::cout << "Surrendered for " << report.goldPaid << " gold; the army returns to " << report.town << std::endl;
+                }
+                else {
+                    std::cout << "Retreated to " << report.town << ": the troops are lost" << std::endl;
+                }
+            }
+            // The enemy army that stays keeps its survivors (the computer's side splits its stacks over slots: they are pooled by creature).
+            if ( !playedWon && defender != nullptr && report.outcome != Game::CombatOutcome::BOTH_DIED ) {
+                std::map<int32_t, int32_t> pool;
+                for ( size_t slot = 0; slot < 7; ++slot )
+                    if ( report.creature[1][slot] >= 0 )
+                        pool[report.creature[1][slot]] += report.left[1][slot];
+                std::vector<std::pair<uint16_t, uint16_t>> kept;
+                std::vector<uint8_t> keptSlots;
+                for ( size_t k = 0; k < defender->creatures.size(); ++k ) {
+                    int32_t & available = pool[defender->creatures[k].first];
+                    const int32_t take = std::min<int32_t>( defender->creatures[k].second, available );
+                    available -= take;
+                    if ( take <= 0 )
+                        continue;
+                    kept.emplace_back( defender->creatures[k].first, static_cast<uint16_t>( take ) );
+                    if ( k < defender->slots.size() )
+                        keptSlots.push_back( defender->slots[k] );
+                }
+                defender->creatures = kept;
+                defender->slots = keptSlots;
+            }
+            // A hero of the played army that fell stays in it as a tombstone when the army won.
+            if ( playedWon )
+                for ( size_t i = 0; i < army.size(); ++i )
+                    if ( army[i].hero && report.lost[0][i] > 0 && report.left[0][i] <= 0 )
+                        if ( Kingdom::HeroState * fallen = heroStateOf( slotHero( army[i] ) ); fallen != nullptr ) {
+                            fallen->dead = true;
+                            std::cout << "The hero fell and stays in the army as a tombstone" << std::endl;
+                        }
+            // C12d (COMBAT.md 25): the winning hero's Resurrection (FUN_007FBA50: a share of the army's own fallen comes back) and Necromancy (FUN_007FBB50:
+            // skeletons from the defeated army), both before the experience is shared. Needs a hero of the played army that is alive.
+            std::vector<std::string> notes;
+            const auto replaceText = []( std::string text, const std::string & token, const std::string & value ) {
+                for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
+                    text.replace( at, token.size(), value );
+                return text;
+            };
+            if ( playedWon && heroPlayed && heroPlayer < kingdom.heroes.size() && !kingdom.heroes[heroPlayer].dead ) {
+                const Kingdom::HeroState & hero = kingdom.heroes[heroPlayer];
+                const H4Map::Hero & mapHero = map.heroes[kingdom.activeHero];
+                const int32_t level = levelOfExperience( std::max( hero.experience, experienceForLevel( mapHero.startLevel ) ) );
+                const std::string heroName = heroDisplayName( mapHero, map.gameSeed );
+                // Headless: H4_COMBAT_NECRO=<Necromancy mastery>,<Resurrection mastery> (0..4, -1 none) gives the hero those.
+                std::array<int32_t, 2> testMastery{ -2, -2 };
+                if ( const char * given = std::getenv( "H4_COMBAT_NECRO" ) )
+                    std::sscanf( given, "%d,%d", &testMastery[0], &testMastery[1] );
+                // Undead, mechanical and elemental creatures are neither resurrected nor raised.
+                const auto unliving = []( const int32_t creature ) {
+                    for ( const char * ability : creatureAbilities( creature ) ) {
+                        const std::string name = ability;
+                        if ( name == "undead" || name == "mechanical" || name == "elemental" )
+                            return true;
+                    }
+                    return false;
+                };
+                const auto addToArmy = [&]( const int32_t creature, const int32_t count ) {
+                    for ( ArmySlotInfo & slot : army )
+                        if ( !slot.hero && slot.creature == creature && slot.count > 0 ) {
+                            slot.count += count;
+                            return;
+                        }
+                    for ( ArmySlotInfo & slot : army )
+                        if ( slot.empty() ) {
+                            slot.hero = false;
+                            slot.creature = creature;
+                            slot.count = count;
+                            return;
+                        }
+                };
+                // Resurrection 0x00989230: 20, 30, 40, 45, 50 % of the friendly creatures that died.
+                if ( const int32_t mastery = testMastery[1] > -2 ? testMastery[1] : masteryOf( hero.skills, 23 ); mastery >= 0 && mastery < 5 ) {
+                    static constexpr std::array<int32_t, 5> percent{ 20, 30, 40, 45, 50 };
+                    int32_t raised = 0;
+                    for ( size_t slot = 0; slot < 7; ++slot ) {
+                        const int32_t creature = report.creature[0][slot];
+                        if ( creature < 0 || report.lost[0][slot] <= 0 || unliving( creature ) )
+                            continue;
+                        const int32_t count = report.lost[0][slot] * percent[static_cast<size_t>( mastery )] / 100;
+                        if ( count > 0 ) {
+                            addToArmy( creature, count );
+                            raised += count;
+                        }
+                    }
+                    if ( raised > 0 )
+                        notes.push_back( replaceText( Game::Town::stringsText( "resurrection.misc" ), "%hero_name", heroName ) );
+                }
+                // Necromancy: 10, 15, 20, 25, 30 % (0x00989200) of the defeated army's strength - the experience values of its fallen creatures - as skeletons,
+                // at most 40, 80, 120, 160, 200 experience points of them (0x0099039C) plus a tenth of that per level above the first, and no more than
+                // there were fallen creatures to raise them from.
+                if ( const int32_t mastery = testMastery[0] > -2 ? testMastery[0] : masteryOf( hero.skills, 29 ); mastery >= 0 && mastery < 5 ) {
+                    static constexpr std::array<int32_t, 5> percent{ 10, 15, 20, 25, 30 };
+                    static constexpr std::array<int32_t, 5> limit{ 40, 80, 120, 160, 200 };
+                    const int32_t cap = limit[static_cast<size_t>( mastery )] + ( level - 1 ) * limit[static_cast<size_t>( mastery )] / 10;
+                    int64_t strength = 0;
+                    int32_t eligible = 0;
+                    for ( size_t slot = 0; slot < 7; ++slot ) {
+                        const int32_t creature = report.creature[1][slot];
+                        if ( creature < 0 || report.lost[1][slot] <= 0 || unliving( creature ) )
+                            continue;
+                        const int64_t share = static_cast<int64_t>( report.lost[1][slot] ) * AdvActor::creatureStrength( creature ) * percent[static_cast<size_t>( mastery )] / 100;
+                        if ( share > 0 ) {
+                            strength += share;
+                            eligible += report.lost[1][slot];
+                        }
+                    }
+                    strength = std::min<int64_t>( strength, cap );
+                    const Game::Town::CreatureInfo * skeleton = Game::Town::creatureInfo( "skeleton" );
+                    if ( skeleton != nullptr && skeleton->experience > 0 && strength > 0 ) {
+                        const int32_t count = std::min<int32_t>( eligible, static_cast<int32_t>( ( skeleton->experience / 2 + strength ) / skeleton->experience ) );
+                        if ( count > 0 ) {
+                            addToArmy( skeleton->id, count );
+                            std::string text = replaceText( Game::Town::stringsText( "necromancy.misc" ), "%hero_name", heroName );
+                            text = replaceText( text, "%creatures", std::to_string( count ) + " " + ( count == 1 ? skeleton->name : skeleton->plural ) );
+                            notes.push_back( text );
+                        }
+                    }
+                }
+            }
+            for ( const std::string & note : notes ) {
+                std::cout << note << std::endl;
+                if ( std::getenv( "H4_COMBAT_SHOT" ) == nullptr )
+                    Game::showAdventureMessage( "", note, {} );
+            }
+            // The experience.
+            if ( playedWon && heroPlayed && heroPlayer < kingdom.heroes.size() ) {
+                int64_t gained = 0;
+                for ( size_t slot = 0; slot < 7; ++slot ) {
+                    if ( report.creature[1][slot] < 0 || report.lost[1][slot] <= 0 )
+                        continue;
+                    if ( const Game::Town::CreatureInfo * info = Game::Town::creatureInfoById( report.creature[1][slot] ) )
+                        gained += static_cast<int64_t>( info->experience ) * report.lost[1][slot];
+                }
+                Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+                const int32_t top = experienceForLevel( 70 );
+                state.experience = static_cast<int32_t>( std::min<int64_t>( top, state.experience + gained ) );
+                std::cout << "Battle won: " << gained << " experience, now " << state.experience << " (level " << levelOfExperience( state.experience ) << ")" << std::endl;
+            }
+            // C12d: the artifacts the beaten hero carried (FUN_007FC1F0 takes each loser's pack and equipment) go to the winner's pack, with the "Spoils of War"
+            // message (post_combat_booty; 🟡 the original has them dragged onto a portrait - here they land in the backpack).
+            if ( playedWon && defenderHero >= 0 && heroPlayer < kingdom.heroes.size() ) {
+                if ( Kingdom::HeroState * beaten = heroStateOf( defenderHero ); beaten != nullptr && !beaten->artifacts.empty() ) {
+                    const std::vector<std::string> booty = beaten->artifacts;
+                    beaten->artifacts.clear();
+                    kingdom.heroes[heroPlayer].artifacts.insert( kingdom.heroes[heroPlayer].artifacts.end(), booty.begin(), booty.end() );
+                    std::cout << "Spoils of war: " << booty.size() << " artifacts" << std::endl;
+                    if ( std::getenv( "H4_COMBAT_SHOT" ) == nullptr )
+                        Game::showAdventureMessage( Game::Town::stringsText( "post_combat_booty_title" ),
+                                                    Game::Town::stringsText( booty.size() == 1 ? "post_combat_booty_text_singular" : "post_combat_booty_text_plural" ), {}, booty );
+                }
+            }
+            // The loser leaves the map.
+            if ( playedWon || report.outcome == Game::CombatOutcome::BOTH_DIED ) {
+                if ( defenderHero >= 0 && static_cast<size_t>( defenderHero ) < map.heroes.size() )
+                    hideHero( static_cast<size_t>( defenderHero ) );
+                if ( defender != nullptr ) {
+                    defender->creatures.clear();
+                    defender->slots.clear();
+                    defender->level = -1;
+                }
+            }
+            if ( !playedWon ) {
+                // The played army lost everything (its hero fell, or all its creatures did).
+                if ( heroPlayed )
+                    hideHero( kingdom.activeHero );
+                else if ( playingArmy ) {
+                    H4Map::ArmyStack & stack = map.armies[*kingdom.activeArmy];
+                    stack.creatures.clear();
+                    stack.level = -1;
+                    kingdom.parkedArmies.erase( *kingdom.activeArmy );
+                }
+                const size_t lostHero = heroPlayed ? kingdom.activeHero : map.heroes.size();
+                for ( const size_t hero : ownHeroes )
+                    if ( hero != lostHero && map.heroes[hero].level >= 0 ) {
+                        kingdom.requestedHero = hero;
+                        handOver = true;
+                        return true;
+                    }
+                for ( const size_t other : ownArmies )
+                    if ( ( !playingArmy || other != *kingdom.activeArmy ) && !map.armies[other].creatures.empty() && map.armies[other].level >= 0 ) {
+                        kingdom.requestedArmy = other;
+                        handOver = true;
+                        return true;
+                    }
+                goIdle(); // 🟡 the player's last army: defeat is not modelled
+                handOver = true;
+                return true;
+            }
             return true;
         };
         // A played army without a hero walks as its leader (armyLeader, taken when the screen was
@@ -13579,6 +15724,9 @@ namespace Game
                     state.lighthouse = sea && ownsLighthouse;
                     state.movement = movement;
                     state.restMovement = restMovement;
+                    // K3d: a row whose members changed goes at its slowest member's land movement left (FUN_00641E10).
+                    if ( changed )
+                        state.refreshLand();
                 };
                 const bool anyStack = std::any_of( row.slots.begin(), row.slots.end(), []( const ArmySlotInfo & slot ) { return !slot.empty(); } );
                 if ( !heroes[r].empty() ) {
@@ -13627,6 +15775,8 @@ namespace Game
                         for ( size_t i = 0; i < troops.size(); ++i )
                             troops[i] = { false, row.slots[i].creature, row.slots[i].count, -1 };
                         heroless[r] = addHeroless( troops, row.tile.row, row.tile.col, heroLevel, movement );
+                        for ( size_t i = 0; i < troops.size(); ++i ) // K3d: each member keeps what it has left
+                            kingdom.parkedArmies[*heroless[r]].army[i].landShare = row.slots[i].landShare;
                         putAboard( kingdom.parkedArmies[*heroless[r]] );
                     }
                 }
@@ -13781,10 +15931,14 @@ namespace Game
                 if ( !state->started ) {
                     state->started = true;
                     state->experience = std::max( state->experience, experienceForLevel( otherHero->startLevel ) );
+                    state->level = levelOfExperience( state->experience );
+                    state->combatOfferLevel = otherHero->combatOfferLevel;
                     state->damage += otherHero->attackBonus;
                     state->defense += otherHero->defenseBonus;
                     state->speed += otherHero->speedBonus;
                     state->spellPoints += otherHero->spellPointsBonus;
+                    for ( const int32_t spell : startingSpells( *otherHero ) )
+                        state->spells.insert( spell );
                 }
                 if ( !state->skillsSet ) {
                     state->skills = startingSkills( *otherHero );
@@ -13942,9 +16096,108 @@ namespace Game
                         battle.level = heroLevel;
                         battle.row = heroRow;
                         battle.col = heroCol;
-                        Game::showCombatScreen( battle );
+                        Game::CombatReport report;
+                        Game::showCombatScreen( battle, &report );
                         clearBattleBonuses();
+                        // C12b headless: H4_COMBAT_END makes the battle's result apply, and the map's state is reported.
+                        bool handOver = false;
+                        H4Map::ArmyStack * fought = armyToFight->army ? &map.armies[*armyToFight->army] : nullptr;
+                        const bool applied = applyBattleResult( report, fought, -1, handOver );
+                        takePendingLevelUps(); // K1
+                        if ( applied ) {
+                            std::cout << "Result applied (" << ( handOver ? "the played army is gone" : "the played army stays" ) << "): army slots";
+                            for ( const ArmySlotInfo & slot : army )
+                                std::cout << " " << ( slot.hero ? std::string( "hero" ) : slot.empty() ? std::string( "-" ) : std::to_string( slot.count ) + "x#" + std::to_string( slot.creature ) );
+                            std::cout << "; the enemy army " << ( fought != nullptr && fought->creatures.empty() ? "left the map" : "is still there" ) << std::endl;
+                        }
                     }
+                }
+                // A4 headless: H4_TEST_SUMMON_SHIP=1 casts Summon Ship (=give first puts an empty ship of the player's on the map's first sea tile).
+                if ( const char * shipSpec = std::getenv( "H4_TEST_SUMMON_SHIP" ); shipSpec != nullptr && heroPlayer < kingdom.heroes.size() ) {
+                    if ( std::string( shipSpec ) == "give" )
+                        for ( int32_t r = 0; r < map.dimension && map.ships.size() < 1000; ++r ) {
+                            bool placed = false;
+                            for ( int32_t c = 0; c < map.dimension && !placed; ++c )
+                                if ( seaWater( map, heroLevel, r, c ) ) {
+                                    map.ships.push_back( { r, c, heroLevel, heroPlayer, 6, false } );
+                                    placed = true;
+                                }
+                            if ( placed )
+                                break;
+                        }
+                    if ( std::string( shipSpec ) == "give" ) {
+                        // The test stands the army on the nearest land tile by the sea (only the position the spell reads).
+                        int64_t nearest = -1;
+                        TileCoord coast{ heroRow, heroCol };
+                        for ( int32_t r = 1; r + 1 < map.dimension; ++r )
+                            for ( int32_t c = 1; c + 1 < map.dimension; ++c ) {
+                                if ( seaWater( map, heroLevel, r, c ) || !( seaWater( map, heroLevel, r + 1, c ) || seaWater( map, heroLevel, r, c + 1 ) || seaWater( map, heroLevel, r - 1, c ) || seaWater( map, heroLevel, r, c - 1 ) ) )
+                                    continue;
+                                const int64_t dr = r - heroRow, dc = c - heroCol;
+                                if ( nearest < 0 || dr * dr + dc * dc < nearest ) {
+                                    nearest = dr * dr + dc * dc;
+                                    coast = { r, c };
+                                }
+                            }
+                        heroRow = coast.row;
+                        heroCol = coast.col;
+                    }
+                    const char * refusal = summonShip( kingdom.heroes[heroPlayer] );
+                    std::cout << "Summon Ship at " << heroRow << "," << heroCol << ": " << ( refusal == nullptr ? std::string( "cast" ) : std::string( refusal ) ) << std::endl;
+                }
+                // A3 headless: H4_TEST_MIRE=1 lists the armies Mire could go on (within 15 tiles) and casts it on the first.
+                if ( std::getenv( "H4_TEST_MIRE" ) != nullptr ) {
+                    std::optional<TileCoord> first;
+                    for ( const auto & [tile, enemy] : enemyAt ) {
+                        const double dr = tile.row - heroRow, dc = tile.col - heroCol;
+                        std::cout << "Mire target " << tile.row << "," << tile.col << " (distance " << std::sqrt( dr * dr + dc * dc ) << "): "
+                                  << ( mireTarget( tile ) ? "valid" : "not valid" ) << std::endl;
+                        if ( !first && mireTarget( tile ) )
+                            first = tile;
+                    }
+                    if ( first ) {
+                        castMire( *first );
+                        std::cout << "Mire again on it: " << ( mireTarget( *first ) ? "valid" : "not valid" ) << std::endl;
+                    }
+                }
+                // A6 headless: H4_TEST_MANA=1 casts Mana's effect (with H4_TEST_TARGET_SHOT the dialog is saved) and prints the hero's spell points.
+                if ( std::getenv( "H4_TEST_MANA" ) != nullptr && heroPlayer < kingdom.heroes.size() ) {
+                    const int32_t before = kingdom.heroes[heroPlayer].currentSpellPoints();
+                    const int32_t result = manaArmy( true );
+                    std::cout << "Mana: " << ( result == 1 ? "cast" : "no targets" ) << ", spell points " << before << " -> " << kingdom.heroes[heroPlayer].currentSpellPoints()
+                              << std::endl;
+                }
+                // A2 headless: H4_TEST_BOOST=<spell> casts that boost on the army until every member has it, then once more (no target).
+                if ( const char * boostSpec = std::getenv( "H4_TEST_BOOST" ); boostSpec != nullptr ) {
+                    const int32_t spell = std::atoi( boostSpec );
+                    std::cout << "Boost " << Game::Spells::info( spell ).name << ":";
+                    for ( int32_t guard = 0; guard < 8; ++guard ) {
+                        const int32_t result = boostArmy( spell, false );
+                        std::cout << " " << ( result == 1 ? "cast" : "no targets" );
+                        if ( result != 1 )
+                            break;
+                    }
+                    std::cout << "; effects";
+                    for ( const ArmySlotInfo & slot : army ) {
+                        std::cout << " [";
+                        for ( const int32_t effect : slot.spellEffects )
+                            std::cout << Game::Spells::info( effect ).name;
+                        std::cout << "]";
+                    }
+                    std::cout << std::endl;
+                }
+                // A1 headless: H4_TEST_HEAL=<spell>,<wounds>[,<level>] wounds every creature stack of the army and casts that heal on it.
+                if ( const char * healSpec = std::getenv( "H4_TEST_HEAL" ); healSpec != nullptr && heroPlayer < kingdom.heroes.size() ) {
+                    int32_t spell = 0, wounds = 0, level = 1;
+                    std::sscanf( healSpec, "%d,%d,%d", &spell, &wounds, &level );
+                    for ( ArmySlotInfo & slot : army )
+                        if ( !slot.empty() )
+                            slot.wounds = wounds;
+                    const bool healed = healArmy( spell, level, kingdom.heroes[heroPlayer], std::getenv( "H4_TEST_TARGET_SHOT" ) != nullptr ) == 1;
+                    std::cout << "Heal " << Game::Spells::info( spell ).name << " (" << ( healed ? "cast" : "no targets" ) << "): wounds";
+                    for ( const ArmySlotInfo & slot : army )
+                        std::cout << " " << ( slot.empty() ? std::string( "-" ) : std::to_string( slot.wounds ) );
+                    std::cout << std::endl;
                 }
                 // "walk:<row>,<col>:<ms>:<days>": then End Turn that many times and report the
                 // kingdom's materials and the date - the daily income without a mouse.
@@ -13954,6 +16207,7 @@ namespace Game
                     for ( int32_t day = std::atoi( daysSpec + 1 ); day > 0; --day )
                         startNewDay( map, kingdom );
                     easedTerrainMask = !playingArmy && heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].terrainEaseMask() : 0;
+                    terrainDiscount = armyTerrainDiscount(); // K3
                     const Materials & after = kingdom.materials[heroPlayer];
                     std::cout << "after " << std::atoi( daysSpec + 1 ) << " days (day " << kingdom.day % 7 + 1 << " of week " << kingdom.day / 7 % 4 + 1 << ", month "
                               << kingdom.day / 28 + 1 << "): gained";
@@ -14014,11 +16268,13 @@ namespace Game
                             const std::function<void()> dialog = std::move( visitDialog );
                             visitDialog = nullptr;
                             dialog();
+                            takePendingLevelUps(); // K1
                         }
                         if ( shownPath.empty() )
                             break; // arrived, or the visit ended the journey
                         startNewDay( map, kingdom );
                         easedTerrainMask = !playingArmy && heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].terrainEaseMask() : 0;
+                        terrainDiscount = armyTerrainDiscount(); // K3
                     }
                     if ( pendingRelocation ) {
                         std::cout << "  would be taken to " << pendingRelocation->tile.row << "," << pendingRelocation->tile.col << " on level " << pendingRelocation->level << std::endl;
@@ -14576,13 +16832,14 @@ namespace Game
                     }
                     Kingdom::HeroState * student = heroStateOf( studentIndex() );
                     const int32_t mastery = masteryOf( student->skills, teaches ) + 1;
-                    setSkillMastery( student->skills, teaches, mastery );
                     student->studied.insert( { town.object, courses[static_cast<size_t>( picked )] } );
                     gold -= fee;
                     std::cout << title << ": learned " << skillDisplayName( teaches, mastery ) << std::endl;
                     Game::showAdventureMessage( title, heroText( Game::Town::stringsText( "learned_skill_university.dialog" ),
                                                                  { { "%skill_name", skillDisplayName( teaches, mastery ) } } ),
                                                 {} );
+                    // FUN_00840902: the message, then FUN_00730DA0 (shown: the spells it gives, the class, their messages).
+                    learnFor( static_cast<size_t>( studentIndex() ), *student, teaches, mastery, true );
                 }
             };
             // The Mana Vortex (FUN_008B9F40) past the town screen's checks: every hero of the garrison and
@@ -14698,7 +16955,7 @@ namespace Game
                     const int32_t level = state != nullptr ? levelOfExperience( state->experience ) : 1;
                     view.name = heroDisplayName( shownHero, map.gameSeed );
                     view.classLine = "Level " + std::to_string( level )
-                                     + ( shownHero.mainClass < heroClassNames.size() ? std::string( " " ) + heroClassNames[shownHero.mainClass] : std::string() );
+                                     + classLabel( shownHero.heroClass, shownHero.mainClass );
                     view.health = std::to_string( ( 100 * ( ( 100 * level - 100 ) / 10 + 100 ) ) / 100 );
                     view.damage = std::to_string( 16 + ( 16 * level - 16 ) / 10 ) + "-" + std::to_string( 24 + ( 24 * level - 24 ) / 10 );
                     view.mana = std::to_string( shownState.currentSpellPoints() ) + " / " + std::to_string( shownState.maxSpellPoints() );
@@ -14716,7 +16973,11 @@ namespace Game
                         view.damage = ( *row )[8] + "-" + ( *row )[9];
                         view.mana = ( *row )[15] + " / " + ( *row )[15];
                     }
-                    view.move = std::to_string( dailyLandMovement / 100 ) + " / " + std::to_string( dailyLandMovement / 100 );
+                    // K3d: the stack's own rest and day (FUN_0064CC00), as a member by itself (🟡 its army's multiplier and boosts left out).
+                    Kingdom::HeroState alone;
+                    alone.army[0] = { false, slot.creature, slot.count };
+                    alone.army[0].landShare = slot.landShare;
+                    view.move = std::to_string( alone.memberLeftLand( alone.army[0] ) / 100 ) + " / " + std::to_string( alone.memberDayLand( alone.army[0] ) / 100 );
                     std::vector<std::pair<int32_t, std::string>> icons;
                     for ( const char * ability : creatureAbilities( slot.creature ) )
                         if ( icons.size() < 8 )
@@ -14761,7 +17022,8 @@ namespace Game
                 Kingdom::HeroState & state = kingdom.parked[index];
                 state.started = true;
                 state.experience = experienceForLevel( 1 );
-                state.skills = startingSkills( hired );
+                state.level = 1;
+                learnClassSkills( hired, state.skills, state.spells, skillSeedOf( map, kingdom ) ); // K1b: FUN_00728960, a magic class's first spell
                 state.skillsSet = true;
                 state.armyFilled = true;
                 gold -= classes[static_cast<size_t>( choice.heroClass )].price;
@@ -14933,8 +17195,7 @@ namespace Game
                                                        [&source]( const Kingdom::HeroState::TimedBonus & bonus ) { return bonus.source == source; } );
                     bool changed = false;
                     if ( running == visiting->movementBonuses.end() ) {
-                        visiting->movement += 500;
-                        visiting->movementBonuses.push_back( { 500, 7, source } );
+                        visiting->addMovementBonus( { 500, 7, source } ); // K3d
                         changed = true;
                     }
                     else if ( running->days < 7 ) {
@@ -15042,7 +17303,7 @@ namespace Game
                     for ( size_t i = 0; i < from.size(); ++i )
                         if ( !from[i].empty() )
                             slots[i] = { from[i].hero, from[i].hero ? -1 : from[i].creature, from[i].hero ? 0 : from[i].count, from[i].hero ? from[i].heroIndex : -1, {},
-                                         from[i].hero ? std::vector<std::string>{} : from[i].artifacts };
+                                         from[i].hero ? std::vector<std::string>{} : from[i].artifacts, from[i].wounds, from[i].spellEffects, from[i].landShare };
                     return slots;
                 };
                 const auto fromSlots = []( const std::array<ArmySlotInfo, 7> & from ) {
@@ -15050,7 +17311,7 @@ namespace Game
                     for ( size_t i = 0; i < from.size(); ++i )
                         if ( !from[i].empty() )
                             army[i] = { from[i].hero, from[i].hero ? -1 : from[i].creature, from[i].hero ? 0 : from[i].count, from[i].hero ? from[i].heroIndex : -1,
-                                        from[i].hero ? std::vector<std::string>{} : from[i].artifacts };
+                                        from[i].hero ? std::vector<std::string>{} : from[i].artifacts, from[i].wounds, from[i].spellEffects, from[i].landShare };
                     return army;
                 };
                 std::array<ArmySlotInfo, 7> upper = toSlots( garrison );
@@ -15242,6 +17503,10 @@ namespace Game
                 context.caravanSources = [&, dwellingName, caravanDays, sourceObjects, placeEntry]() {
                     std::vector<Game::CaravanSource> sources;
                     sourceObjects->clear();
+                    // FUN_00688220 fills both lists only when the town is the viewer's (owner == the player
+                    // in turn); another player's town, opened through Grandmaster Scouting, shows them empty.
+                    if ( map.objects[town.object].owner != heroPlayer )
+                        return sources;
                     for ( const size_t other : caravanTowns( static_cast<uint8_t>( heroPlayer ) ) )
                         if ( other != town.object ) {
                             sources.push_back( placeEntry( other, caravanDays( other ) ) );
@@ -15266,6 +17531,8 @@ namespace Game
                 context.caravanDestinations = [&, destinationObjects, placeEntry]() {
                     std::vector<Game::CaravanSource> destinations;
                     destinationObjects->clear();
+                    if ( map.objects[town.object].owner != heroPlayer )
+                        return destinations;
                     for ( const size_t other : caravanTowns( static_cast<uint8_t>( heroPlayer ) ) )
                         if ( other != town.object ) {
                             destinations.push_back( placeEntry( other, caravanRoute( town.object, other, static_cast<uint8_t>( heroPlayer ) ) ) );
@@ -15315,6 +17582,7 @@ namespace Game
             const std::string modelBefore = map.objects[town.object].name;
             const int32_t picked = Game::showTownScreen( town.faction, town.terrain, town.name, context );
             learnGuildSpells(); // who came out or went in, and what was built, as the original does on each change
+            takePendingLevelUps(); // K1: a Battle Academy's experience
             if ( shipLaunched )
                 refreshAfterVisit();
             townSwitch.reset();
@@ -15855,6 +18123,129 @@ namespace Game
                 std::cout << "Quest test: gold " << kingdom.materials[heroPlayer][H4Map::MATERIAL_GOLD] << std::endl;
                 std::_Exit( EXIT_SUCCESS );
             }
+            // H4_TEST_RIGHT_CLICK=<row>,<col>[;<row>,<col>...] (tests only, with --play-map): the right-click on those tiles of the shown level,
+            // printed (H4_RIGHT_CLICK_SHOT=<file> saves the last popup instead of waiting for the button); then the game ends.
+            if ( const char * tiles = std::getenv( "H4_TEST_RIGHT_CLICK" ); tiles != nullptr ) {
+                std::setvbuf( stdout, nullptr, _IONBF, 0 );
+                if ( std::getenv( "H4_TEST_RIGHT_CLICK_KNOWN" ) != nullptr ) // every object known to the player, as after a visit
+                    for ( H4Map::PlacedObject & object : map.objects )
+                        object.knownBy |= static_cast<uint8_t>( heroPlayer < 6 ? 1u << heroPlayer : 0u );
+                std::stringstream list( tiles );
+                std::string entry;
+                while ( std::getline( list, entry, ';' ) ) {
+                    int32_t row = -1, col = -1;
+                    if ( std::sscanf( entry.c_str(), "%d,%d", &row, &col ) == 2 && !mapRightClick( TileCoord{ row, col }, engine4heroes::Point{ display.width() / 2, 100 } ) )
+                        std::cout << "Right click " << row << "," << col << ": nothing" << std::endl;
+                }
+                std::_Exit( EXIT_SUCCESS );
+            }
+            // H4_TEST_INCOME=<estates>,<mining>,<level> (tests only, with --play-map, masteries 0-4 or -1): K4 - the played hero gets those
+            // masteries and level; its production on days 1..10, the kingdom's daily income and the materials after a new day are printed.
+            if ( const char * spec = std::getenv( "H4_TEST_INCOME" ); spec != nullptr && heroPlayed && heroPlayer < kingdom.heroes.size() ) {
+                std::setvbuf( stdout, nullptr, _IONBF, 0 );
+                int32_t estates = -1, mining = -1, level = 1;
+                std::sscanf( spec, "%d,%d,%d", &estates, &mining, &level );
+                Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+                if ( !state.skillsSet ) {
+                    state.skills = startingSkills( startingHero );
+                    state.skillsSet = true;
+                }
+                state.skills.erase( std::remove_if( state.skills.begin(), state.skills.end(), []( const auto & skill ) { return skill.first == 18 || skill.first == 19; } ),
+                                    state.skills.end() );
+                if ( estates >= 0 )
+                    state.skills.emplace_back( 18, estates );
+                if ( mining >= 0 )
+                    state.skills.emplace_back( 19, mining );
+                state.level = level;
+                for ( int32_t day = 1; day <= 10; ++day ) {
+                    const std::array<int32_t, H4Map::MATERIAL_COUNT> produced = heroProduction( state.skills, level, day );
+                    std::cout << "Income test: day " << day << ":";
+                    for ( const int32_t amount : produced )
+                        std::cout << " " << amount;
+                    std::cout << std::endl;
+                }
+                const auto printMaterials = [&]( const char * what, const std::array<int32_t, H4Map::MATERIAL_COUNT> & materials ) {
+                    std::cout << "Income test: " << what << ":";
+                    for ( const int32_t amount : materials )
+                        std::cout << " " << amount;
+                    std::cout << std::endl;
+                };
+                printMaterials( "kingdom per day", dailyIncome( map, kingdom, heroPlayer ) );
+                printMaterials( "materials before", kingdom.materials[heroPlayer] );
+                startNewDay( map, kingdom );
+                printMaterials( "materials after a new day", kingdom.materials[heroPlayer] );
+                std::_Exit( EXIT_SUCCESS );
+            }
+            // H4_TEST_MOVE=<creature>,<count>[;...] (tests only, with --play-map): K3d - the played army's creature slots become those
+            // stacks; after a new day each member's own, day and rest are printed, then again after 1000 points walked and after the
+            // slowest creature stack leaves; then the game ends.
+            if ( const char * stacks = std::getenv( "H4_TEST_MOVE" ); stacks != nullptr && heroPlayer < kingdom.heroes.size() ) {
+                std::setvbuf( stdout, nullptr, _IONBF, 0 );
+                Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+                for ( ArmySlotInfo & slot : state.army )
+                    if ( !slot.hero )
+                        slot = {};
+                std::stringstream list( stacks );
+                std::string entry;
+                while ( std::getline( list, entry, ';' ) ) {
+                    int32_t creature = -1, count = 0;
+                    if ( std::sscanf( entry.c_str(), "%d,%d", &creature, &count ) != 2 )
+                        continue;
+                    for ( ArmySlotInfo & slot : state.army )
+                        if ( slot.empty() ) {
+                            slot = { false, creature, count };
+                            break;
+                        }
+                }
+                state.newDayLand();
+                state.movement = state.dailyMovement();
+                const auto print = [&]( const char * when ) {
+                    std::cout << "Move test (" << when << "): army " << state.movement << " of " << state.dailyLand() << ";";
+                    for ( const ArmySlotInfo & slot : state.army )
+                        if ( !slot.empty() )
+                            std::cout << " " << ( slot.hero ? std::string( "hero" ) : creatureName( slot.creature, true ) ) << " own " << state.memberOwnLand( slot ) << " day "
+                                      << state.memberDayLand( slot ) << " left " << state.memberLeftLand( slot ) << ";";
+                    std::cout << std::endl;
+                };
+                print( "new day" );
+                state.spendLand( 1000 );
+                print( "after 1000" );
+                ArmySlotInfo * slowest = nullptr;
+                for ( ArmySlotInfo & slot : state.army )
+                    if ( !slot.empty() && !slot.hero && ( slowest == nullptr || state.memberDayLand( slot ) < state.memberDayLand( *slowest ) ) )
+                        slowest = &slot;
+                if ( slowest != nullptr ) {
+                    *slowest = {};
+                    state.refreshLand();
+                    print( "slowest gone" );
+                }
+                state.addMovementBonus( { 500, 7, "test" } );
+                print( "booster 500" );
+                std::_Exit( EXIT_SUCCESS );
+            }
+            // H4_TEST_LEVEL_UP=<experience> (tests only, with --play-map): the played hero gets that much experience and takes its level-ups
+            // (H4_LEVEL_UP_PICK / H4_LEVEL_UP_SHOT choose or picture them), its skills and class are printed; then the game ends.
+            if ( const char * gain = std::getenv( "H4_TEST_LEVEL_UP" ); gain != nullptr && heroPlayed && heroPlayer < kingdom.heroes.size() ) {
+                std::setvbuf( stdout, nullptr, _IONBF, 0 );
+                Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+                const H4Map::Hero & hero = map.heroes[kingdom.activeHero];
+                const auto printSpells = [&state]() {
+                    std::cout << "Level test: spells";
+                    for ( const int32_t spell : state.spells )
+                        std::cout << " " << Game::Spells::info( spell ).name << ";";
+                    std::cout << std::endl;
+                };
+                std::cout << "Level test: " << heroDisplayName( hero, map.gameSeed ) << " level " << state.level << classLabel( hero.heroClass, hero.mainClass ) << std::endl;
+                printSpells();
+                state.experience += std::atoi( gain );
+                takePendingLevelUps();
+                std::cout << "Level test: now level " << state.level << " (experience " << state.experience << ")" << classLabel( hero.heroClass, hero.mainClass ) << ", skills";
+                for ( const auto & [skill, mastery] : panelSkillOrder( state.skills, 36 ) )
+                    std::cout << " " << skillDisplayName( skill, mastery );
+                std::cout << std::endl;
+                printSpells();
+                std::_Exit( EXIT_SUCCESS );
+            }
             // H4_TEST_VISIT_ALL=1 (tests only, with --play-map and H4_AUTO_YES): the played army visits every visitable
             // object of the map in turn through the visit dispatch (pickUpMaterial), dialogs not shown, and each is
             // printed as "Visit test: <type> | <model> | handled / NOTHING" - NOTHING when the visit set no dialog,
@@ -15921,6 +18312,67 @@ namespace Game
                     }
                 }
             }
+            // K3d: the played army goes at its slowest member's land movement left (FUN_00641E10), whatever changed its members
+            // (a battle's losses, recruits, creatures joining, the strip's moves).
+            if ( heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].armyFilled )
+                kingdom.heroes[heroPlayer].refreshLand();
+            // K3c: the army window's Army / Town button (ADVENTURE_MAP.md 63) - the played army's screen as from its ring; another army's
+            // screen on its own row (FUN_004B63E0, the same dialog, its changes kept); a town's screen through reopenTown below.
+            if ( armyViewRequest ) {
+                const ArmyViewRequest request = *armyViewRequest;
+                armyViewRequest.reset();
+                if ( request.kind == 1 ) {
+                    if ( const std::optional<int32_t> code = openArmyScreenFromMap() )
+                        return *code;
+                }
+                else if ( request.kind == 4 ) {
+                    kingdom.reopenTown = request.index;
+                    continue;
+                }
+                else if ( ( request.kind == 2 && request.index < map.heroes.size() ) || ( request.kind == 3 && request.index < map.armies.size() ) ) {
+                    Kingdom::HeroState * state = nullptr;
+                    if ( request.kind == 2 ) {
+                        state = heroStateOf( static_cast<int32_t>( request.index ) );
+                        if ( state != nullptr )
+                            fillArmy( *state, &map.heroes[request.index], nullptr );
+                    }
+                    else {
+                        state = &kingdom.parkedArmies[request.index];
+                        fillArmy( *state, nullptr, &map.armies[request.index] );
+                    }
+                    if ( state != nullptr ) {
+                        // A hero slot marked -1 ("the army's own hero") names the played hero on this screen: name the army's own here.
+                        std::array<ArmySlotInfo, 7> rows = state->army;
+                        if ( request.kind == 2 )
+                            for ( ArmySlotInfo & slot : rows )
+                                if ( slot.hero && slot.heroIndex < 0 )
+                                    slot.heroIndex = static_cast<int32_t>( request.index );
+                        showArmyScreen( {}, nullptr, &rows, 0 );
+                        if ( request.kind == 2 )
+                            for ( ArmySlotInfo & slot : rows )
+                                if ( slot.hero && slot.heroIndex == static_cast<int32_t>( request.index ) )
+                                    slot.heroIndex = -1;
+                        state->army = rows;
+                        if ( request.kind == 3 ) { // the army's record follows what was done on the screen
+                            H4Map::ArmyStack & stack = map.armies[request.index];
+                            stack.creatures.clear();
+                            stack.slots.clear();
+                            for ( size_t i = 0; i < rows.size(); ++i )
+                                if ( !rows[i].hero && rows[i].creature >= 0 && rows[i].count > 0 ) {
+                                    stack.creatures.emplace_back( static_cast<uint16_t>( rows[i].creature ), static_cast<uint16_t>( rows[i].count ) );
+                                    stack.slots.push_back( static_cast<uint8_t>( i ) );
+                                }
+                        }
+                    }
+                }
+                shownCursor = -2;
+                drawFrame();
+                drawArmyList( false );
+                drawArmyInfo( false );
+                drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                redraw();
+                continue;
+            }
             // A town picked in a town screen's list just before this screen was rebuilt.
             if ( kingdom.reopenTown ) {
                 const size_t object = *kingdom.reopenTown;
@@ -15937,6 +18389,12 @@ namespace Game
             // Escape deselects (heroes4.exe's adventure frame key handler FUN_004BE7B0, key 0x1B; UI.md "Escape on
             // the adventure map"): no army and no town selected, no path - it never leaves the game. The played
             // army is parked where it stands (Kingdom::requestedIdle, -7); with none played only a town is let go.
+            // A3: Escape or a right click ends a map spell's target mode without casting.
+            if ( mapSpellTargeting >= 0 && ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.MouseClickRight() ) ) {
+                mapSpellTargeting = -1;
+                shownCursor = -2;
+                continue;
+            }
             if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) ) {
                 if ( !idle ) {
                     kingdom.requestedIdle = true;
@@ -15971,6 +18429,24 @@ namespace Game
                 if ( !fpsVisible )
                     redraw();
             }
+            // F12 (the user's testing shortcut, 2026-10-15; not in heroes4.exe): the played hero gets the experience for its next level
+            // and takes the level-up (K1), dialog and all. Not while it walks or a visit's dialog waits.
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_F12 ) && heroPlayed && heroPlayer < kingdom.heroes.size() && pendingPath.empty()
+                 && heroPhase == HeroPhase::Stand && !visitDialog ) {
+                Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+                if ( state.started && state.level > 0 && state.level < 70 ) {
+                    state.experience = std::max( state.experience, experienceForLevel( state.level + 1 ) );
+                    std::cout << "F12: free level up to " << state.level + 1 << std::endl;
+                    Cursor::Get().SetThemes( Cursor::POINTER, true );
+                    takePendingLevelUps();
+                    shownCursor = -2;
+                    drawFrame();
+                    drawArmyList( false );
+                    drawArmyInfo( false );
+                    drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+                    redraw();
+                }
+            }
 
             // Help: a right press on a panel element shows its right-click text while held; a cursor
             // resting on one for a second shows its balloon, which goes when the cursor moves.
@@ -15990,6 +18466,12 @@ namespace Game
                 // A right click on an army on the map: its window (ADVENTURE_MAP.md 61).
                 if ( rightPressed && ( viewport & pointer ) && openArmyViewAt( screenToTile( pointer ) ) ) {
                     rightWasHeld = true; // the press that closed the window
+                    continue;
+                }
+                // K3b: anything else on the map - an object's help, the ground's description (ADVENTURE_MAP.md 63).
+                if ( rightPressed && ( viewport & pointer ) && mapRightClick( screenToTile( pointer ), pointer ) ) {
+                    rightWasHeld = ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_MASK( SDL_BUTTON_RIGHT ) ) != 0;
+                    redraw();
                     continue;
                 }
                 if ( rightPressed && !( viewport & pointer ) ) {
@@ -16340,8 +18822,21 @@ namespace Game
                         battle.row = enemyTile.row;
                         battle.col = enemyTile.col;
                     }
-                    Game::showCombatScreen( battle );
+                    Game::CombatReport report;
+                    Game::showCombatScreen( battle, &report );
                     clearBattleBonuses();
+                    // C12b: the battle's result on the map (the survivors, the experience, the loser leaving).
+                    {
+                        bool handOver = false;
+                        H4Map::ArmyStack * fought = enemy.army ? &map.armies[*enemy.army] : const_cast<H4Map::ArmyStack *>( defender );
+                        const bool rebuild = applyBattleResult( report, fought, enemy.hero ? static_cast<int32_t>( *enemy.hero ) : -1, handOver );
+                        takePendingLevelUps(); // K1: the battle's experience
+                        if ( rebuild ) {
+                            Cursor::Get().SetThemes( Cursor::POINTER, true );
+                            savedViewCenter = viewCenter;
+                            return handOver ? -7 : -6;
+                        }
+                    }
                     updateAmbientSounds();
                     shownCursor = -2;
                     hoverTile = TileCoord{ -1, -1 };
@@ -16367,6 +18862,7 @@ namespace Game
                     // the dialog is open (FUN_007A41B0 / FUN_007A4620, ADVENTURE_MAP.md 43z).
                     AudioManager::PlaySound( std::exchange( visitDialogSound, AudioId::NONE ) );
                     dialog();
+                    takePendingLevelUps(); // K1: experience the visit gave
                     updateAmbientSounds(); // a battle opened from the dialog (C1) silenced them
                     // A portal or tunnel taken: the army moves (FUN_00723E70 plays teleport_out, moves
                     // it, then teleport_in) and the screen is rebuilt around it on its level.
@@ -16506,6 +19002,7 @@ namespace Game
                 }
                 const bool evicted = startNewDay( map, kingdom, idle ? std::nullopt : std::optional<std::array<int32_t, 3>>( { heroRow, heroCol, heroLevel } ) );
                 easedTerrainMask = !playingArmy && heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].terrainEaseMask() : 0;
+                terrainDiscount = armyTerrainDiscount(); // K3
                 // The caravans that arrive with the new day (an army formed or joined at a gate redraws the map).
                 if ( settleCaravans() ) {
                     savedViewCenter = viewCenter;
@@ -16568,7 +19065,7 @@ namespace Game
                     if ( const char * shot = std::getenv( "H4_TEST_MENU_SHOT" ) )
                         Game::setObjectDialogPreview( shot );
                 }
-                if ( !menuButtons[i].disabled && ( testPress || events.MouseClickLeft( menuButtons[i].hit ) ) ) {
+                if ( !menuButtons[i].disabled && ( testPress || events.MouseClickLeft( menuButtons[i].hit ) || ( i == 3 && pendingBookSpell >= 0 ) ) ) {
                     menuClick = true;
                     // The two scroll menus first: the Game Menu's Kingdom Overview row (game_menu/kingdom_overview)
                     // opens the same window as the panel's Kingdom Overview button, its Marketplace row
@@ -16590,35 +19087,9 @@ namespace Game
                         Kingdom::HeroState & caster = kingdom.heroes[heroPlayer];
                         const H4Map::Hero & casterHero = map.heroes[kingdom.activeHero];
                         const int32_t casterLevel = levelOfExperience( std::max( caster.experience, experienceForLevel( casterHero.startLevel ) ) );
-                        // The adventure spells FUN_00508FD0 carries out here so far: 0x4C Mana (FUN_00506EE0),
-                        // 0x6C Pathfinding (FUN_00508DC0), 0x84 Endurance (FUN_00506190), 0xB5 Town Gate (FUN_005085E0). ❓ Not
-                        // yet: the heals (8, 0x38, 0x83, 0x8B; 0x1E, 0x58), the potion-like boosts (0x31, 0x39, 0x46,
-                        // 0x67, 0x74, 0x92, 0x99), Mire 0x65, Summon Ship 0x9E and Visions 0xB7.
-                        const auto castsHere = []( const int32_t spell ) { return spell == 0x4C || spell == 0x6C || spell == 0x84 || spell == 0xB5; };
-                        Game::SpellBookView book;
-                        book.spellPoints = caster.currentSpellPoints();
-                        book.maxSpellPoints = caster.maxSpellPoints();
-                        book.title = []( const std::string & item ) { return interfaceHelp( "spellbook", item ).first; };
-                        for ( const int32_t spell : caster.spells ) {
-                            const Game::Spells::Info & info = Game::Spells::info( spell );
-                            if ( info.level <= 0 )
-                                continue;
-                            const int32_t percent
-                                = Game::Spells::powerPercent( spell, masteryOf( caster.skills, Game::Spells::powerSkill( info.school ) ), masteryOf( caster.skills, 32 ) );
-                            const int32_t power = Game::Spells::power( spell, casterLevel, percent );
-                            Game::SpellBookSpell entry;
-                            entry.spell = spell;
-                            entry.cost = info.cost;
-                            entry.line = fillText( info.spellBookText, { { "Spell_Name", info.name },
-                                                                         { "Spell_name", info.name },
-                                                                         { "spell_name", info.name },
-                                                                         { "creatures", std::to_string( power ) + ( power == 1 ? " creature" : " creatures" ) },
-                                                                         { "power", std::to_string( power ) } } );
-                            entry.castable = info.adventure && castsHere( spell ) && info.cost <= book.spellPoints;
-                            book.spells.push_back( std::move( entry ) );
-                        }
                         Cursor::Get().SetThemes( Cursor::POINTER, true );
-                        const int32_t spell = Game::showSpellBook( book );
+                        // U4: a spell already picked in the army screen's book is cast without opening the book again.
+                        const int32_t spell = pendingBookSpell >= 0 ? std::exchange( pendingBookSpell, -1 ) : Game::showSpellBook( adventureBook( caster, casterHero, true, 5 ) );
                         hoveredMenuButton = -1;
                         pressedMenuButton = -1;
                         shownCursor = -2;
@@ -16629,11 +19100,12 @@ namespace Game
                             };
                             bool cast = false;
                             if ( spell == 0x4C ) {
-                                // Mana: the hero gains the spell's power at level 0 and 100% (FUN_00865200(0x4C, 0,
-                                // 100): 25) over its current points, with no cap. 🟡 With several heroes in the army
-                                // the original lets the player pick one; here it is the caster.
-                                caster.spellPointsLeft = caster.currentSpellPoints() + Game::Spells::power( spell, 0, 100 );
-                                cast = true;
+                                // Mana (manaArmy): a hero of the army, picked when there are several, gains 25 spell points.
+                                const int32_t manaResult = manaArmy( true );
+                                if ( manaResult == 1 )
+                                    cast = true;
+                                else if ( manaResult == 0 )
+                                    refuse( "no_spell_targets.misc" );
                             }
                             else if ( spell == 0x6C || spell == 0x84 ) {
                                 // Pathfinding: the army crosses every terrain at a plain's cost for the day. Endurance:
@@ -16643,53 +19115,122 @@ namespace Game
                                     refuse( "no_spell_targets.misc" );
                                 else {
                                     if ( spell == 0x84 )
-                                        caster.movement += 300;
+                                        caster.addOwnLand( 300 ); // K3d: 300 to every member, in its own points
                                     cast = true;
                                 }
                             }
+                            else if ( spell == 8 || spell == 0x38 || spell == 0x83 || spell == 0x1E || spell == 0x58 ) {
+                                // The heals (FUN_00506560 for Bind Wound 8, Heal 0x38, Regeneration 0x83; FUN_00507440 for Divine Intervention
+                                // 0x1E and Mass Healing 0x58). The army's members that are alive and wounded are the targets; none: the spell's
+                                // "no_spell_targets" message and nothing is spent. The healing is the spell's power for the caster
+                                // (vtable +0x5C, FUN_00865200); Regeneration, and a power at or over the wounds, takes them all. A single-target
+                                // spell with several wounded members asks which (t_dialog_adv_spell_target, U2); Mass Healing heals them all, each
+                                // by the power. 🟡 The chooser is the spell-target dialog (U2).
+                                const int32_t healResult = healArmy( spell, casterLevel, caster, true );
+                                if ( healResult == 1 )
+                                    cast = true;
+                                else if ( healResult == 0 )
+                                    refuse( "no_spell_targets.misc" );
+                            }
+                            else if ( spell == 0xB7 ) {
+                                // A5, Visions (FUN_00508FD0 case 0xB7): the caster takes effect 0xB7 (vtable +0xE4(0xB7, 1); here for the day) - its
+                                // scouting level is at least 3 (heroScouting) - then the cost and the animation (FUN_00505A70). No refusal.
+                                caster.dayEffects.insert( 0xB7 );
+                                refreshSight();
+                                cast = true;
+                            }
+                            else if ( spell == 0x9E ) {
+                                // A4: Summon Ship (summonShip).
+                                if ( const char * refusal = summonShip( caster ) )
+                                    refuse( refusal );
+                                else
+                                    cast = true;
+                            }
+                            else if ( spell == 0x65 ) {
+                                // A3: Mire waits for a target on the map (FUN_00508300): the cast cursor over an army it can go on, a click casts it
+                                // and spends the cost, Escape or a right click gives up.
+                                mapSpellTargeting = spell;
+                                shownCursor = -2;
+                            }
+                            else if ( spell == 0x31 || spell == 0x39 || spell == 0x46 || spell == 0x67 || spell == 0x74 || spell == 0x92 || spell == 0x99 ) {
+                                // A2: a boost on one member until its next battle (FUN_00507E00; boostArmy).
+                                const int32_t boostResult = boostArmy( spell, true );
+                                if ( boostResult == 1 )
+                                    cast = true;
+                                else if ( boostResult == 0 )
+                                    refuse( "no_spell_targets.misc" );
+                            }
                             else if ( spell == 0xB5 ) {
-                                // Town Gate (FUN_005085E0 -> FUN_007E4410): the nearest of the player's towns whose
-                                // gate the army can stand at - distance dx² + dy² + 65536 per level apart - takes
-                                // the army in (FUN_004F98C0); none: "no_town". The original first skips towns that
-                                // fail a test of its own (callback LAB_007E43C0, then "town_blocked_by_enemy" if
-                                // only those were left). 🟡 Here: the towns of the level on screen (`visitables`
-                                // holds only those), the test is not in, the town is not entered on arrival, and an army aboard a
-                                // ship is refused (the engine cannot leave its ship behind this way).
-                                std::optional<TileCoord> gate;
+                                // Town Gate (FUN_005085E0 -> FUN_007E4410; ADVENTURE_MAP.md §59, §59f): the nearest town of the caster's team, on any
+                                // level, whose gate the army can stand at - distance dx² + dy² + 65536 per level apart - takes the army (FUN_004F98C0).
+                                // The first pass skips a gate the filter LAB_007E43C0 refuses - its path cell has flag 0x100, which also sets the
+                                // "blocked" flag; 🟡 taken here as a gate next to an enemy army (wandering creatures, another team's hero). Nothing
+                                // but blocked towns: "town_blocked_by_enemy"; nothing at all: "no_town". 🟡 The town's buildings are not visited on
+                                // arrival (FUN_008961A0) and an army aboard a ship is refused.
+                                const auto hostile = [&]( const uint8_t player ) { return player >= 6 || kingdom.teamOf( player ) != kingdom.teamOf( heroPlayer ); };
+                                const auto threatened = [&]( const int32_t level, const TileCoord & tile ) {
+                                    const auto near = [&]( const int32_t r, const int32_t c ) { return std::abs( r - tile.row ) <= 1 && std::abs( c - tile.col ) <= 1; };
+                                    for ( const H4Map::Hero & other : map.heroes )
+                                        if ( other.level == level && hostile( other.player ) && near( other.row, other.col ) )
+                                            return true;
+                                    for ( const H4Map::ArmyStack & other : map.armies )
+                                        if ( !other.hasHero && other.level == level && !other.creatures.empty() && hostile( other.player ) && near( other.row, other.col ) )
+                                            return true;
+                                    return false;
+                                };
+                                const auto standable = [&]( const int32_t level, const TileCoord & tile ) {
+                                    if ( level == heroLevel && tile.row == heroRow && tile.col == heroCol )
+                                        return true;
+                                    for ( const H4Map::Hero & other : map.heroes )
+                                        if ( other.level == level && other.row == tile.row && other.col == tile.col )
+                                            return false;
+                                    for ( const H4Map::ArmyStack & other : map.armies )
+                                        if ( other.level == level && other.row == tile.row && other.col == tile.col && !other.creatures.empty() )
+                                            return false;
+                                    for ( const H4Map::Ship & ship : map.ships )
+                                        if ( ship.level == level && ship.row == tile.row && ship.col == tile.col )
+                                            return false;
+                                    return true;
+                                };
+                                std::optional<std::pair<int32_t, TileCoord>> gate;
                                 int64_t nearest = 0;
-                                if ( viewLevel == heroLevel ) {
-                                    for ( const Visitable & visitable : visitables ) {
-                                        if ( visitable.town < 0 || towns[static_cast<size_t>( visitable.town )].owner != heroPlayer )
+                                bool blocked = false;
+                                for ( const H4Map::PlacedObject & object : map.objects ) {
+                                    if ( object.level < 0 || object.owner >= 6 || hostile( object.owner ) )
+                                        continue;
+                                    const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
+                                    if ( model == nullptr || model->majorType != "town" )
+                                        continue;
+                                    for ( const AdvObject::Model::Entrance & e : model->entrances() ) {
+                                        const TileCoord outside{ object.row + 1 + e.outsideDx, object.col + 1 + e.outsideDy };
+                                        if ( outside.row < 0 || outside.col < 0 || outside.row >= map.dimension || outside.col >= map.dimension || !standable( object.level, outside ) )
                                             continue;
-                                        for ( const auto & [outside, inside] : visitable.gates ) {
-                                            const bool here = outside.row == heroRow && outside.col == heroCol;
-                                            if ( !here && occupied.count( outside ) != 0 )
-                                                continue;
-                                            if ( std::any_of( map.ships.begin(), map.ships.end(), [&]( const H4Map::Ship & ship ) {
-                                                     return ship.level == heroLevel && ship.row == outside.row && ship.col == outside.col;
-                                                 } ) )
-                                                continue;
-                                            const int64_t dr = outside.row - heroRow, dc = outside.col - heroCol;
-                                            if ( !gate || dr * dr + dc * dc < nearest ) {
-                                                gate = outside;
-                                                nearest = dr * dr + dc * dc;
-                                            }
+                                        if ( threatened( object.level, outside ) ) {
+                                            blocked = true;
+                                            continue;
+                                        }
+                                        const int64_t dr = outside.row - heroRow, dc = outside.col - heroCol;
+                                        const int64_t distance = dr * dr + dc * dc + static_cast<int64_t>( std::abs( object.level - heroLevel ) ) * 65536;
+                                        if ( !gate || distance < nearest ) {
+                                            gate = std::make_pair( object.level, outside );
+                                            nearest = distance;
                                         }
                                     }
                                 }
                                 if ( !gate || caster.aboard() )
-                                    refuse( "no_town.spells" );
+                                    refuse( gate || !blocked ? "no_town.spells" : "town_blocked_by_enemy.spells" );
                                 else {
                                     caster.spellPointsLeft = caster.currentSpellPoints() - info.cost;
-                                    std::cout << heroDisplayName( casterHero, map.gameSeed ) << " casts " << info.name << " to " << gate->row << "," << gate->col << std::endl;
+                                    std::cout << heroDisplayName( casterHero, map.gameSeed ) << " casts " << info.name << " to " << gate->second.row << "," << gate->second.col
+                                              << " (level " << gate->first << ")" << std::endl;
                                     AudioManager::PlaySound( AudioId::MISCELLANEOUS_TELEPORT_OUT );
-                                    placeHero( kingdom.activeHero, gate->row, gate->col, heroLevel );
-                                    heroRow = gate->row;
-                                    heroCol = gate->col;
+                                    placeHero( kingdom.activeHero, gate->second.row, gate->second.col, gate->first );
+                                    heroRow = gate->second.row;
+                                    heroCol = gate->second.col;
                                     savedViewCenter.reset();
                                     AudioManager::PlaySound( AudioId::MISCELLANEOUS_TELEPORT_IN );
                                     Cursor::Get().SetThemes( Cursor::POINTER, true );
-                                    return heroLevel;
+                                    return gate->first;
                                 }
                             }
                             if ( cast ) {
@@ -16697,6 +19238,7 @@ namespace Game
                                 std::cout << heroDisplayName( casterHero, map.gameSeed ) << " casts " << info.name << " (spell points " << caster.currentSpellPoints()
                                           << " / " << caster.maxSpellPoints() << ")" << std::endl;
                                 easedTerrainMask = caster.terrainEaseMask();
+                                terrainDiscount = armyTerrainDiscount(); // K3
                                 // The route on screen is worked out again: its costs and how far today reaches changed.
                                 if ( !shownPath.empty() && shownDestination.row >= 0 ) {
                                     const std::vector<TileCoord> path = planPath( shownDestination );
@@ -16849,7 +19391,7 @@ namespace Game
                                         stacks.emplace_back( static_cast<uint16_t>( slot.creature ), static_cast<uint16_t>( slot.count ) );
                                 entry.leaderCreature = stacks.empty() ? AdvActor::leaderCreature( stack.creatures, stack.slots ) : AdvActor::leaderCreature( stacks );
                                 const auto parked = kingdom.parkedArmies.find( ownArmies[a] );
-                                entry.movement = played ? ringMovement() : parked != kingdom.parkedArmies.end() ? parked->second.movement : dailyLandMovement;
+                                entry.movement = played ? ringMovement() : armyMovementLeft( ownArmies[a] );
                                 entry.strength = played ? armyStrength() : ownArmyStrength[a];
                                 row = played ? heroRow : stack.row;
                                 col = played ? heroCol : stack.col;
@@ -16926,9 +19468,14 @@ namespace Game
                             return found != moraleIcons.end() ? &found->second : nullptr;
                         };
                         overview.townListMap = std::move( smallMap );
-                        overview.earned = dailyIncome( map, heroPlayer );
+                        overview.earned = dailyIncome( map, kingdom, heroPlayer );
                         overview.owned = kingdom.materials[heroPlayer < kingdom.materials.size() ? heroPlayer : 0];
                         std::map<int32_t, engine4heroes::Sprite> portraits;
+                        overview.spellBook = [&]( const int32_t index ) {
+                            const Kingdom::HeroState * state = heroStateOf( index );
+                            if ( state != nullptr && index >= 0 && static_cast<size_t>( index ) < map.heroes.size() )
+                                Game::showSpellBook( adventureBook( *state, map.heroes[static_cast<size_t>( index )], false, 4 ) );
+                        };
                         overview.heroPortrait = [&]( const int32_t index ) -> const engine4heroes::Sprite * {
                             if ( index < 0 || static_cast<size_t>( index ) >= map.heroes.size() )
                                 return nullptr;
@@ -17346,6 +19893,17 @@ namespace Game
 
             if ( events.MouseClickLeft() ) {
                 // A click that ended a drag moved the camera, it did not pick a destination.
+                if ( mapSpellTargeting >= 0 ) {
+                    // A3: the click casts the waiting spell on a valid army and spends its cost; elsewhere it does nothing.
+                    if ( ( viewport & events.getMouseCursorPos() ) && heroPlayer < kingdom.heroes.size() && castMire( screenToTile( events.getMouseCursorPos() ) ) >= 0 ) {
+                        Kingdom::HeroState & mireCaster = kingdom.heroes[heroPlayer];
+                        mireCaster.spellPointsLeft = mireCaster.currentSpellPoints() - Game::Spells::info( mapSpellTargeting ).cost;
+                        mapSpellTargeting = -1;
+                        shownCursor = -2;
+                        drawArmyInfo( true );
+                    }
+                    continue;
+                }
                 if ( dragMoved ) {
                     dragMoved = false;
                     continue;

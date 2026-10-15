@@ -120,6 +120,14 @@ namespace
         return taken;
     }
 
+    // C10d, FUN_005F53C0 when a stack dies: one with rebirth, dead to bring back (not lost for good) and the spell points for Rebirth
+    // (FUN_005EBED0) casts it on itself (🟡 the spell effects 0x12 / 0x35 that stop or replace it: C15).
+    bool rebirthReady( const Figure & figure )
+    {
+        return figure.stack.count == 0 && CombatMelee::hasAbility( figure, "rebirth" ) && figure.startCount - figure.lostForGood > 0
+               && figure.spellPoints >= Game::Spells::info( CombatEffects::REBIRTH ).cost && CombatEffects::canAffect( figure, CombatEffects::REBIRTH );
+    }
+
     // FUN_005EF290: the pending damage becomes wounds and deaths; returns the deaths.
     int32_t resolve( Figure & target )
     {
@@ -181,8 +189,31 @@ namespace CombatMelee
 {
     bool hasAbility( const Figure & figure, const char * keyword )
     {
-        if ( figure.stack.hero )
+        if ( figure.stack.hero ) {
+            // K2 (SKILLS.md 9), the t_hero stack interface's +0x68, FUN_00730DC0: its artifacts' abilities first (FUN_00726870, 🟡 not
+            // in yet), then by its Melee (12) and Archery (13) masteries - normal_melee always; first_strike from Expert Melee, strikes_twice
+            // at Grandmaster; ranged with any Archery, siege_machine (full damage behind walls) from Advanced, long_range (no range penalty)
+            // from Expert, ranged_first_strike from Master, shoots_twice at Grandmaster.
+            const Game::CombatArmy::Stack & hero = figure.stack;
+            const std::string name = keyword;
+            if ( name == "normal_melee" )
+                return true;
+            if ( name == "first_strike" )
+                return hero.melee > 1;
+            if ( name == "strikes_twice" )
+                return hero.melee > 3;
+            if ( name == "ranged" )
+                return hero.archery >= 0;
+            if ( name == "siege_machine" )
+                return hero.archery > 0;
+            if ( name == "long_range" )
+                return hero.archery > 1;
+            if ( name == "ranged_first_strike" )
+                return hero.archery > 2;
+            if ( name == "shoots_twice" )
+                return hero.archery > 3;
             return false;
+        }
         // FUN_005EDCC0, the combat creature's own answer: no_ranged_penalties (the catapult) counts as long_range and
         // siege_machine (C10b; the spell effects' abilities wait for C15).
         const bool viaNoPenalties = std::strcmp( keyword, "long_range" ) == 0 || std::strcmp( keyword, "siege_machine" ) == 0;
@@ -211,8 +242,33 @@ namespace CombatMelee
 
     bool numbers( const Figure & figure, Numbers & out )
     {
-        if ( figure.stack.hero )
-            return false;
+        if ( figure.stack.hero ) {
+            // C11a, COMBAT.md 19: the hero's own numbers (the t_hero vtable at +8, FUN_0072A1F0 / FUN_0072A090 / FUN_0072A130 / FUN_00732090 / FUN_00732060 and
+            // the defense multiplier FUN_007368D0), 🟡 without the artifacts' and abilities' terms (C11b).
+            const Game::CombatArmy::Stack & hero = figure.stack;
+            const int32_t level = std::max( hero.level, 1 );
+            out.hitPoints = ( 100 * ( ( level * 100 - 100 ) / 10 + 100 ) ) / 100;
+            out.damageLow = 16 + ( 16 * level - 16 ) / 10;
+            out.damageHigh = 24 + ( 24 * level - 24 ) / 10;
+            static constexpr std::array<double, 6> meleeAdd{ 1.0, 1.5, 2.0, 3.0, 4.0, 4.0 };
+            static constexpr std::array<double, 6> rangedAdd{ 0.7, 1.0, 1.5, 2.0, 3.0, 3.0 };
+            static constexpr std::array<double, 6> meleeY{ 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+            static constexpr std::array<double, 6> rangedY{ 1.0, 1.0, 1.5, 2.0, 2.0, 2.0 };
+            static constexpr std::array<double, 6> defenseZ{ 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+            const auto at = []( const int32_t mastery ) { return static_cast<size_t>( std::clamp( mastery, -1, 4 ) + 1 ); };
+            out.attack = std::max( 0.5, meleeAdd[at( hero.melee )] + hero.damageBonus * 0.1 );
+            out.rangedAttack = std::max( 0.5, rangedAdd[at( hero.archery )] + hero.damageBonus * 0.07 );
+            out.meleeMultiplier = meleeY[at( hero.melee )];
+            out.rangedMultiplier = rangedY[at( hero.archery )];
+            out.defense = 1.0; // the virtual base's +4 (FUN_0063EAC0): the constant 1
+            out.defenseMultiplier = std::max( 0.5, defenseZ[at( hero.toughness )] + hero.defenseBonus * 0.1 );
+            // The same Bless / Curse ends for a hero (the original's dialog shows a blessed hero's 78-117 as 117-117).
+            if ( figure.hasEffect( CombatEffects::BLESS ) )
+                out.damageLow = out.damageHigh;
+            else if ( figure.hasEffect( CombatEffects::CURSE ) )
+                out.damageHigh = out.damageLow;
+            return true;
+        }
         const Game::Town::CreatureInfo * creature = Game::Town::creatureInfoById( figure.stack.creature );
         if ( creature == nullptr )
             return false;
@@ -232,7 +288,7 @@ namespace CombatMelee
     bool fights( const Figure & figure )
     {
         Numbers ignored;
-        return !figure.stack.hero && figure.stack.count > 0 && numbers( figure, ignored );
+        return figure.stack.count > 0 && numbers( figure, ignored );
     }
 
     int32_t totalHitPoints( const Figure & figure )
@@ -249,19 +305,24 @@ namespace CombatMelee
         if ( !numbers( attacker, a ) || !numbers( target, t ) )
             return 1;
         // FUN_0063D680: in melee a shooter without normal_melee has half its attack.
-        double attack = !ranged && attacker.stack.ranged ? a.attack * 0.5 : a.attack;
+        double attack = ranged && a.rangedAttack > 0 ? a.rangedAttack : !ranged && attacker.stack.ranged && !attacker.stack.hero ? a.attack * 0.5 : a.attack;
         // C10e: the effects on the attack (FUN_005EE170) and on the target's defense multiplier (FUN_005F1ED0).
         attack *= CombatEffects::attackFactor( attacker, ranged );
+        // C11b, FUN_005EE170: x (1 + the Offense percent of its hero's army / 100).
+        attack *= 1.0 + attacker.stack.attackPercent * 0.01;
         // FUN_00650E30: attack x Y / (Z x D) with Y (vtable +0x28) 1.0 for a creature and Z the defense multiplier
         // (FUN_0063D7B0 / FUN_005F1ED0): x 2 insubstantial, x 2 more against shots when skeletal, x 1.25 defending (14c, 18a);
         // when Y > D the defense counts as at most 1.
-        constexpr double y = 1.0;
-        double z = target.defending ? 1.25 : 1.0;
+        // C11a: a hero's Y and Z come from its skills (COMBAT.md 19).
+        const double y = ranged ? a.rangedMultiplier : a.meleeMultiplier;
+        double z = ( target.defending ? 1.25 : 1.0 ) * t.defenseMultiplier;
         if ( hasAbility( target, "insubstantial" ) )
             z *= 2;
         if ( ranged && hasAbility( target, "skeletal" ) )
             z *= 2;
         z *= CombatEffects::defenseFactor( target, ranged );
+        // C11b, FUN_005F1ED0: x (100 + the Defense percent) / 100.
+        z *= ( 100 + target.stack.defensePercent ) / 100.0;
         double defense = t.defense;
         if ( y <= defense )
             attack *= y;
@@ -353,7 +414,7 @@ namespace CombatMelee
         return ( 8 - step ) % 8;
     }
 
-    std::vector<Place> places( const CombatArmies::Armies & armies, const CombatTurns::Reach & reach, const size_t targetIndex )
+    std::vector<Place> places( const CombatArmies::Armies & armies, const CombatTurns::Reach & reach, const size_t targetIndex, const bool later )
     {
         std::vector<Place> result;
         if ( reach.figure < 0 || targetIndex >= armies.figures.size() )
@@ -366,8 +427,7 @@ namespace CombatMelee
         const auto [targetRow, targetCol] = centre( target );
         for ( int32_t row = target.row - reach2 - attacker.size; row <= target.row + target.size + reach2; ++row )
             for ( int32_t col = target.col - reach2 - attacker.size; col <= target.col + target.size + reach2; ++col ) {
-                // 🟡 Only the places reached this turn (heroes4.exe also offers farther ones, with a turn count).
-                if ( !reach.reachable( row, col ) )
+                if ( later ? !reach.reachableLater( row, col ) : !reach.reachable( row, col ) )
                     continue;
                 const int32_t dr = targetRow - ( row * 16 + attacker.size * 8 );
                 const int32_t dc = targetCol - ( col * 16 + attacker.size * 8 );
@@ -435,7 +495,7 @@ namespace CombatMelee
         const auto [selfRow, selfCol] = centre( self );
         for ( const Figure & other : armies.figures ) {
             // C10c: only an enemy that can act (FUN_005560F0) engages.
-            if ( other.side == self.side || !CombatEffects::canAct( other ) || other.stack.hero )
+            if ( other.side == self.side || !CombatEffects::canAct( other ) )
                 continue;
             // FUN_005F6580: near enough to strike without moving (reach 2; 6 with long_weapon) ...
             const int32_t weaponReach = CombatMelee::weaponReach( other );
@@ -594,7 +654,8 @@ namespace CombatMelee
         const bool greekFire = shooter.stack.creature == 71;
         for ( size_t index = 0; index < armies.figures.size(); ++index ) {
             const Figure & figure = armies.figures[index];
-            if ( !fights( figure ) )
+            // S4c: FUN_005769B0 passes over a stack under Sanctuary (0x89).
+            if ( !fights( figure ) || figure.hasEffect( CombatEffects::SANCTUARY ) )
                 continue;
             // FUN_005F4540: from the point to the stack's edge. (Sieges: only the point's side of the wall - C16.)
             const auto [row, col] = centre( figure );
@@ -637,16 +698,25 @@ namespace CombatMelee
         if ( model == nullptr || group == nullptr || model->frameCount() <= 0 ) {
             // No art for it: a short pause in place of the animation.
             result.frames = 1;
-            result.frameMs = 300;
+            result.frameMs = static_cast<int32_t>( CombatTurns::scaled( 300 ) );
             result.keyFrame = 0;
             result.action = "wait";
             result.hold = false;
             return result;
         }
         result.frames = model->frameCount();
-        // FUN_007DCC40: 100000 / (fps x the combat speed %) - 🟡 at 100%.
-        result.frameMs = 1000 / std::max( group->fps, 1 );
+        // FUN_007DCC40: 100000 / (fps x the combat speed %).
+        result.frameMs = CombatTurns::frameMs( group->fps );
         result.keyFrame = std::clamp( group->keyFrame, 0, result.frames - 1 );
+        return result;
+    }
+
+    Exchange::Animation Exchange::blockReaction( const Figure & figure, const int32_t facing, const uint32_t start )
+    {
+        // 🟡 The block effect's art (spell effect 0xBD, FUN_00575960) comes with C15.
+        Animation result = animation( figure, "block", facing, start );
+        if ( result.action != "block" )
+            result = animation( figure, "flinch", figure.facing, start );
         return result;
     }
 
@@ -666,6 +736,14 @@ namespace CombatMelee
         // first_strike_immunity, DF the reverse; a target's first strike counts only against an attacker that walked up to
         // it (+0x314, the movement spent, at least 4). AF == DF: both at once; else the first, then the other.
         _activeKey = activeKey;
+        // C10d, step 1: the block rolls, the target's then the attacker's (FUN_005F3F20).
+        for ( Figure & figure : armies.figures )
+            figure.blocked = false;
+        CombatEffects::rollBlock( target, random );
+        CombatEffects::rollBlock( attacker, random );
+        if ( target.blocked || attacker.blocked )
+            _log.push_back( std::string( "block roll: " ) + ( target.blocked ? "the target blocks" : "" ) + ( target.blocked && attacker.blocked ? ", " : "" )
+                            + ( attacker.blocked ? "the attacker blocks" : "" ) );
         // C10f: the bone dragon's Fear sends the target running once the blows are over (FUN_0056EBC0).
         if ( hasAbility( attacker, "panic" ) )
             _panicked = static_cast<int32_t>( targetIndex );
@@ -681,7 +759,8 @@ namespace CombatMelee
         bool targetFirst = hasAbility( target, "first_strike" ) && !hasAbility( attacker, "first_strike_immunity" );
         if ( !attackerFirst && moved < 4 )
             targetFirst = false;
-        if ( !targetCan ) {
+        // C10d: either blocked - the attacker first too.
+        if ( !targetCan || target.blocked || attacker.blocked ) {
             attackerFirst = true;
             targetFirst = false;
         }
@@ -707,6 +786,61 @@ namespace CombatMelee
             _phases.push_back( { false, a, t, false, false } );
         _phaseEnd = startPhase( armies, _phases.front(), startMs );
         _nextPhase = 1;
+    }
+
+    uint32_t Exchange::addImpact( const std::string & resource, const int32_t x16, const int32_t y16, const uint32_t arrives )
+    {
+        uint32_t end = arrives;
+        Effect effect;
+        effect.resource = resource;
+        effect.start = arrives;
+        effect.x16 = x16;
+        effect.y16 = y16;
+        // 🟡 Which groups heroes4.exe plays is not traced: prewalk, walk and postwalk in turn when the actor has art in walk
+        // (the fireball's 5 + 3 + 3 frames, the missiles' flight group), else the first group with art (the puff's
+        // cast_spell) - in the first facing that has it.
+        const AdvActor::Model * actor = AdvActor::combatModel( effect.resource );
+        std::string groups;
+        const auto artOf = [&]( const AdvActor::ActionGroup & group, const int32_t facing ) {
+            const AdvObject::Model * model = AdvActor::combatObjectModel( effect.resource, group.name, facing );
+            return model != nullptr && model->frameCount() > 0 ? model : nullptr;
+        };
+        if ( actor != nullptr ) {
+            for ( const AdvActor::ActionGroup & group : actor->groups )
+                for ( int32_t facing = 0; facing < 8; ++facing )
+                    if ( const AdvObject::Model * model = artOf( group, facing ) ) {
+                        groups += " " + group.name + "/" + std::to_string( facing ) + ":" + std::to_string( model->frameCount() );
+                        break;
+                    }
+            const AdvActor::ActionGroup * walkGroup = actor->group( "walk" );
+            for ( int32_t facing = 0; facing < 8 && effect.segments.empty(); ++facing ) {
+                if ( walkGroup != nullptr && artOf( *walkGroup, facing ) != nullptr ) {
+                    for ( const char * name : { "prewalk", "walk", "postwalk" } )
+                        if ( const AdvActor::ActionGroup * group = actor->group( name ) )
+                            if ( const AdvObject::Model * model = artOf( *group, facing ) )
+                                effect.segments.push_back( { group->name, model->frameCount(), std::max( group->fps, 1 ), CombatTurns::frameMs( group->fps ) } );
+                }
+                else
+                    for ( const AdvActor::ActionGroup & group : actor->groups )
+                        if ( const AdvObject::Model * model = artOf( group, facing ); model != nullptr && effect.segments.empty() )
+                            effect.segments.push_back( { group.name, model->frameCount(), std::max( group.fps, 1 ), CombatTurns::frameMs( group.fps ) } );
+                effect.facing = facing;
+            }
+        }
+        if ( !effect.segments.empty() ) {
+            uint32_t length = 0;
+            std::string played;
+            for ( const Effect::Segment & segment : effect.segments ) {
+                length += segment.duration();
+                played += " " + segment.group + " " + std::to_string( segment.frames ) + "@" + std::to_string( segment.fps );
+            }
+            end = std::max( end, arrives + length );
+            _effects.push_back( effect );
+            _log.push_back( "impact " + effect.resource + ":" + played + " (" + std::to_string( length ) + " ms); with art:" + groups );
+        }
+        else
+            _log.push_back( "no art for " + effect.resource );
+        return end;
     }
 
     uint32_t Exchange::startPhase( CombatArmies::Armies & armies, const Phase & phase, const uint32_t start )
@@ -735,8 +869,9 @@ namespace CombatMelee
             const bool dies = victim.pending > 0 && victim.pending >= totalHitPoints( victim );
             push( animation( victim, dies ? "die" : "flinch", dies && phase.striker != phase.victim ? victimFacing : victim.facing, start ), phase.victim );
             // 🟡 How long the spell's message and effect last (the spell art comes with C15): at least 0.6 s here.
-            end = std::max( end, start + 600 );
+            end = std::max( end, start + CombatTurns::scaled( 600 ) );
             _notes.push_back( { phase.striker, "=" + Game::Spells::info( phase.spell ).name, start, end } );
+            _spellAnims.push_back( { phase.victim, phase.spell, start } );
             _log.push_back( Game::Spells::info( phase.spell ).name + " of " + describe( striker ) + " on " + describe( victim ) + ": " + std::to_string( dealt )
                             + " damage" );
             return end;
@@ -751,13 +886,75 @@ namespace CombatMelee
             if ( victim.stack.count == 0 )
                 victim.wounds = 0;
             push( animation( victim, victim.stack.count == 0 ? "die" : "flinch", victim.stack.count == 0 ? victimFacing : victim.facing, start ), phase.victim );
-            end = std::max( end, start + 600 );
+            end = std::max( end, start + CombatTurns::scaled( 600 ) );
             _notes.push_back( { phase.striker, phase.spell == CombatEffects::STONE_GAZE ? "combat_action.stone_gaze" : "combat_action.devour", start, end } );
+            _spellAnims.push_back( { phase.victim, phase.spell, start } );
             Loss loss;
             loss.figure = phase.victim;
             loss.deaths = killed;
+            if ( phase.spell == CombatEffects::STONE_GAZE )
+                loss.icon = "stoned"; // FUN_00878D90 -> FUN_00566B60(.., 3)
             _losses.push_back( loss );
             _log.push_back( describe( victim ) + ": " + std::to_string( killed ) + ( phase.spell == CombatEffects::STONE_GAZE ? " turned to stone" : " devoured" ) );
+            // C10d: the last of a phoenix stack turned to stone - the dead of earlier blows may be reborn.
+            if ( killed > 0 && rebirthReady( victim ) )
+                _followUps.push_back( { false, phase.victim, phase.victim, false, false, Kind::REBIRTH, 0, CombatEffects::REBIRTH } );
+            return end;
+        }
+        if ( phase.kind == Kind::RESISTED ) {
+            // C10d, FUN_00575DC0: combat_action.magic_resistance with the target's picture (priority 3; 🟡 the Magic Resistance
+            // effect's art, C15).
+            involve( phase.victim );
+            end = std::max( end, start + CombatTurns::scaled( 1000 ) );
+            _notes.push_back( { phase.victim, "combat_action.magic_resistance", start, end } );
+            _log.push_back( describe( victim ) + " resists " + Game::Spells::info( phase.spell ).name + " (magic resistance "
+                            + std::to_string( CombatEffects::magicResistance( victim, phase.spell ) ) + "%)" );
+            return end;
+        }
+        if ( phase.kind == Kind::HEAL || phase.kind == Kind::REBIRTH ) {
+            // C10d: regeneration (FUN_005679F0) takes `damage` off the wounds; Rebirth (FUN_00804020, t_rebirth_spell) spends its
+            // cost of the phoenixes' spell points and heals its power - Power x the stack's count at the start (55 x, the 20% of
+            // the help) - at most the wounds and the dead (FUN_00803B70), resurrecting as FUN_005F38F0 does (a lone reborn phoenix
+            // comes back with 55 hit points). The number "+n" shows (🟡 the spells' art and the revival's animation, C15).
+            involve( phase.victim );
+            Numbers numbers;
+            int32_t healed = 0;
+            std::string what;
+            if ( phase.kind == Kind::HEAL ) {
+                healed = std::min( phase.damage, victim.wounds );
+                victim.wounds -= healed;
+                _notes.push_back( { phase.victim, "combat_action.regenerate_ability", start, start + CombatTurns::scaled( 1000 ) } );
+                _spellAnims.push_back( { phase.victim, CombatEffects::REGENERATION, start } );
+                what = " regenerates ";
+            }
+            else if ( CombatMelee::numbers( victim, numbers ) ) {
+                const Game::Spells::Info & rebirth = Game::Spells::info( CombatEffects::REBIRTH );
+                victim.spellPoints -= rebirth.cost;
+                const int32_t hp = std::max( numbers.hitPoints, 1 );
+                const int32_t room = std::max( 0, victim.startCount - victim.lostForGood - victim.stack.count );
+                const int32_t heal = std::min( rebirth.powerBase * victim.startCount, victim.wounds + hp * room );
+                const int32_t raised = std::clamp( ( hp - victim.wounds - 1 + heal ) / hp, 0, room );
+                const int32_t rest = std::min( heal - raised * hp, victim.wounds );
+                victim.wounds -= rest;
+                victim.stack.count += raised;
+                healed = rest + raised * hp;
+                // It stands again.
+                push( animation( victim, "wait", victim.facing, start ), phase.victim );
+                _notes.push_back( { phase.victim, "=" + rebirth.name, start, start + CombatTurns::scaled( 1000 ) } );
+                _spellAnims.push_back( { phase.victim, CombatEffects::REBIRTH, start } );
+                what = " is reborn: " + std::to_string( raised ) + " back, ";
+            }
+            end = std::max( end, start + CombatTurns::scaled( 1000 ) );
+            if ( healed > 0 ) {
+                Loss loss;
+                loss.figure = phase.victim;
+                loss.healed = healed;
+                loss.icon = "heal"; // FUN_005F38F0 / FUN_005679F0: icon 2
+                _losses.push_back( loss );
+            }
+            _log.push_back( describe( victim ) + what + std::to_string( healed ) + " hit points" + ( phase.kind == Kind::REBIRTH
+                                                                                                         ? " (" + std::to_string( victim.spellPoints ) + " spell points left)"
+                                                                                                         : std::string() ) );
             return end;
         }
         if ( phase.kind == Kind::EFFECT ) {
@@ -770,8 +967,9 @@ namespace CombatMelee
                 CombatEffects::bind( armies, static_cast<size_t>( phase.striker ), static_cast<size_t>( phase.victim ) );
             else
                 CombatEffects::add( victim, phase.spell, phase.victim == _attacker );
-            end = std::max( end, start + 1000 );
+            end = std::max( end, start + CombatTurns::scaled( 1000 ) );
             _notes.push_back( { phase.striker, "cause_effect:" + Game::Spells::info( phase.spell ).name, start, end } );
+            _spellAnims.push_back( { phase.victim, phase.spell, start } );
             int32_t turns = 0;
             for ( const Figure::SpellEffect & effect : victim.effects )
                 if ( effect.spell == phase.spell )
@@ -801,14 +999,17 @@ namespace CombatMelee
                 involve( static_cast<int32_t>( index ) );
                 const int32_t divisor = shotDivisor( armies, *_obstacles, static_cast<size_t>( phase.striker ), index );
                 const auto [low, high] = shotEstimate( armies, *_obstacles, static_cast<size_t>( phase.striker ), index );
-                const int32_t dealt = takeDamage( hit, withLuck( hit, striker, random, std::max( 1, roll( striker, hit, random, true ) / divisor ) ) );
+                // C10d: each stack the shot reaches rolls its block (FUN_005695B0 / FUN_00569310); blocked, it takes nothing.
+                CombatEffects::rollBlock( hit, random );
+                const int32_t rolled = std::max( 1, roll( striker, hit, random, true ) / divisor );
+                const int32_t dealt = hit.blocked ? 0 : takeDamage( hit, withLuck( hit, striker, random, rolled ) );
                 dealtTo.emplace_back( index, dealt );
                 // C10c: poison and the hit's effects, as in melee (the venom spawn shoots its poison).
                 if ( hasAbility( striker, "poison" ) && CombatEffects::canAffect( hit, CombatEffects::POISON ) )
                     hit.pendingPoison += hasAbility( hit, "death_protection" ) ? dealt >> 3 : dealt >> 2;
                 _hits.push_back( { phase.striker, static_cast<int32_t>( index ), dealt, true, striker.stack.count } );
                 _log.push_back( describe( striker ) + ( index != static_cast<size_t>( phase.victim ) ? " hits " : phase.back ? " shoots back at " : " shoots " )
-                                + describe( hit ) + ": " + std::to_string( dealt ) + " damage (" + std::to_string( low ) + "-" + std::to_string( high )
+                                + describe( hit ) + ": " + ( hit.blocked ? std::string( "blocked" ) : std::to_string( dealt ) + " damage" ) + " (" + std::to_string( low ) + "-" + std::to_string( high )
                                 + ( divisor > 1 ? ", divided by " + std::to_string( divisor ) : std::string() ) + ")" );
             }
             if ( !hasAbility( striker, "unlimited_shots" ) )
@@ -819,64 +1020,17 @@ namespace CombatMelee
             end = std::max( end, arrives );
             if ( radius > 0 ) {
                 // FUN_0056AD10: the cyclops' and gargantuan's boulder puff, the catapult's fireball, where it lands.
-                Effect effect;
-                effect.resource = striker.stack.creature == 71 ? "combat_actor.spells.fireball.h4d" : "combat_actor.missile.boulder_puff.h4d";
-                effect.start = arrives;
-                effect.x16 = aimX;
-                effect.y16 = aimY;
-                // 🟡 Which groups heroes4.exe plays is not traced: prewalk, walk and postwalk in turn when the actor has art in walk
-                // (the fireball's 5 + 3 + 3 frames, the missiles' flight group), else the first group with art (the puff's
-                // cast_spell) - in the first facing that has it.
-                const AdvActor::Model * actor = AdvActor::combatModel( effect.resource );
-                std::string groups;
-                const auto artOf = [&]( const AdvActor::ActionGroup & group, const int32_t facing ) {
-                    const AdvObject::Model * model = AdvActor::combatObjectModel( effect.resource, group.name, facing );
-                    return model != nullptr && model->frameCount() > 0 ? model : nullptr;
-                };
-                if ( actor != nullptr ) {
-                    for ( const AdvActor::ActionGroup & group : actor->groups )
-                        for ( int32_t facing = 0; facing < 8; ++facing )
-                            if ( const AdvObject::Model * model = artOf( group, facing ) ) {
-                                groups += " " + group.name + "/" + std::to_string( facing ) + ":" + std::to_string( model->frameCount() );
-                                break;
-                            }
-                    const AdvActor::ActionGroup * walkGroup = actor->group( "walk" );
-                    for ( int32_t facing = 0; facing < 8 && effect.segments.empty(); ++facing ) {
-                        if ( walkGroup != nullptr && artOf( *walkGroup, facing ) != nullptr ) {
-                            for ( const char * name : { "prewalk", "walk", "postwalk" } )
-                                if ( const AdvActor::ActionGroup * group = actor->group( name ) )
-                                    if ( const AdvObject::Model * model = artOf( *group, facing ) )
-                                        effect.segments.push_back( { group->name, model->frameCount(), std::max( group->fps, 1 ) } );
-                        }
-                        else
-                            for ( const AdvActor::ActionGroup & group : actor->groups )
-                                if ( const AdvObject::Model * model = artOf( group, facing ); model != nullptr && effect.segments.empty() )
-                                    effect.segments.push_back( { group.name, model->frameCount(), std::max( group.fps, 1 ) } );
-                        effect.facing = facing;
-                    }
-                }
-                if ( !effect.segments.empty() ) {
-                    uint32_t length = 0;
-                    std::string played;
-                    for ( const Effect::Segment & segment : effect.segments ) {
-                        length += segment.duration();
-                        played += " " + segment.group + " " + std::to_string( segment.frames ) + "@" + std::to_string( segment.fps );
-                    }
-                    end = std::max( end, arrives + length );
-                    _effects.push_back( effect );
-                    _log.push_back( "impact " + effect.resource + ":" + played + " (" + std::to_string( length ) + " ms); with art:" + groups );
-                }
-                else
-                    _log.push_back( "no art for " + effect.resource );
+                end = std::max( end, addImpact( striker.stack.creature == 71 ? "combat_actor.spells.fireball.h4d" : "combat_actor.missile.boulder_puff.h4d", aimX, aimY, arrives ) );
             }
             for ( const auto & [index, dealt] : dealtTo ) {
                 Figure & hit = armies.figures[index];
-                if ( dealt <= 0 )
+                if ( dealt <= 0 && !hit.blocked )
                     continue;
                 const bool dies = hit.pending > 0 && hit.pending >= totalHitPoints( hit );
                 const auto [hitRow, hitCol] = centre( hit );
                 const int32_t facingShooter = facingOf( angleOf( strikerRow - hitRow, strikerCol - hitCol ) );
-                push( animation( hit, dies ? "die" : "flinch", dies ? facingShooter : hit.facing, arrives ), static_cast<int32_t>( index ) );
+                push( hit.blocked ? blockReaction( hit, facingShooter, arrives ) : animation( hit, dies ? "die" : "flinch", dies ? facingShooter : hit.facing, arrives ),
+                      static_cast<int32_t>( index ) );
             }
             return end;
         }
@@ -917,22 +1071,28 @@ namespace CombatMelee
             Figure & hit = armies.figures[index];
             const bool main = index == static_cast<size_t>( victimIndex );
             involve( static_cast<int32_t>( index ) );
+            // C10d: an area's other victims roll their own block (FUN_0056D100); a blocked stack takes nothing - no luck drawn.
+            if ( !main )
+                CombatEffects::rollBlock( hit, random );
             const auto [low, high] = estimate( striker, hit );
-            const int32_t dealt = takeDamage( hit, withLuck( hit, striker, random, roll( striker, hit, random, false, moved ) ) );
+            const int32_t rolled = roll( striker, hit, random, false, moved );
+            const int32_t dealt = hit.blocked ? 0 : takeDamage( hit, withLuck( hit, striker, random, rolled ) );
             if ( main )
                 mainDealt = dealt;
-            _log.push_back( describe( striker ) + ( !main ? " also hits " : back ? " retaliates on " : " attacks " ) + describe( hit ) + ": " + std::to_string( dealt )
-                            + " damage (" + std::to_string( low ) + "-" + std::to_string( high ) + ", attack / defense "
-                            + std::to_string( factor( striker, hit ) ).substr( 0, 4 ) + ")" );
+            _log.push_back( describe( striker ) + ( !main ? " also hits " : back ? " retaliates on " : " attacks " ) + describe( hit ) + ": "
+                            + ( hit.blocked ? "blocked" : std::to_string( dealt ) + " damage" ) + " (" + std::to_string( low ) + "-" + std::to_string( high )
+                            + ", attack / defense " + std::to_string( factor( striker, hit ) ).substr( 0, 4 ) + ")" );
             // FUN_005F62E0: the victim of a blow dies (facing the striker) when the blow takes all it has, else it flinches - once
-            // the blow's key frame is reached and, for one striking back at the same time, its own swing is over.
-            if ( dealt > 0 ) {
+            // the blow's key frame is reached and, for one striking back at the same time, its own swing is over. C10d: a blocked
+            // stack plays its block, facing the striker (flinch when it has no block art).
+            if ( dealt > 0 || hit.blocked ) {
                 const auto [hitRow, hitCol] = centre( hit );
                 const int32_t facingStriker = facingOf( angleOf( strikerRow - hitRow, strikerCol - hitCol ) );
                 const bool dies = hit.pending > 0 && hit.pending >= totalHitPoints( hit );
                 const bool swinging = main && ownSwing != nullptr;
-                Animation reaction = animation( hit, dies ? "die" : "flinch", dies || swinging ? facingStriker : hit.facing,
-                                                std::max( strike.key(), swinging ? ownSwing->end() : 0 ) );
+                const uint32_t at = std::max( strike.key(), swinging ? ownSwing->end() : 0 );
+                Animation reaction = hit.blocked ? blockReaction( hit, facingStriker, at )
+                                                 : animation( hit, dies ? "die" : "flinch", dies || swinging ? facingStriker : hit.facing, at );
                 reaction.figure = static_cast<int32_t>( index );
                 _animations.push_back( reaction );
                 end = std::max( end, reaction.end() );
@@ -975,6 +1135,9 @@ namespace CombatMelee
             if ( deaths > 0 || ( damage > 0 && figure.stack.count == 0 ) )
                 _log.push_back( describe( figure ) + ": " + std::to_string( deaths ) + " of " + std::to_string( before ) + " killed"
                                 + ( figure.stack.count == 0 ? ", the stack is dead" : "" ) );
+            // C10d: a phoenix stack that died is reborn.
+            if ( before > 0 && rebirthReady( figure ) )
+                _followUps.push_back( { false, index, index, false, false, Kind::REBIRTH, 0, CombatEffects::REBIRTH } );
             const Animation * last = nullptr;
             for ( const Animation & animation : _animations )
                 if ( animation.figure == index && ( last == nullptr || animation.start >= last->start ) )
@@ -999,9 +1162,18 @@ namespace CombatMelee
             if ( !fights( victim ) )
                 continue;
             const auto effect = [&]( const int32_t spell ) { _followUps.push_back( { false, hit.striker, hit.victim, false, false, Kind::EFFECT, 0, spell } ); };
-            // C10e (COMBAT.md 18g): a cast of the striker's (FUN_007659E0 - the immunity and resist roll, then the effect).
+            // C10e (COMBAT.md 18g): a cast of the striker's (FUN_007659E0 - the immunity and resist roll, then the effect). C10d: a
+            // failed resist roll shows combat_action.magic_resistance (FUN_00575DC0).
+            const auto holds = [&]( const int32_t spell ) {
+                bool resisted = false;
+                if ( CombatEffects::takesHold( striker, victim, spell, random, &resisted ) )
+                    return true;
+                if ( resisted )
+                    _followUps.push_back( { false, hit.striker, hit.victim, false, false, Kind::RESISTED, 0, spell } );
+                return false;
+            };
             const auto cast = [&]( const int32_t spell ) {
-                if ( CombatEffects::takesHold( striker, victim, spell, random ) )
+                if ( holds( spell ) )
                     effect( spell );
                 else
                     _log.push_back( describe( victim ) + " is not touched by " + Game::Spells::info( spell ).name );
@@ -1026,7 +1198,10 @@ namespace CombatMelee
             if ( hasAbility( striker, "stone_gaze" ) && CombatEffects::canAffect( victim, CombatEffects::STONE_GAZE ) ) {
                 const Game::Town::CreatureInfo * info = Game::Town::creatureInfoById( victim.stack.creature );
                 static constexpr std::array<int32_t, 5> perMille{ 2, 250, 100, 50, 20 };
-                const int32_t chance = info != nullptr ? perMille[static_cast<size_t>( std::clamp( info->level, 0, 4 ) )] : 0; // 🟡 x (100 - resistance) / 100: 0 here
+                // C10d: x the chance to take hold (FUN_005F2230: 100 - its magic resistance) / 100.
+                const int32_t chance = info != nullptr ? perMille[static_cast<size_t>( std::clamp( info->level, 0, 4 ) )]
+                                                             * ( 100 - CombatEffects::magicResistance( victim, CombatEffects::STONE_GAZE ) ) / 100
+                                                       : 0;
                 if ( hit.count * chance > 499 ) {
                     int32_t stoned = 0;
                     for ( int32_t i = 0; i < std::min( hit.count, 100 ); ++i )
@@ -1059,7 +1234,7 @@ namespace CombatMelee
                 if ( hasAbility( striker, "blinding" ) ) {
                     const int32_t roll = random( victim.id, striker.id, 0x16 ) % 100;
                     _log.push_back( "blinding roll " + std::to_string( roll ) + " against 30" );
-                    if ( roll < 30 && CombatEffects::takesHold( striker, victim, CombatEffects::BLIND, random ) )
+                    if ( roll < 30 && holds( CombatEffects::BLIND ) )
                         effect( CombatEffects::BLIND );
                 }
                 // C10e: curse - Curse cast on every melee hit.
@@ -1069,7 +1244,7 @@ namespace CombatMelee
                 if ( hasAbility( striker, "freeze" ) && CombatEffects::canAffect( victim, CombatEffects::FROZEN ) ) {
                     const int32_t roll = random( victim.id, striker.id, 0x13 ) % 100;
                     _log.push_back( "freeze roll " + std::to_string( roll ) + " against 30" );
-                    if ( roll < 30 && CombatEffects::takesHold( striker, victim, CombatEffects::FROZEN, random ) )
+                    if ( roll < 30 && holds( CombatEffects::FROZEN ) )
                         effect( CombatEffects::FROZEN );
                 }
                 // C10f, devouring: a draw(target, attacker, 0x15) % 10 == 0 per sea monster (100 draws scaled from 101 on), at most
@@ -1091,16 +1266,18 @@ namespace CombatMelee
                 if ( hasAbility( striker, "hypnotize" ) ) {
                     const int32_t roll = random( victim.id, striker.id, 0x17 ) % 10;
                     _log.push_back( "hypnotize roll " + std::to_string( roll ) + " against 3" );
-                    if ( roll < 3 && CombatEffects::takesHold( striker, victim, CombatEffects::CHARM, random ) )
+                    if ( roll < 3 && holds( CombatEffects::CHARM ) )
                         effect( CombatEffects::CHARM );
                 }
                 // C10f, binding: a living mantis binds a target that is not insubstantial.
                 if ( hasAbility( striker, "binding" ) && fights( striker ) && !hasAbility( victim, "insubstantial" ) )
                     effect( CombatEffects::BIND );
             }
-            // C10b: a thunderbird's lightning, 30 per bird at the hit (🟡 the Lightning spell's magic resistance not applied).
+            // C10b: a thunderbird's lightning, 30 per bird at the hit; C10d: less the victim's magic resistance (FUN_0040D000, 🟡 inferred:
+            // the cast through t_damage_spell is not followed).
             if ( hasAbility( striker, "lightning" ) && CombatEffects::canAffect( victim, 69 ) )
-                _followUps.push_back( { false, hit.striker, hit.victim, false, false, Kind::SPELL_DAMAGE, 30 * hit.count, 69 } );
+                _followUps.push_back( { false, hit.striker, hit.victim, false, false, Kind::SPELL_DAMAGE,
+                                      CombatEffects::spellDamage( victim, &striker, 30 * hit.count, 69 ), 69 } );
         }
         // C10f, FUN_005549D0 after every melee hit has had its effects: a vampire heals (damage + 1) / 2 (halved again, rounded up,
         // against death_protection) from a living target, resurrecting up to its starting count (FUN_005F38F0).
@@ -1128,6 +1305,7 @@ namespace CombatMelee
                 Loss loss;
                 loss.figure = hit.striker;
                 loss.healed = healed;
+                loss.icon = "heal"; // FUN_005F38F0 / FUN_005679F0: icon 2
                 _losses.push_back( loss );
             }
         }
@@ -1168,6 +1346,7 @@ namespace CombatMelee
         // FUN_007A37F0: the header's middle distance (+0x10, FUN_005D55F0) a tick.
         const int32_t step = std::max( actor->walkDistance, 1 );
         missile.ticks = std::max( 1, ( static_cast<int32_t>( length ) + step - 1 ) / step );
+        missile.tickMs = static_cast<int32_t>( CombatTurns::scaled( 50 ) );
         missile.arc = arc;
         _missiles.push_back( missile );
         std::string groups;
@@ -1195,7 +1374,7 @@ namespace CombatMelee
             if ( model == nullptr )
                 continue;
             // FUN_007A3B00: a tick moves it along the line; an arcing one rises at 2 x the ticks and falls 4 a tick.
-            const int32_t tick = static_cast<int32_t>( ( timeMs - missile.start ) / 50 );
+            const int32_t tick = static_cast<int32_t>( ( timeMs - missile.start ) / static_cast<uint32_t>( missile.tickMs ) );
             const int32_t x16 = missile.fromX + ( missile.toX - missile.fromX ) * tick / missile.ticks;
             const int32_t y16 = missile.fromY + ( missile.toY - missile.fromY ) * tick / missile.ticks;
             int32_t z = missile.fromZ + ( missile.toZ - missile.fromZ ) * tick / missile.ticks;
@@ -1204,12 +1383,12 @@ namespace CombatMelee
             const int32_t size = std::max( actor->combatSize, 0 );
             CombatObstacles::Sprite sprite = CombatObstacles::standingAt( field, model, x16 - size * 8, y16 - size * 8, size );
             sprite.y -= z;
-            sprite.frame = static_cast<int32_t>( ( timeMs - missile.start ) * static_cast<uint32_t>( std::max( group->fps, 1 ) ) / 1000 )
+            sprite.frame = static_cast<int32_t>( ( timeMs - missile.start ) / static_cast<uint32_t>( CombatTurns::frameMs( group->fps ) ) )
                            % std::max( model->frameCount(), 1 );
             result.push_back( sprite );
         }
-        // C10b: the impacts, their first group played once (FUN_005D4230: a frame every 100000 / (fps x combat speed %) ms - 🟡 at
-        // 100%; the fireball's scale FUN_00564D00 not applied), standing on the point.
+        // C10b: the impacts, their first group played once (FUN_005D4230: a frame every 100000 / (fps x combat speed %) ms; the
+        // fireball's scale FUN_00564D00 not applied), standing on the point.
         for ( const Effect & effect : _effects ) {
             if ( timeMs < effect.start )
                 continue;
@@ -1229,7 +1408,7 @@ namespace CombatMelee
             const AdvObject::Model * model = segment != nullptr ? AdvActor::combatObjectModel( effect.resource, segment->group, effect.facing ) : nullptr;
             if ( model == nullptr )
                 continue;
-            const int32_t frame = std::min( static_cast<int32_t>( elapsed * static_cast<uint32_t>( segment->fps ) / 1000 ), model->frameCount() - 1 );
+            const int32_t frame = std::min( static_cast<int32_t>( elapsed / static_cast<uint32_t>( segment->frameMs ) ), model->frameCount() - 1 );
             const int32_t size = std::max( actor->combatSize, 0 );
             CombatObstacles::Sprite sprite = CombatObstacles::standingAt( field, model, effect.x16 - size * 8, effect.y16 - size * 8, size );
             sprite.frame = frame;
@@ -1248,22 +1427,32 @@ namespace CombatMelee
     {
         Figure & shooter = armies.figures[shooterIndex];
         Figure & target = armies.figures[targetIndex];
-        // FUN_005695B0: the target shoots back when it can and has not retaliated (🟡 after the shot; ranged_first_strike's order
-        // not traced), its retaliation spent unless unlimited_retaliation; shoots_twice adds a shot (FUN_005F2160).
+        // FUN_005695B0: the target shoots back when it can and has not retaliated, its retaliation spent unless unlimited_retaliation;
+        // shoots_twice adds a shot (FUN_005F2160). K2 (SKILLS.md 9, disassembly 0x00569676-0x00569704): the shot back goes with the
+        // shot - both rolled before either's losses (the path to FUN_00568EE0 right after the shooter's FUN_00575FE0) - unless the
+        // shooter has ranged_first_strike and the target not (or the target cannot answer, FUN_005560F0): then the shot lands first
+        // and the survivors shoot back after (FUN_0057EEA0 -> FUN_00569E80).
         _activeKey = activeKey;
         const bool retaliation = fights( target ) && !target.retaliated && CombatEffects::canAct( target ) && canShoot( armies, targetIndex );
         if ( retaliation && !hasAbility( target, "unlimited_retaliation" ) ) {
             target.retaliated = true;
             target.retaliationMark = activeKey - retaliationRound;
         }
+        const bool shooterFirst = hasAbility( shooter, "ranged_first_strike" ) && !hasAbility( target, "ranged_first_strike" );
         const int32_t s = _attacker, t = _target;
         _phases.push_back( { true, s, t, false, false } );
-        if ( retaliation )
-            _phases.push_back( { true, t, s, false, true } );
+        if ( retaliation ) {
+            Phase back{ true, t, s, false, true };
+            back.withPrevious = !shooterFirst;
+            _phases.push_back( back );
+            _log.push_back( std::string( "the shots: " ) + ( shooterFirst ? "the shooter first" : "together" ) );
+        }
         for ( int32_t extra = attackCount( shooter, true ) - 1; extra > 0; --extra )
             _phases.push_back( { true, s, t, false, false } );
         _phaseEnd = startPhase( armies, _phases.front(), startMs );
         _nextPhase = 1;
+        while ( _nextPhase < _phases.size() && _phases[_nextPhase].withPrevious )
+            _phaseEnd = std::max( _phaseEnd, startPhase( armies, _phases[_nextPhase++], startMs ) );
     }
 
     Exchange::Exchange( CombatArmies::Armies & armies, const size_t figure, const int32_t spell, const int32_t damage, Battlefield::BattleRandom & random,
@@ -1277,6 +1466,47 @@ namespace CombatMelee
         _phases.push_back( { false, f, f, false, false, Kind::SPELL_DAMAGE, damage, spell } );
         _phaseEnd = startPhase( armies, _phases.front(), startMs );
         _nextPhase = 1;
+    }
+
+    Exchange Exchange::regenerate( CombatArmies::Armies & armies, const size_t figure, const int32_t healed, Battlefield::BattleRandom & random,
+                                   const uint32_t startMs )
+    {
+        Exchange result;
+        result._attacker = result._target = static_cast<int32_t>( figure );
+        result._involved = { static_cast<int32_t>( figure ) };
+        result._random = &random;
+        const int32_t f = result._attacker;
+        result._phases.push_back( { false, f, f, false, false, Kind::HEAL, healed, 0x83 } );
+        result._phaseEnd = result.startPhase( armies, result._phases.front(), startMs );
+        result._nextPhase = 1;
+        return result;
+    }
+
+    Exchange Exchange::spellDamages( CombatArmies::Armies & armies, const std::vector<std::pair<size_t, int32_t>> & targets, const int32_t spell,
+                                     Battlefield::BattleRandom & random, const uint32_t startMs, const bool together, const std::string & impactArt,
+                                     const std::vector<std::pair<int32_t, int32_t>> & impacts )
+    {
+        Exchange result;
+        if ( targets.empty() )
+            return result;
+        uint32_t impactEnd = startMs;
+        for ( const auto & [x16, y16] : impacts )
+            impactEnd = std::max( impactEnd, result.addImpact( impactArt, x16, y16, startMs ) );
+        result._attacker = result._target = static_cast<int32_t>( targets.front().first );
+        result._random = &random;
+        for ( const auto & [figure, damage] : targets ) {
+            const int32_t f = static_cast<int32_t>( figure );
+            result.involve( f );
+            Phase phase{ false, f, f, false, false, Kind::SPELL_DAMAGE, damage, spell };
+            phase.withPrevious = together && !result._phases.empty();
+            result._phases.push_back( phase );
+        }
+        result._phaseEnd = result.startPhase( armies, result._phases.front(), startMs );
+        result._nextPhase = 1;
+        while ( result._nextPhase < result._phases.size() && result._phases[result._nextPhase].withPrevious )
+            result._phaseEnd = std::max( result._phaseEnd, result.startPhase( armies, result._phases[result._nextPhase++], startMs ) );
+        result._phaseEnd = std::max( result._phaseEnd, impactEnd );
+        return result;
     }
 
     bool Exchange::update( CombatArmies::Armies & armies, const uint32_t timeMs )
@@ -1295,7 +1525,8 @@ namespace CombatMelee
                 Figure & striker = armies.figures[static_cast<size_t>( phase.striker )];
                 const Figure & victim = armies.figures[static_cast<size_t>( phase.victim )];
                 // C10c: a blow (a retaliation, a further strike) needs its striker able to act (FUN_0056F290 / FUN_0056EBC0).
-                if ( ( phase.kind == Kind::BLOW && ( !fights( striker ) || !CombatEffects::canAct( striker ) ) ) || !fights( victim )
+                // C10d: Rebirth is for a stack that has just died.
+                if ( ( phase.kind == Kind::BLOW && ( !fights( striker ) || !CombatEffects::canAct( striker ) ) ) || ( !fights( victim ) && phase.kind != Kind::REBIRTH )
                      || ( phase.shot && striker.shots <= 0 ) )
                     continue;
                 if ( phase.mark && !hasAbility( striker, "unlimited_retaliation" ) ) {
@@ -1303,6 +1534,12 @@ namespace CombatMelee
                     striker.retaliationMark = _activeKey - retaliationRound;
                 }
                 _phaseEnd = startPhase( armies, phase, timeMs );
+                // S4b: the phases that go with it start now too.
+                while ( _nextPhase < _phases.size() && _phases[_nextPhase].withPrevious ) {
+                    const Phase together = _phases[_nextPhase++];
+                    if ( fights( armies.figures[static_cast<size_t>( together.victim )] ) )
+                        _phaseEnd = std::max( _phaseEnd, startPhase( armies, together, timeMs ) );
+                }
                 return true;
             }
             _attacker = _target = -1;

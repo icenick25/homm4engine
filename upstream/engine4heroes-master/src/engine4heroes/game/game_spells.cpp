@@ -110,6 +110,8 @@ namespace Game::Spells
                 entry.damage = !cell( cells, 14 ).empty();
                 entry.summoning = !cell( cells, 15 ).empty();
                 entry.affectsElementals = !cell( cells, 17 ).empty();
+                entry.enemies = !cell( cells, 18 ).empty();
+                entry.friends = !cell( cells, 19 ).empty();
                 entry.affectsMechanical = !cell( cells, 20 ).empty();
                 entry.affectsUndead = !cell( cells, 21 ).empty();
                 entry.cannotBeDispelled = !cell( cells, 23 ).empty();

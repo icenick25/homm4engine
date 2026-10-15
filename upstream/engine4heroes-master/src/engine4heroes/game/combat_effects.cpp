@@ -23,9 +23,11 @@
 #include <algorithm>
 #include <array>
 
+#include "adv_actor_model.h"
 #include "combat_melee.h"
 #include "combat_turns.h"
 #include "game_spells.h"
+#include "game_town.h"
 
 namespace
 {
@@ -195,8 +197,8 @@ namespace CombatEffects
         // FUN_005B3330: spell_vulnerability overrides everything.
         if ( CombatMelee::hasAbility( target, "spell_vulnerability" ) )
             return true;
-        // FUN_005B37D0.
-        if ( CombatMelee::hasAbility( target, "magic_immunity" ) )
+        // FUN_005B37D0 (S4c: Sanctuary and Anti-Magic as well).
+        if ( CombatMelee::hasAbility( target, "magic_immunity" ) || target.hasEffect( SANCTUARY ) || target.hasEffect( ANTI_MAGIC ) )
             return false;
         if ( info.fire && CombatMelee::hasAbility( target, "fire_resistance" ) )
             return false;
@@ -216,7 +218,27 @@ namespace CombatEffects
             return false;
         if ( spell == FROZEN && !target.stack.hero && ( target.stack.creature == 22 || target.stack.creature == 48 ) )
             return false;
+        // S4 (COMBAT.md 28d): Holy Word and Holy Shout only on a Death or undead creature; Unholy Song and Prayer only on Life; Plague on all but Death.
+        if ( spell == HOLY_WORD || spell == HOLY_SHOUT )
+            return !target.stack.hero && ( alignment( target ) == 2 || CombatMelee::hasAbility( target, "undead" ) );
+        if ( spell == UNHOLY_SONG || spell == PRAYER )
+            return alignment( target ) == 0;
+        if ( spell == PLAGUE )
+            return alignment( target ) != 2;
+        // S4c, FUN_005B4A00 case 0x44: Life Drain only on Life and Nature (and not on its caster).
+        if ( spell == LIFE_DRAIN )
+            return alignment( target ) == 0 || alignment( target ) == 4;
         return true;
+    }
+
+    int32_t alignment( const Figure & figure )
+    {
+        if ( figure.stack.hero )
+            return -1;
+        // AdvActor::creatureAlignment's order (0 life, 1 order, 2 might, 3 nature, 4 chaos, 5 death) to the spells' schools.
+        static constexpr std::array<int32_t, 6> school{ 0, 1, 5, 4, 3, 2 };
+        const int32_t value = AdvActor::creatureAlignment( figure.stack.creature );
+        return value >= 0 && value < 6 ? school[static_cast<size_t>( value )] : -1;
     }
 
     double attackFactor( const Figure & figure, const bool ranged )
@@ -292,8 +314,15 @@ namespace CombatEffects
         return attacker.hasEffect( COWARDICE ) && CombatMelee::totalHitPoints( attacker ) <= CombatMelee::totalHitPoints( target );
     }
 
-    bool takesHold(const Figure & caster, const Figure & target, const int32_t spell, Battlefield::BattleRandom & random )
+    bool attackBlocked( const Figure & attacker, const Figure & target )
     {
+        return cowardBlocks( attacker, target ) || target.hasEffect( SANCTUARY );
+    }
+
+    bool takesHold( const Figure & caster, const Figure & target, const int32_t spell, Battlefield::BattleRandom & random, bool * resisted )
+    {
+        if ( resisted != nullptr )
+            *resisted = false;
         if ( !canAffect( target, spell ) )
             return false;
         const Game::Spells::Info & info = Game::Spells::info( spell );
@@ -302,7 +331,78 @@ namespace CombatEffects
             return true;
         if ( CombatMelee::hasAbility( caster, "ignore_magic_resistance" ) )
             return true;
-        const int32_t resistance = 0; // 🟡 FUN_005F2330 / FUN_0040CAC0: the base (+0x14) not traced
-        return roll < 100 - resistance;
+        if ( roll < 100 - magicResistance( target, spell ) )
+            return true;
+        if ( resisted != nullptr )
+            *resisted = true;
+        return false;
+    }
+
+    int32_t magicResistance( const Figure & figure, const int32_t spell )
+    {
+        // FUN_0040CAC0: spell_vulnerability resists nothing.
+        if ( CombatMelee::hasAbility( figure, "spell_vulnerability" ) )
+            return 0;
+        // FUN_0063E700: the creature's base. K2 (SKILLS.md 9): a hero's is FUN_00733850 (the same slot of its vtable) - by its Magic
+        // Resistance mastery from the table at 0x00989264: none 0, then 30, 50, 70, 80, 100 (🟡 its artifacts' share, FUN_00725B90, not in).
+        int32_t base = 0;
+        if ( figure.stack.hero ) {
+            static constexpr std::array<int32_t, 6> byMastery{ 0, 30, 50, 70, 80, 100 };
+            base = byMastery[static_cast<size_t>( std::clamp( figure.stack.resistance, -1, 4 ) + 1 )];
+        }
+        else if ( CombatMelee::hasAbility( figure, "magic_immunity" ) )
+            base = 100;
+        else if ( figure.stack.creature == 27 ) // gold golem
+            base = 75;
+        else if ( figure.stack.creature == 17 || figure.stack.creature == 18 || figure.stack.creature == 67 || figure.stack.creature == 73 )
+            base = 50; // dwarf, earth elemental, goblin knight, mega dragon
+        int32_t open = 100 - base;
+        if ( figure.hasEffect( 0x4B ) ) // Magic Resistance
+            open -= open >> 1;
+        // The ward of the spell's school (FUN_00864DA0): life_protection, Order Ward (0x79), death_protection, chaos_protection,
+        // Nature Ward (0x78). S4: the Life / Death / Chaos Ward spells (0x77 / 0x76 / 0x75) count as those abilities (🟡 inferred from
+        // FUN_005B4A00 refusing them on a stack with the ability; the abilities' getter was not traced).
+        const int32_t school = spell >= 0 ? Game::Spells::info( spell ).school : -1;
+        const bool warded = ( school == 0 && ( CombatMelee::hasAbility( figure, "life_protection" ) || figure.hasEffect( 0x77 ) ) ) || ( school == 1 && figure.hasEffect( 0x79 ) )
+                            || ( school == 2 && ( CombatMelee::hasAbility( figure, "death_protection" ) || figure.hasEffect( DEATH_WARD ) ) )
+                            || ( school == 3 && ( CombatMelee::hasAbility( figure, "chaos_protection" ) || figure.hasEffect( CHAOS_WARD ) ) ) || ( school == 4 && figure.hasEffect( 0x78 ) );
+        if ( warded )
+            open -= open >> 1;
+        return open > 0 ? 100 - open : 100;
+    }
+
+    int32_t spellDamage( const Figure & target, const Figure * caster, const int32_t damage, const int32_t spell )
+    {
+        int32_t resistance = 0;
+        if ( caster == nullptr || !CombatMelee::hasAbility( *caster, "ignore_magic_resistance" ) ) {
+            resistance = magicResistance( target, caster != nullptr && CombatMelee::hasAbility( *caster, "ignore_wards" ) ? -1 : spell );
+            if ( resistance > 99 )
+                return 0;
+        }
+        int32_t result = ( ( 100 - resistance ) * damage + 99 ) / 100;
+        if ( target.hasEffect( 0x22 ) )
+            result += result >> 2;
+        return result;
+    }
+
+    void prepare( Figure & figure )
+    {
+        figure.blockChance = CombatMelee::hasAbility( figure, "block" ) ? 30 : 0;
+        figure.spellPoints = 0;
+        if ( figure.stack.hero )
+            return; // 🟡 a hero's spell points (C11)
+        if ( const Game::Town::CreatureInfo * creature = Game::Town::creatureInfoById( figure.stack.creature ) )
+            figure.spellPoints = creature->spellPoints;
+        // FUN_005EB4A0 -> FUN_005F0220(0x97): stone_skin is the Stone Skin spell on the stack for the whole battle.
+        if ( CombatMelee::hasAbility( figure, "stone_skin" ) && !figure.hasEffect( STONE_SKIN ) )
+            figure.effects.push_back( { STONE_SKIN, 0, 1 } );
+    }
+
+    void rollBlock( Figure & figure, Battlefield::BattleRandom & random )
+    {
+        figure.blocked = false;
+        if ( figure.hasEffect( FROZEN ) || figure.hasEffect( STUN ) || figure.blockChance <= 0 )
+            return;
+        figure.blocked = random( figure.id, 0, 0x11 ) % 100 < figure.blockChance;
     }
 }

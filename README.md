@@ -72,6 +72,10 @@ Requirements: Visual Studio 2022 Build Tools (MSVC v143) and the SDL3 packages
 `tools\fetch-sdl3-packages.ps1`. It takes zlib from the upstream dependency bundle
 that `script\windows\install_packages.bat` downloads, so run that script first.
 
+The cut scenes of the original game (Bink videos in `movies.h4r`) are decoded with FFmpeg (an LGPL shared build:
+libavformat, libavcodec, libavutil, libswscale, libswresample) in `VisualStudio/packages/ffmpeg`. Fetch it with
+`tools\fetch-ffmpeg-packages.ps1`; the build copies its DLLs next to the exe too.
+
 ```text
 tools\build-upstream-release.cmd   -> upstream\engine4heroes-master\build\x64\Release-SDL3\homm4engine.exe
 tools\build-upstream-debug.cmd     -> Debug build

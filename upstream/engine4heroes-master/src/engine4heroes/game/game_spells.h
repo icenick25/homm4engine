@@ -60,6 +60,9 @@ namespace Game::Spells
         // C10c, what FUN_005B3330 tests (COMBAT.md 18f): columns 17 Elementals, 20 Mechanical, 21 Undead (the spell takes hold on
         // them), 24 Cold (flag 0x400), 25 Fear (0x4000), 26 Fire (0x8000), 29 Mind, 30 Resisted (0x800000), 31 Resisted if Enemy
         // (0x1000000).
+        // S4 (COMBAT.md 28d): columns 18 Enemies (flag 4) and 19 Friends (flag 8) - who it can be cast on (FUN_005B3F80, inside FUN_005B3330 when there is a caster).
+        bool enemies{ false };
+        bool friends{ false };
         bool affectsElementals{ false };
         bool affectsMechanical{ false };
         bool affectsUndead{ false };

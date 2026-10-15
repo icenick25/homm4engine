@@ -24,12 +24,14 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
@@ -46,10 +48,13 @@
 #include "combat_melee.h"
 #include "combat_obstacles.h"
 #include "combat_turns.h"
+#include "configuration.h"
 #include "cursor.h"
 #include "game_adventuremap.h"
 #include "game_assets.h"
 #include "game_mainmenu.h"
+#include "game_scrollbar.h"
+#include "game_townscreen.h"
 #include "game_spells.h"
 #include "game_town.h"
 #include "game_window_layer.h"
@@ -58,6 +63,7 @@
 #include "image_tool.h"
 #include "localevent.h"
 #include "resource_id.h"
+#include "video_player.h"
 #include "screen.h"
 #include "ui_text.h"
 
@@ -226,6 +232,20 @@ namespace
         return nullptr;
     }
 
+    // A creature's 82 px picture (layers.icons.creatures.82), for the results dialog's portrait of an army without a hero.
+    const engine4heroes::Sprite * creaturePicture82( const int32_t creature )
+    {
+        static const std::vector<std::pair<std::string, engine4heroes::Sprite>> icons = loadNamedLayers( "layers.icons.creatures.82.h4d" );
+        const std::string keyword = lowerCase( AdvActor::creatureKeyword( creature ) );
+        const Game::Town::CreatureInfo * info = Game::Town::creatureInfoById( creature );
+        const std::string name = info != nullptr ? lowerCase( info->name ) : std::string();
+        for ( const std::string & wanted : { keyword, name } )
+            for ( const auto & [iconName, icon] : icons )
+                if ( !wanted.empty() && iconName == wanted && !icon.empty() )
+                    return &icon;
+        return nullptr;
+    }
+
     // C8d: heroes4.exe's scroll menu (t_scroll_menu: FUN_00838100 builds it, FUN_00838630 adds an item, FUN_008390D0 shows
     // it; COMBAT.md 16e) on layers.dialog.scroll_menu: the top_bar, then the items - text in prose_antique.20 (font 0x14),
     // black, centred across text_size's 125 px, each its wrapped height + 12 - over the body (left, background, right tiled
@@ -342,6 +362,289 @@ namespace
         return -1;
     }
 
+    // C12a: the combat results dialog (t_combat_results_dialog, FUN_006AC080 / FUN_006AA620, COMBAT.md 22) on
+    // layers.dialog.combat_results, centred: the title, the result's text, the winner (left) and the loser (right) each with
+    // a portrait in its frame, "Victorious" / "Defeated", "Casualties" and the creatures lost; the cut scene's place stays
+    // black (🟡 the Bink videos win_battle / lose_battle ... have no decoder yet). `winnerSide` -1: both sides died.
+    struct ResultsDialog
+    {
+        engine4heroes::Rect ok{ 0, 0, 0, 0 };
+    };
+
+    // How the battle ended when it was not fought out (C12c): 1 the played side retreated, 2 it surrendered; the town its army goes to.
+    struct ResultInfo
+    {
+        int32_t kind{ 0 };
+        std::string town;
+    };
+
+    ResultsDialog drawCombatResults( engine4heroes::Image & output, const CombatArmies::Armies & armies, const int32_t winnerSide, const bool okHovered,
+                                     const bool okPressed, const engine4heroes::Image * cutScene = nullptr, const ResultInfo * info = nullptr )
+    {
+        static const std::vector<std::pair<std::string, engine4heroes::Sprite>> layout = loadNamedLayers( "layers.dialog.combat_results.h4d" );
+        static const std::vector<std::pair<std::string, engine4heroes::Sprite>> okArt = loadNamedLayers( "layers.button.ok.h4d" );
+        const auto find = []( const std::vector<std::pair<std::string, engine4heroes::Sprite>> & pieces, const std::string & name ) -> const engine4heroes::Sprite * {
+            for ( const auto & [pieceName, sprite] : pieces )
+                if ( pieceName == name && !sprite.empty() )
+                    return &sprite;
+            return nullptr;
+        };
+        ResultsDialog result;
+        const engine4heroes::Sprite * background = find( layout, "background" );
+        if ( background == nullptr )
+            return result;
+        const int32_t left = ( output.width() - background->width() ) / 2;
+        const int32_t top = ( output.height() - background->height() ) / 2;
+        const auto place = [&]( const std::string & name ) -> engine4heroes::Rect {
+            const engine4heroes::Sprite * marker = find( layout, name );
+            return marker == nullptr ? engine4heroes::Rect{ 0, 0, 0, 0 } : engine4heroes::Rect{ left + marker->x(), top + marker->y(), marker->width(), marker->height() };
+        };
+        const auto write = [&]( const std::string & marker, const std::string & text, const engine4heroes::FontSize size, const engine4heroes::FontColor colour ) {
+            const engine4heroes::Rect box = place( marker );
+            if ( box.width <= 0 || text.empty() )
+                return;
+            const engine4heroes::Text line{ text, { size, colour } };
+            const int32_t height = line.height( box.width );
+            line.draw( box.x, box.y + std::max( 0, ( box.height - height ) / 2 ), box.width, output );
+        };
+        engine4heroes::Blit( *background, output, left, top );
+        // The pieces that are art: the cut scene's frame, the portraits' frames.
+        for ( const auto & [name, sprite] : layout )
+            if ( name != "background" && !sprite.empty() && !isRegionMarker( sprite ) )
+                engine4heroes::Blit( sprite, output, left + sprite.x(), top + sprite.y() );
+        const engine4heroes::Rect scene = place( "cut_scene" );
+        if ( scene.width > 0 )
+            engine4heroes::Fill( output, scene.x, scene.y, scene.width, scene.height, 0xFF000000u );
+        if ( scene.width > 0 && cutScene != nullptr && !cutScene->empty() )
+            engine4heroes::Blit( *cutScene, output, scene.x + ( scene.width - cutScene->width() ) / 2, scene.y + ( scene.height - cutScene->height() ) / 2 );
+
+        // The text: the played side's (side 0) view of how it ended (FUN_006AC080's cases 0 / 4 and 8). The fonts are the ones for the
+        // boxes' heights (FUN_00875BC0, as every text window of this dialog), the result's text in font 20.
+        const int32_t ended = info != nullptr ? info->kind : 0;
+        std::string heroName;
+        int32_t heroCount = 0;
+        for ( const CombatArmies::Figure & figure : armies.figures )
+            if ( figure.side == 0 && figure.stack.hero ) {
+                heroName = figure.stack.heroName;
+                ++heroCount;
+            }
+        const char * key = ended == 1 ? ( heroCount == 1 ? "one_hero_retreats.combat" : "player_retreats.combat" )
+                           : ended == 2 ? "player_surrenders.combat"
+                           : winnerSide < 0 ? "both_died.combat"
+                           : winnerSide == 0 ? "player_won_battle.combat"
+                                             : "player_loses_battle.combat";
+        const auto boxFont = [&]( const std::string & marker ) { return engine4heroes::fontForBoxHeight( std::max( 1, place( marker ).height ) ); };
+        write( "title", Game::Town::stringsText( "combat_results_title.combat" ), boxFont( "title" ), engine4heroes::FontColor::GRAY );
+        std::string resultText = Game::Town::stringsText( key );
+        for ( const auto & [token, value] : { std::pair<const char *, std::string>{ "%Hero_names", heroName }, { "%Hero_name", heroName }, { "%town_name", info != nullptr ? info->town : std::string() } } )
+            for ( size_t at = resultText.find( token ); at != std::string::npos; at = resultText.find( token, at + value.size() ) )
+                resultText.replace( at, std::strlen( token ), value );
+        write( "combat_results_text", resultText, engine4heroes::fontForBoxHeight( 20 ), engine4heroes::FontColor::GRAY );
+
+        // The winner on the left, the loser on the right (both sides when everyone died).
+        const int32_t winner = winnerSide < 0 ? 0 : winnerSide;
+        for ( int32_t column = 0; column < 2; ++column ) {
+            const int32_t side = column == 0 ? winner : 1 - winner;
+            const std::string prefix = column == 0 ? "winner" : "loser";
+            // The portrait, whole (82 px) and centred in its frame: the army's hero, else its first creature (FUN_006AA620).
+            const engine4heroes::Sprite * portrait = nullptr;
+            for ( const CombatArmies::Figure & figure : armies.figures )
+                if ( figure.side == side && figure.stack.hero && figure.stack.portrait82 != nullptr && !figure.stack.portrait82->empty() ) {
+                    portrait = figure.stack.portrait82.get();
+                    break;
+                }
+            if ( portrait == nullptr )
+                for ( const CombatArmies::Figure & figure : armies.figures )
+                    if ( figure.side == side && !figure.stack.hero && figure.startCount > 0 ) {
+                        portrait = creaturePicture82( figure.stack.creature );
+                        if ( portrait != nullptr )
+                            break;
+                    }
+            if ( portrait != nullptr ) {
+                // Centred on the frame's hole (the frame's own centre; the layout's 69 x 67 marker sits a few pixels off it).
+                const engine4heroes::Rect frame = place( prefix + "_frame" );
+                engine4heroes::Blit( *portrait, output, frame.x + ( frame.width - portrait->width() ) / 2, frame.y + ( frame.height - portrait->height() ) / 2 );
+            }
+            write( column == 0 ? "victor" : "defeated", Game::Town::stringsText( column == 0 ? "victorious.combat" : "defeated.combat" ),
+                   boxFont( column == 0 ? "victor" : "defeated" ), engine4heroes::FontColor::GRAY );
+            write( column == 0 ? "victor_losses" : "defeated_losses", Game::Town::stringsText( column == 0 ? "creatures_lost_victor.combat" : "creatures_lost_loser.combat" ),
+                   boxFont( column == 0 ? "victor_losses" : "defeated_losses" ), engine4heroes::FontColor::GRAY );
+            // The creatures lost, in the slot order: rings side by side, centred in the rings' area, each with its count in the inset.
+            const engine4heroes::Rect rings = place( prefix + "_rings" );
+            std::vector<std::pair<int32_t, int32_t>> lostStacks;
+            // A fallen hero is the first ring: its portrait, no count (-1 marks it; the portraits are in `heroPictures`).
+            std::vector<const engine4heroes::Sprite *> heroPictures;
+            for ( const CombatArmies::Figure & figure : armies.figures )
+                if ( figure.side == side && figure.stack.hero && figure.stack.count <= 0 && figure.stack.portrait52 != nullptr && !( ended == 1 && side == 0 ) ) {
+                    lostStacks.emplace_back( -1, 0 );
+                    heroPictures.push_back( figure.stack.portrait52.get() );
+                }
+            for ( const CombatArmies::Figure & figure : armies.figures )
+                if ( figure.side == side && !figure.stack.hero && ( ended == 1 && side == 0 ? figure.startCount : figure.startCount - figure.stack.count ) > 0 )
+                {
+                    // One ring a kind of creature with the total lost, not one a stack (a retreat leaves the whole army behind, C12c).
+                    const int32_t lost = ended == 1 && side == 0 ? figure.startCount : figure.startCount - figure.stack.count;
+                    const auto same = std::find_if( lostStacks.begin(), lostStacks.end(), [&]( const std::pair<int32_t, int32_t> & entry ) { return entry.first == figure.stack.creature; } );
+                    if ( same != lostStacks.end() )
+                        same->second += lost;
+                    else
+                        lostStacks.emplace_back( figure.stack.creature, lost );
+                }
+            // The casualty rings: heroes4.exe's army-ring widget (FUN_0064FE00, layers.control.creature_select) at the side's `*_rings` marker. Its
+            // `hero_<n>_of_<count>` markers place the rings - one row up to four, then two staggered rows - each a Ring_Released (82x80) with the
+            // 52 px picture at hero_icon and the count on the inset; all of them relative to `hero_1_of_1`, where the art pieces sit.
+            static const std::vector<std::pair<std::string, engine4heroes::Sprite>> ringWidget = loadNamedLayers( "layers.control.creature_select.h4d" );
+            const engine4heroes::Sprite * single = find( ringWidget, "hero_1_of_1" );
+            const engine4heroes::Sprite * ringArtPiece = find( ringWidget, "ring_released" );
+            const engine4heroes::Sprite * icon = find( ringWidget, "hero_icon" );
+            const engine4heroes::Sprite * inset = find( ringWidget, "inset" );
+            const engine4heroes::Sprite * insetText = find( ringWidget, "inset_text" );
+            const int32_t count = static_cast<int32_t>( std::min<size_t>( lostStacks.size(), 7 ) );
+            if ( single != nullptr ) {
+                for ( int32_t i = 0; i < count; ++i ) {
+                    const engine4heroes::Sprite * slot = find( ringWidget, "hero_" + std::to_string( i + 1 ) + "_of_" + std::to_string( count ) );
+                    if ( slot == nullptr )
+                        continue;
+                    // The offset from the lone ring's place to this one's, in the widget at the rings' marker.
+                    const int32_t dx = rings.x + slot->x() - single->x(), dy = rings.y + slot->y() - single->y();
+                    const bool heroRing = lostStacks[static_cast<size_t>( i )].first < 0;
+                    const engine4heroes::Sprite * picture = heroRing ? ( static_cast<size_t>( i ) < heroPictures.size() ? heroPictures[static_cast<size_t>( i )] : nullptr )
+                                                                     : creaturePicture( lostStacks[static_cast<size_t>( i )].first );
+                    if ( picture != nullptr && !picture->empty() && icon != nullptr )
+                        engine4heroes::Blit( *picture, output, dx + icon->x() + ( icon->width() - picture->width() ) / 2, dy + icon->y() + ( icon->height() - picture->height() ) / 2 );
+                    if ( ringArtPiece != nullptr )
+                        engine4heroes::Blit( *ringArtPiece, output, dx + ringArtPiece->x(), dy + ringArtPiece->y() );
+                    if ( inset != nullptr && !heroRing ) {
+                        engine4heroes::Blit( *inset, output, dx + inset->x(), dy + inset->y() );
+                        if ( insetText != nullptr ) {
+                            const engine4heroes::Text text{ std::to_string( lostStacks[static_cast<size_t>( i )].second ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
+                            text.draw( dx + insetText->x() + ( insetText->width() - text.width() ) / 2, dy + insetText->y() + ( insetText->height() - text.height() ) / 2 - 3, output );
+                        }
+                    }
+                }
+            }
+        }
+        // The button.
+        result.ok = place( "ok_button" );
+        const engine4heroes::Sprite * button = find( okArt, okPressed ? "pressed" : okHovered ? "highlighted" : "released" );
+        if ( button == nullptr )
+            button = find( okArt, "released" );
+        if ( button != nullptr )
+            engine4heroes::Blit( *button, output, result.ok.x, result.ok.y );
+        return result;
+    }
+
+    // The cut scene of the results dialog (COMBAT.md 22): `<name>_intro` once, then `<name>_loop` for ever, as the dialog's
+    // FUN_006A9B40 plays them; its pictures at the video's 15 fps (the time of each from its file), the sound queued as it is decoded.
+    class CutScene
+    {
+    public:
+        explicit CutScene( const std::string & name )
+            : _name( name )
+        {
+            open( _name + "_intro" );
+            if ( _player == nullptr )
+                open( _name + "_loop" ), _looping = true;
+            decode();
+        }
+
+        // The picture to show at `now` ms (the dialog's clock); `changed` says it is a new one.
+        const engine4heroes::Image * frame( const uint32_t now, bool & changed )
+        {
+            changed = false;
+            if ( _player == nullptr )
+                return _shown.empty() ? nullptr : &_shown;
+            if ( _started == 0 )
+                _started = std::max<uint32_t>( now, 1 );
+            while ( _pendingMs >= 0 && now - _started >= static_cast<uint32_t>( _pendingMs ) ) {
+                std::swap( _shown, _pending );
+                changed = true;
+                decode();
+                if ( _pendingMs < 0 ) {
+                    // The end: the intro goes over to the loop, the loop starts again.
+                    if ( !_looping ) {
+                        _looping = true;
+                        open( _name + "_loop" );
+                    }
+                    else if ( _player != nullptr ) {
+                        _player->rewind();
+                    }
+                    _started = now;
+                    decode();
+                    if ( _pendingMs < 0 )
+                        break;
+                }
+            }
+            return _shown.empty() ? nullptr : &_shown;
+        }
+
+    private:
+        void open( const std::string & video )
+        {
+            _player = Video::Player::open( video );
+        }
+
+        void decode()
+        {
+            _pendingMs = _player != nullptr ? _player->next( _pending ) : -1;
+            if ( _player != nullptr )
+                _speaker.queue( _player->takeAudio(), _player->audioRate() );
+        }
+
+        std::string _name;
+        std::unique_ptr<Video::Player> _player;
+        Video::Speaker _speaker;
+        engine4heroes::Image _shown;
+        engine4heroes::Image _pending;
+        int32_t _pendingMs{ -1 };
+        uint32_t _started{ 0 };
+        bool _looping{ false };
+    };
+
+    // Runs the dialog until OK (a click, Enter or Escape); the combat.win / combat.lose music plays with it, and the cut scene of
+    // the result (win_battle for the winner, lose_battle for the loser) in its place.
+    void showCombatResults( const CombatArmies::Armies & armies, const int32_t winnerSide, const ResultInfo * info = nullptr )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        engine4heroes::Image under( display.width(), display.height() );
+        engine4heroes::Copy( display, under );
+        CutScene cutScene( info != nullptr && info->kind == 1 ? "retreat" : info != nullptr && info->kind == 2 ? "surrender" : winnerSide == 0 ? "win_battle" : "lose_battle" );
+        const auto clock = []() { return static_cast<uint32_t>( std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now().time_since_epoch() ).count() ); };
+        bool changed = false;
+        const engine4heroes::Image * picture = cutScene.frame( clock(), changed );
+        const ResultsDialog frame = drawCombatResults( display, armies, winnerSide, false, false, picture, info );
+        display.render();
+        if ( std::getenv( "H4_COMBAT_SHOT" ) != nullptr ) {
+            engine4heroes::save( display, std::string( std::getenv( "H4_COMBAT_SHOT" ) ) + ".results.bmp" );
+            return;
+        }
+        AudioManager::PlayMusicAsync( winnerSide == 0 ? AudioId::COMBAT_WIN : AudioId::COMBAT_LOSE, Music::PlaybackMode::PLAY_ONCE );
+        bool lastHover = false;
+        bool lastPressed = false;
+        while ( events.HandleEvents( true, true ) ) {
+            const bool hover = events.isMouseCursorPosInArea( frame.ok );
+            const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( frame.ok );
+            picture = cutScene.frame( clock(), changed );
+            if ( changed || hover != lastHover || pressed != lastPressed ) {
+                lastHover = hover;
+                lastPressed = pressed;
+                engine4heroes::Copy( under, display );
+                drawCombatResults( display, armies, winnerSide, hover, pressed, picture, info );
+                display.render();
+            }
+            if ( events.MouseClickLeft( frame.ok ) ) {
+                AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
+                break;
+            }
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) || events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) )
+                break;
+            std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+    }
+
     // C8d: a floating number (FUN_005661F0, COMBAT.md 16f): "-%i" in the stack's player colour (FUN_005F7420) with a black
     // second colour, in the font for (battlefield width x 40 / 1180) px, the combat_messages icon after it.
     struct FloatingNumber
@@ -352,6 +655,7 @@ namespace
         int32_t x{ 0 }; // the screen point it starts at
         int32_t y{ 0 };
         uint32_t start{ 0 };
+        uint32_t life{ 3000 }; // FUN_005661F0: 300000 / the combat speed % ms
     };
 
     // The player colours of the numbers (FUN_005F7420's table, stored blue-green-red): red, blue, green, orange, purple,
@@ -360,6 +664,74 @@ namespace
     {
         static constexpr std::array<uint32_t, 7> colours{ 0xFFFF0000u, 0xFF203EFFu, 0xFF64FF30u, 0xFFFFA021u, 0xFFFF27FFu, 0xFF03D9FFu, 0xFFD9D9D9u };
         return colours[static_cast<size_t>( std::clamp( player, 0, 6 ) )];
+    }
+
+    // COMBAT.md 18l, FUN_00575960 / FUN_005F7150: the spell animations ("animation.spell.<name>.h4d": images on a common canvas, then
+    // the trailer's frame order and milliseconds per frame, File::getAnimation) played over a stack - once when an effect goes on
+    // (FUN_00575960(stack, spell), at the combat speed), and looped while Hypnotize / Charm (hypnotize_effect) or Berserk
+    // (berserk_effect) holds (FUN_005F7150, speed 100). Its bottom centre sits on the stack's head (FUN_005F6FE0).
+    struct SpellArt
+    {
+        File::Animation animation;
+        int32_t left{ 0 }, top{ 0 }, right{ 0 }, bottom{ 0 }; // the union of the images on the canvas
+    };
+
+    // The art for a resource name stem ("stun"), tried as given, lower case and with underscores for spaces; null when there is none.
+    const SpellArt * spellArt( const std::string & stem )
+    {
+        static std::map<std::string, std::unique_ptr<SpellArt>> cache;
+        const auto found = cache.find( stem );
+        if ( found != cache.end() )
+            return found->second.get();
+        std::string lower = stem, underscored = stem, lowerUnderscored;
+        std::transform( lower.begin(), lower.end(), lower.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+        std::replace( underscored.begin(), underscored.end(), ' ', '_' );
+        lowerUnderscored = lower;
+        std::replace( lowerUnderscored.begin(), lowerUnderscored.end(), ' ', '_' );
+        std::unique_ptr<SpellArt> art;
+        for ( const std::string & name : { stem, lower, underscored, lowerUnderscored } ) {
+            const std::string resource = "animation.spell." + name + ".h4d";
+            const std::vector<uint8_t> data = Assets::getRawResource( resource );
+            SpellArt candidate;
+            if ( data.empty() || !File::getAnimation( resource, data, candidate.animation ) || candidate.animation.frames.empty() )
+                continue;
+            bool first = true;
+            for ( const engine4heroes::Sprite & image : candidate.animation.images ) {
+                if ( image.empty() )
+                    continue;
+                candidate.left = first ? image.x() : std::min( candidate.left, image.x() );
+                candidate.top = first ? image.y() : std::min( candidate.top, image.y() );
+                candidate.right = first ? image.x() + image.width() : std::max( candidate.right, image.x() + image.width() );
+                candidate.bottom = first ? image.y() + image.height() : std::max( candidate.bottom, image.y() + image.height() );
+                first = false;
+            }
+            if ( first )
+                continue;
+            candidate.animation.frameMs = std::max( 20, candidate.animation.frameMs );
+            art = std::make_unique<SpellArt>( std::move( candidate ) );
+            break;
+        }
+        return cache.emplace( stem, std::move( art ) ).first->second.get();
+    }
+
+    // The animation of a spell effect: the table's name, but for the effects heroes4.exe names otherwise.
+    const SpellArt * spellArtOf( const int32_t spell )
+    {
+        switch ( spell ) {
+        case CombatEffects::FROZEN:
+            return spellArt( "freeze" );
+        case CombatEffects::BIND:
+            return spellArt( "binding" );
+        case CombatEffects::HYPNOTIZE:
+        case CombatEffects::CHARM:
+            return spellArt( "hypnotize" );
+        case CombatEffects::STONE_GAZE:
+            return spellArt( "Stone_Gaze" );
+        case CombatEffects::DEVOUR:
+            return spellArt( "Devour" );
+        default:
+            return spellArt( Game::Spells::info( spell ).name );
+        }
     }
 
     // The number's text in that colour: the white font drawn on a clear image and tinted.
@@ -385,8 +757,118 @@ namespace
     // centred over the screen: the creature's 82 px picture in the ring, "<count> <Name>" and its alignment, the statistics
     // (FUN_006A5060) each on a Value_Background under its icon, morale and luck, up to five ability icons, and the spell
     // effect columns' headers. `area` gets each piece's place on the screen, for the help.
+    // A spell's 52 px icon (icons.spells.<school>.52, by the spell's name) scaled to `size` px square, each pixel the average of the source pixels it
+    // covers (the colour weighted by its alpha). Empty when the spell has no icon.
+    engine4heroes::Sprite spellIconScaled( const int32_t spell, const int32_t size )
+    {
+        const Game::Spells::Info & info = Game::Spells::info( spell );
+        // The pieces are named by the spell's keyword ("Holy Armor", "Ray of Suffering", "Mass_Blur"); its own school's set first, then the others
+        // (Fire Resistance is in Life's).
+        static const std::array<std::vector<std::pair<std::string, engine4heroes::Sprite>>, 5> sets{
+            loadNamedLayers( Game::Spells::iconResource( 0, 52 ) ), loadNamedLayers( Game::Spells::iconResource( 1, 52 ) ), loadNamedLayers( Game::Spells::iconResource( 2, 52 ) ),
+            loadNamedLayers( Game::Spells::iconResource( 3, 52 ) ), loadNamedLayers( Game::Spells::iconResource( 4, 52 ) ) };
+        const auto key = []( std::string text ) {
+            text = lowerCase( text );
+            std::replace( text.begin(), text.end(), '_', ' ' );
+            return text;
+        };
+        const engine4heroes::Sprite * source = nullptr;
+        for ( const std::string & wanted : { key( info.keyword ), key( info.name ) } )
+            for ( int32_t step = 0; step < 5 && source == nullptr && !wanted.empty(); ++step ) {
+                const int32_t school = info.school >= 0 && info.school < 5 ? ( info.school + step ) % 5 : step;
+                for ( const auto & [name, sprite] : sets[static_cast<size_t>( school )] )
+                    if ( !sprite.empty() && key( name ) == wanted )
+                        source = &sprite;
+            }
+        if ( source == nullptr || size <= 0 )
+            return {};
+        const int32_t w = source->width(), h = source->height();
+        const int32_t outW = std::max( 1, w * size / std::max( h, 1 ) ), outH = size;
+        engine4heroes::Sprite result( outW, outH );
+        result.reset();
+        const uint32_t * in = source->image();
+        uint32_t * out = result.image();
+        for ( int32_t y = 0; y < outH; ++y )
+            for ( int32_t x = 0; x < outW; ++x ) {
+                const int32_t x0 = x * w / outW, x1 = std::max( x0 + 1, ( x + 1 ) * w / outW );
+                const int32_t y0 = y * h / outH, y1 = std::max( y0 + 1, ( y + 1 ) * h / outH );
+                uint64_t a = 0, r = 0, g = 0, b = 0, n = 0;
+                for ( int32_t sy = y0; sy < y1; ++sy )
+                    for ( int32_t sx = x0; sx < x1; ++sx ) {
+                        const uint32_t p = in[sy * w + sx];
+                        const uint32_t alpha = p >> 24;
+                        a += alpha;
+                        r += ( p >> 16 & 0xFF ) * alpha;
+                        g += ( p >> 8 & 0xFF ) * alpha;
+                        b += ( p & 0xFF ) * alpha;
+                        ++n;
+                    }
+                if ( a == 0 )
+                    continue;
+                out[y * outW + x] = static_cast<uint32_t>( ( a / n ) << 24 | ( r / a ) << 16 | ( g / a ) << 8 | ( b / a ) );
+            }
+        return result;
+    }
+
+    // COMBAT.md 16d (FUN_006A68B0): the spells on a stack as its dialog lists them - [0] the curses (the Curse column), [1] the blessings (the
+    // Blessing column), each in spell id order.
+    std::array<std::vector<int32_t>, 2> stackSpellLists( const CombatArmies::Figure & figure )
+    {
+        std::array<std::vector<int32_t>, 2> lists;
+        for ( const CombatArmies::Figure::SpellEffect & effect : figure.effects ) {
+            const Game::Spells::Info & spell = Game::Spells::info( effect.spell );
+            if ( spell.curse )
+                lists[0].push_back( effect.spell );
+            if ( spell.blessing )
+                lists[1].push_back( effect.spell );
+        }
+        for ( std::vector<int32_t> & list : lists ) {
+            std::sort( list.begin(), list.end() );
+            list.erase( std::unique( list.begin(), list.end() ), list.end() );
+        }
+        return lists;
+    }
+
+    // The scroll bars' pages: four spells to a page, (count - 1) / 4 the last (FUN_0083AC10's maximum).
+    int32_t lastSpellPage( const std::vector<int32_t> & list )
+    {
+        return list.empty() ? 0 : static_cast<int32_t>( ( list.size() - 1 ) / 4 );
+    }
+
+    // A layers.control.vertical_scroll bar in `box` (t_scrollbar, FUN_0083AC10): Up (50 px) and Down (56 px) - pressed while `held` is -1 / 1 -
+    // the tiled track between and the thumb at `value` of 0 .. `maximum`.
+    void drawVerticalScroll( engine4heroes::Image & output, const engine4heroes::Rect & box, const int32_t value, const int32_t maximum, const int32_t held )
+    {
+        static const std::vector<std::pair<std::string, engine4heroes::Sprite>> art = loadNamedLayers( "layers.control.vertical_scroll.h4d" );
+        const auto piece = [&]( const std::string & name ) -> const engine4heroes::Sprite * {
+            for ( const auto & [pieceName, sprite] : art )
+                if ( lowerCase( pieceName ) == name && !sprite.empty() )
+                    return &sprite;
+            return nullptr;
+        };
+        const engine4heroes::Sprite * up = piece( held < 0 ? "up_pressed" : "up_released" );
+        const engine4heroes::Sprite * down = piece( held > 0 ? "down_pressed" : "down_released" );
+        const engine4heroes::Sprite * track = piece( "background" );
+        const engine4heroes::Sprite * thumb = piece( "thumb" );
+        if ( up == nullptr || down == nullptr || track == nullptr || thumb == nullptr || box.height <= up->height() + down->height() )
+            return;
+        const int32_t x = box.x + ( box.width - up->width() ) / 2;
+        const int32_t trackTop = box.y + up->height();
+        const int32_t trackBottom = box.y + box.height - down->height();
+        for ( int32_t y = trackTop; y < trackBottom; y += track->height() )
+            engine4heroes::Blit( *track, 0, 0, output, x, y, track->width(), std::min( track->height(), trackBottom - y ) );
+        engine4heroes::Blit( *up, output, x, box.y );
+        engine4heroes::Blit( *down, output, x, trackBottom );
+        const int32_t travel = std::max( 0, trackBottom - trackTop - thumb->height() );
+        const int32_t thumbY = trackTop + ( maximum > 0 ? std::clamp( value, 0, maximum ) * travel / maximum : 0 );
+        engine4heroes::Blit( *thumb, output, x + thumb->x(), thumbY );
+    }
+
+    // `pages`: the curse and blessing scroll bars' pages; `okLook` 0 released, 1 highlighted, 2 pressed; `scrollHeld`: the arrows held on the two
+    // bars (-1 up, 1 down).
     void drawCreatureDialog( engine4heroes::Image & output, const CombatArmies::Figure & figure,
-                             std::vector<std::pair<std::string, engine4heroes::Rect>> & area )
+                             std::vector<std::pair<std::string, engine4heroes::Rect>> & area, const std::array<int32_t, 2> & pages = { 0, 0 },
+                             const int32_t okLook = 0, const std::array<int32_t, 2> & scrollHeld = { 0, 0 } )
     {
         static const std::vector<std::pair<std::string, engine4heroes::Sprite>> layout = loadNamedLayers( "layers.dialog.combat.creature.h4d" );
         static const std::vector<std::pair<std::string, engine4heroes::Sprite>> pictures82 = loadNamedLayers( "layers.icons.creatures.82.h4d" );
@@ -423,7 +905,14 @@ namespace
 
         engine4heroes::Blit( *background, output, left + background->x(), top + background->y() );
         // The picture (the creature's vtable +0x48 at 0x52 px: the 82 px set) at the portrait marker, the ring over it.
-        if ( !figure.stack.hero ) {
+        if ( figure.stack.hero ) {
+            // C11c: the hero's 82 px portrait at the marker.
+            if ( figure.stack.portrait82 != nullptr && !figure.stack.portrait82->empty() ) {
+                const engine4heroes::Rect r = place( "portrait" );
+                engine4heroes::Blit( *figure.stack.portrait82, output, r.x, r.y );
+            }
+        }
+        else {
             std::string keyword = lowerCase( AdvActor::creatureKeyword( figure.stack.creature ) );
             const Game::Town::CreatureInfo * info = Game::Town::creatureInfoById( figure.stack.creature );
             const engine4heroes::Sprite * picture = find( pictures82, keyword );
@@ -444,49 +933,71 @@ namespace
         }
         if ( const engine4heroes::Sprite * ring = find( layout, "portrait_ring" ) )
             engine4heroes::Blit( *ring, output, left + ring->x(), top + ring->y() );
-        if ( const engine4heroes::Sprite * ok = find( okArt, "released" ) ) {
+        if ( const engine4heroes::Sprite * ok = find( okArt, okLook == 2 ? "pressed" : okLook == 1 ? "highlighted" : "released" ) ) {
             const engine4heroes::Rect r = place( "ok_button" );
             engine4heroes::Blit( *ok, output, r.x, r.y );
+            area.emplace_back( "ok_button", r );
         }
 
-        if ( figure.stack.hero )
-            return; // 🟡 a hero's page (level, class, skills, its statistics) comes with C11
-        const Game::Town::CreatureInfo * info = Game::Town::creatureInfoById( figure.stack.creature );
+        const bool isHero = figure.stack.hero;
+        const Game::Town::CreatureInfo * info = isHero ? nullptr : Game::Town::creatureInfoById( figure.stack.creature );
         CombatMelee::Numbers numbers;
-        if ( info == nullptr || !CombatMelee::numbers( figure, numbers ) )
+        if ( ( !isHero && info == nullptr ) || !CombatMelee::numbers( figure, numbers ) )
             return;
-        // "%i " + the name, capitalised (FUN_0074F600); the alignment (FUN_008A8E70).
-        std::string name = std::to_string( figure.stack.count ) + " " + ( figure.stack.count == 1 ? info->name : info->plural );
-        if ( figure.stack.count > 0 )
-            name[std::to_string( figure.stack.count ).size() + 1] = static_cast<char>( std::toupper( static_cast<unsigned char>( name[std::to_string( figure.stack.count ).size() + 1] ) ) );
-        write( "name", name );
-        write( "alignment", Game::creatureAlignmentName( figure.stack.creature ) );
+        if ( isHero ) {
+            // C11c (FUN_006A2940): a hero's name, level and class.
+            write( "name", figure.stack.heroName );
+            write( "level", "Level " + std::to_string( std::max( figure.stack.level, 1 ) ) );
+            write( "class", figure.stack.heroClass );
+        }
+        else {
+            // "%i " + the name, capitalised (FUN_0074F600); the alignment (FUN_008A8E70).
+            std::string name = std::to_string( figure.stack.count ) + " " + ( figure.stack.count == 1 ? info->name : info->plural );
+            if ( figure.stack.count > 0 )
+                name[std::to_string( figure.stack.count ).size() + 1] = static_cast<char>( std::toupper( static_cast<unsigned char>( name[std::to_string( figure.stack.count ).size() + 1] ) ) );
+            write( "name", name );
+            write( "alignment", Game::creatureAlignmentName( figure.stack.creature ) );
+        }
 
         // Each value on a Value_Background (8 px up and left of the value's box, as the layout's own one under Shots_Value).
         const std::string notApplicable = Game::Town::stringsText( "not_applicable.dialog" );
         const bool shooter = figure.stack.ranged;
         const double z = figure.defending ? 1.25 : 1.0;
+        // C11c: a hero's attack and defense are shown 10 x (its skills' help: "increases the hero's Melee Attack to 15"; the army screen does the same).
+        const double scale = isHero ? 10.0 : 1.0;
+        const double rangedBase = isHero ? numbers.rangedAttack : numbers.attack;
+        const double defenseBase = numbers.defense * ( isHero ? numbers.defenseMultiplier : 1.0 );
         const std::vector<std::tuple<std::string, std::string, int32_t>> values{
             { "hit_points_value", std::to_string( numbers.hitPoints ), 0 },
             { "wounds_value", std::to_string( std::max( 0, numbers.hitPoints - figure.wounds ) ), 0 },
-            { "melee_attack_value", std::to_string( static_cast<int32_t>( ( shooter ? numbers.attack * 0.5 : numbers.attack ) * CombatEffects::attackFactor( figure, false ) ) ), 0 },
+            { "melee_attack_value", std::to_string( static_cast<int32_t>( ( shooter && !isHero ? numbers.attack * 0.5 : numbers.attack ) * scale * CombatEffects::attackFactor( figure, false ) ) ), 0 },
             { "damage_value", std::to_string( std::max( 1, numbers.damageLow ) ) + "-" + std::to_string( std::max( 1, numbers.damageHigh ) ), 16 },
-            { "ranged_attack_value", shooter ? std::to_string( static_cast<int32_t>( numbers.attack * CombatEffects::attackFactor( figure, true ) ) ) : notApplicable, shooter ? 0 : 16 },
+            { "ranged_attack_value", shooter ? std::to_string( static_cast<int32_t>( rangedBase * scale * CombatEffects::attackFactor( figure, true ) ) ) : notApplicable, shooter ? 0 : 16 },
             { "shots_value", !shooter ? notApplicable : CombatMelee::hasAbility( figure, "unlimited_shots" ) ? Game::Town::stringsText( "infinity_abbreviation.misc" )
                                                                                                     : std::to_string( figure.shots ),
               shooter ? 0 : 16 },
-            { "melee_defense_value", std::to_string( static_cast<int32_t>( numbers.defense * z * CombatEffects::defenseFactor( figure, false ) ) ), 0 },
-            { "ranged_defense_value", std::to_string( static_cast<int32_t>( numbers.defense * z * CombatEffects::defenseFactor( figure, true ) ) ), 0 },
+            { "melee_defense_value", std::to_string( static_cast<int32_t>( defenseBase * scale * z * CombatEffects::defenseFactor( figure, false ) ) ), 0 },
+            { "ranged_defense_value", std::to_string( static_cast<int32_t>( defenseBase * scale * z * CombatEffects::defenseFactor( figure, true ) ) ), 0 },
             { "movement_value", std::to_string( CombatEffects::movement( figure ) / 300 ), 0 }, // C10e: with the effects
-            { "speed_value", std::to_string( CombatEffects::speed( figure ) ), 0 },
-            { "spell_points_value", "0", 0 } };
-        const engine4heroes::Sprite * valueBackground = find( layout, "value_background" );
-        for ( const auto & [marker, text, fontHeight] : values ) {
-            const engine4heroes::Rect r = place( marker );
-            if ( valueBackground != nullptr && r.width > 0 )
-                engine4heroes::Blit( *valueBackground, output, r.x - 8, r.y - 8 );
+            // FUN_006A5060: "%i" or, when the speed differs from the stack's own (vtable +0x54 of its type), "%i (%+i)".
+            { "speed_value",
+              CombatEffects::speed( figure ) == figure.stack.speed
+                  ? std::to_string( CombatEffects::speed( figure ) )
+                  : std::to_string( CombatEffects::speed( figure ) ) + " (" + ( CombatEffects::speed( figure ) > figure.stack.speed ? "+" : "" )
+                        + std::to_string( CombatEffects::speed( figure ) - figure.stack.speed ) + ")",
+              0 },
+            { "spell_points_value", std::to_string( isHero ? figure.stack.spellPoints : figure.spellPoints ), 0 } };
+        // FUN_006A3490: under each of the thirteen icons - morale and luck too - a copy of Value_Background, placed as the layout's own one is
+        // to the Shots icon (FUN_00597E50(value_background, icon - shots)).
+        if ( const engine4heroes::Sprite * valueBackground = find( layout, "value_background" ) )
+            if ( const engine4heroes::Sprite * shotsIcon = find( layout, "shots" ) )
+                for ( const char * icon : { "damage", "melee_attack", "melee_defense", "hit_points", "hits_left", "morale", "luck", "ranged_attack", "ranged_defense",
+                                            "shots", "spell_points", "movement", "speed" } )
+                    if ( const engine4heroes::Sprite * at = find( layout, icon ) )
+                        engine4heroes::Blit( *valueBackground, output, left + valueBackground->x() + at->x() - shotsIcon->x(),
+                                             top + valueBackground->y() + at->y() - shotsIcon->y() );
+        for ( const auto & [marker, text, fontHeight] : values )
             write( marker, text, fontHeight );
-        }
         // Morale and luck (C9, FUN_005F0020 / vtable +0x34): the 44 px icon of the value ("<n> morale") and "0" / "%+i".
         for ( const auto & [marker, word, value] : { std::tuple<const char *, const char *, int32_t>{ "morale", "morale", CombatTurns::morale( figure ) },
                                                      { "luck", "luck", CombatTurns::luck( figure ) } } ) {
@@ -494,8 +1005,47 @@ namespace
                 centred( *icon, place( marker ) );
             write( std::string( marker ) + "_text", value == 0 ? std::string( "0" ) : ( value > 0 ? "+" : "" ) + std::to_string( value ) );
         }
+        // C15 / S4 (COMBAT.md 16d, FUN_006A68B0): the spells on the stack - each effect whose spell has the Curse column (flag 0x1000) in curse_spell_1..4,
+        // each with the Blessing column (0x200) in blessing_spell_1..4, in spell id order; the window (FUN_00863A50) shows the spell's icon at the slot's
+        // height (FUN_00863040: the 52 px set scaled to 45). More than four: the list's scroll bar (curse_scrollbar / blessing_scrollbar, FUN_0083AC10
+        // 0 .. (count - 1) / 4) pages it four at a time (LAB_006A6770 / LAB_006A6810: spells page x 4 ..). 🟡 Not yet: the spell's name as the help,
+        // the extra blessing 0xBF (stack +0xA6C > 0).
+        {
+            const std::array<std::vector<int32_t>, 2> lists = stackSpellLists( figure );
+            for ( size_t which = 0; which < 2; ++which ) {
+                const std::vector<int32_t> & list = lists[which];
+                const int32_t page = std::clamp( pages[which], 0, lastSpellPage( list ) );
+                if ( list.size() > 4 ) {
+                    const std::string bar = which == 0 ? "curse_scrollbar" : "blessing_scrollbar";
+                    const engine4heroes::Rect r = place( bar );
+                    drawVerticalScroll( output, r, page, lastSpellPage( list ), scrollHeld[which] );
+                    area.emplace_back( bar, r );
+                }
+                const char * prefix = which == 0 ? "curse_spell_" : "blessing_spell_";
+                for ( size_t i = 0; i < 4 && static_cast<size_t>( page ) * 4 + i < list.size(); ++i ) {
+                    const int32_t spell = list[static_cast<size_t>( page ) * 4 + i];
+                    const engine4heroes::Rect r = place( prefix + std::to_string( i + 1 ) );
+                    const engine4heroes::Sprite icon = spellIconScaled( spell, r.height );
+                    if ( r.width <= 0 || icon.empty() )
+                        continue;
+                    engine4heroes::Blit( icon, output, r.x + ( r.width - icon.width() ) / 2, r.y + ( r.height - icon.height() ) / 2 );
+                    area.emplace_back( "spell:" + Game::Spells::info( spell ).name, r );
+                }
+            }
+        }
         // The abilities (the creature's traits +0xC0 list, FUN_00851C90): up to five icons in skill_1..5.
         int32_t slot = 1;
+        if ( isHero ) {
+            // C11c (FUN_00851F20): the hero's first five skills.
+            for ( const auto & icon : figure.stack.skillIcons ) {
+                if ( slot > 5 )
+                    break;
+                if ( icon != nullptr && !icon->empty() )
+                    centred( *icon, place( "skill_" + std::to_string( slot ) ) );
+                ++slot;
+            }
+            return;
+        }
         for ( const std::string ability : Game::creatureAbilityKeywords( figure.stack.creature ) ) {
             if ( slot > 5 )
                 break;
@@ -577,6 +1127,57 @@ namespace
                 // C7: the shots a shooter brings (table.creatures Shots, creature +0xBC).
                 if ( const Game::Town::CreatureInfo * creature = armies.figures[i].stack.hero ? nullptr : Game::Town::creatureInfoById( armies.figures[i].stack.creature ) )
                     armies.figures[i].shots = armies.figures[i].stack.ranged ? creature->shots : 0;
+                // C11a, FUN_0072A2F0: a hero shoots with Archery - 12 shots, 24 from Master.
+                if ( armies.figures[i].stack.hero && armies.figures[i].stack.archery >= 0 )
+                    armies.figures[i].shots = armies.figures[i].stack.archery > 3 ? 24 : 12;
+                // C10d: block's chance, stone skin, spell points.
+                CombatEffects::prepare( armies.figures[i] );
+            }
+            // C11b, COMBAT.md 20: a hero's Tactics, Offense, Defense and Leadership reach every other stack of its side.
+            // Headless: H4_COMBAT_SKILLS=<tactics>,<offense>,<defense>,<leadership> (masteries 0..4, -1 none) gives the heroes those.
+            if ( const char * skills = std::getenv( "H4_COMBAT_SKILLS" ) ) {
+                int32_t values[4]{ -1, -1, -1, -1 };
+                std::sscanf( skills, "%d,%d,%d,%d", &values[0], &values[1], &values[2], &values[3] );
+                for ( CombatArmies::Figure & hero : armies.figures )
+                    if ( hero.stack.hero ) {
+                        hero.stack.tactics = values[0];
+                        hero.stack.offense = values[1];
+                        hero.stack.defense = values[2];
+                        hero.stack.leadership = values[3];
+                    }
+            }
+            // K2 headless: H4_COMBAT_HEROSKILLS=<melee>,<archery>,<magic resistance> (masteries 0..4, -1 none) gives the heroes those, with
+            // Archery's shots.
+            if ( const char * skills = std::getenv( "H4_COMBAT_HEROSKILLS" ) ) {
+                int32_t values[3]{ -1, -1, -1 };
+                std::sscanf( skills, "%d,%d,%d", &values[0], &values[1], &values[2] );
+                for ( CombatArmies::Figure & hero : armies.figures )
+                    if ( hero.stack.hero ) {
+                        hero.stack.melee = values[0];
+                        hero.stack.archery = values[1];
+                        hero.stack.resistance = values[2];
+                        hero.stack.ranged = values[1] >= 0;
+                        hero.shots = values[1] < 0 ? 0 : values[1] > 3 ? 24 : 12;
+                    }
+            }
+            for ( const CombatArmies::Figure & lead : armies.figures ) {
+                if ( !lead.stack.hero )
+                    continue;
+                const auto at = []( const int32_t mastery ) { return std::clamp( mastery, -1, 4 ) + 1; };
+                static constexpr std::array<int32_t, 6> percent{ 0, 10, 20, 30, 40, 50 }; // 0x00988F74 / 0x00988F8C
+                static constexpr std::array<int32_t, 6> speed{ 0, 1, 2, 3, 4, 5 }; // 0x00988FA4
+                static constexpr std::array<int32_t, 6> movement{ 0, 300, 450, 600, 750, 900 }; // 0x00988FD4
+                static constexpr std::array<int32_t, 6> leadership{ 0, 1, 2, 3, 4, 5 }; // 0x00988FEC
+                for ( CombatArmies::Figure & figure : armies.figures ) {
+                    if ( figure.side != lead.side || figure.stack.hero )
+                        continue;
+                    figure.stack.attackPercent = std::max( figure.stack.attackPercent, percent[static_cast<size_t>( at( lead.stack.offense ) )] );
+                    figure.stack.defensePercent = std::max( figure.stack.defensePercent, percent[static_cast<size_t>( at( lead.stack.defense ) )] );
+                    figure.stack.speed += speed[static_cast<size_t>( at( lead.stack.tactics ) )];
+                    figure.stack.movement += movement[static_cast<size_t>( at( lead.stack.tactics ) )];
+                    figure.stack.morale += leadership[static_cast<size_t>( at( lead.stack.leadership ) )];
+                    figure.stack.luck += leadership[static_cast<size_t>( at( lead.stack.leadership ) )];
+                }
             }
             blows = Battlefield::BattleRandom( seed, static_cast<uint32_t>( armies.figures.size() ) );
             for ( const CombatArmies::Figure & figure : armies.figures )
@@ -611,6 +1212,27 @@ namespace
                 sprites.push_back( figure );
             for ( const CombatObstacles::Sprite & missile : missiles )
                 sprites.push_back( missile );
+            // FUN_005764B0 / FUN_00576660: an obstacle or figure drawn in front of a targeted stack whose picture covers the
+            // target's (within 15 px at the right and top) is drawn at alpha 8 of 15.
+            std::vector<std::array<int32_t, 5>> targets; // left, top, right, bottom, depth
+            for ( const CombatObstacles::Sprite & sprite : sprites )
+                if ( sprite.owner >= 0 && armies.figures[static_cast<size_t>( sprite.owner )].targeted ) {
+                    std::array<int32_t, 5> rect{ 0, 0, 0, 0, sprite.depth };
+                    if ( CombatObstacles::bounds( sprite, timeMs, rect[0], rect[1], rect[2], rect[3] ) )
+                        targets.push_back( rect );
+                }
+            if ( !targets.empty() )
+                for ( CombatObstacles::Sprite & sprite : sprites ) {
+                    int32_t left = 0, top = 0, right = 0, bottom = 0;
+                    if ( sprite.flat || ( sprite.owner >= 0 && armies.figures[static_cast<size_t>( sprite.owner )].targeted )
+                         || !CombatObstacles::bounds( sprite, timeMs, left, top, right, bottom ) )
+                        continue;
+                    for ( const auto & target : targets )
+                        if ( sprite.depth > target[4] && left <= target[0] && target[2] <= right + 15 && top - 15 <= target[1] && target[3] <= bottom ) {
+                            sprite.alpha = 8;
+                            break;
+                        }
+                }
             CombatObstacles::drawSprites( surface, std::move( sprites ), timeMs );
             if ( area.width > 0 && area.height > 0 && ( area.width != surface.width || area.height != surface.height ) ) {
                 TerrainRaster::Surface shrunk;
@@ -692,7 +1314,7 @@ namespace
 
 namespace Game
 {
-    CombatOutcome showCombatScreen( const CombatSetup & setup )
+    CombatOutcome showCombatScreen( const CombatSetup & setup, CombatReport * report )
     {
         auto & display = engine4heroes::Display::instance();
         auto & events = LocalEvent::Get();
@@ -712,8 +1334,12 @@ namespace Game
         // combat tracks at random (FUN_0062B6A0: rand() % 6); the map's music comes back afterwards.
         const AudioManager::MusicRestorer restoreMusic;
         AudioManager::setAmbientSounds( {} );
-        AudioManager::PlaySound( AudioId::COMBAT_START );
-        AudioManager::PlayMusicAsync( AudioId::COMBAT_MUSIC_1 + std::rand() % 6, Music::PlaybackMode::REWIND_AND_PLAY_INFINITE );
+        // C14b: Quick Combat (the game setting, or H4_COMBAT_QUICK=1) settles the battle at once with the computer's rule and shows only its results - no screen, no music.
+        const bool quick = std::getenv( "H4_COMBAT_QUICK" ) != nullptr || ( Configuration::instance().isQuickCombatEnabled() && std::getenv( "H4_COMBAT_SHOT" ) == nullptr );
+        if ( !quick ) {
+            AudioManager::PlaySound( AudioId::COMBAT_START );
+            AudioManager::PlayMusicAsync( AudioId::COMBAT_MUSIC_1 + std::rand() % 6, Music::PlaybackMode::REWIND_AND_PLAY_INFINITE );
+        }
 
         const auto buttonAt = [&layout]( const std::string & marker ) -> const PanelButton * {
             for ( const PanelButton & b : layout.buttons )
@@ -722,6 +1348,25 @@ namespace Game
             return nullptr;
         };
         BattleScene scene( setup, layout.battlefield );
+        // C12a: what the battle left, handed back with its outcome.
+        const auto finish = [&]( const CombatOutcome outcome ) {
+            if ( report != nullptr ) {
+                *report = CombatReport{};
+                report->outcome = outcome;
+                report->town = scene.armies.sides[0].retreatTown;
+                if ( outcome == CombatOutcome::SURRENDERED )
+                    report->goldPaid = surrenderCost( scene.armies, 0 );
+                for ( const CombatArmies::Figure & figure : scene.armies.figures ) {
+                    if ( figure.slot < 0 || figure.slot >= 7 )
+                        continue;
+                    report->left[static_cast<size_t>( figure.side )][static_cast<size_t>( figure.slot )] = std::max( 0, figure.stack.count );
+                    report->creature[static_cast<size_t>( figure.side )][static_cast<size_t>( figure.slot )] = figure.stack.hero ? -1 : figure.stack.creature;
+                    report->lost[static_cast<size_t>( figure.side )][static_cast<size_t>( figure.slot )] = std::max( 0, figure.startCount - figure.stack.count );
+                    report->wounds[static_cast<size_t>( figure.side )][static_cast<size_t>( figure.slot )] = std::max( 0, figure.wounds );
+                }
+            }
+            return outcome;
+        };
         // C8b: the Options dialog's choices last from battle to battle (🟡 heroes4.exe keeps them in its settings).
         static Game::CombatOptions combatOptions;
         scene.showShading = combatOptions.movementShadow;
@@ -794,6 +1439,15 @@ namespace Game
         CombatMelee::Exchange exchange;
         size_t exchangeLogged = 0;
         size_t numbersShown = 0; // C8d / C10a: how many of the exchange's losses have their floating numbers up
+        // COMBAT.md 18l: the spell animations playing over stacks, and how many of the exchange's are up already.
+        struct PlayingSpell
+        {
+            int32_t figure{ -1 };
+            const SpellArt * art{ nullptr };
+            uint32_t start{ 0 };
+        };
+        std::vector<PlayingSpell> playingSpells;
+        size_t spellAnimsShown = 0;
         std::vector<CombatMelee::Place> attackPlaces; // where the acting stack can strike `attackPlacesFor` from
         int32_t attackPlacesFor = -1;
         // C9: the morale messages to show (figure, strings.text key), and a stack frozen in bad morale playing its fidget
@@ -802,7 +1456,7 @@ namespace Game
         std::vector<std::pair<int32_t, std::string>> moraleEvents;
         uint32_t moralePauseUntil = 0;
         int32_t frozenFigure = -1;
-        const bool instantMorale = std::getenv( "H4_COMBAT_SHOT" ) != nullptr;
+        const bool instantMorale = quick || std::getenv( "H4_COMBAT_SHOT" ) != nullptr;
         // Headless check: H4_COMBAT_MORALE=<attacker morale>,<attacker luck>,<defender morale>,<defender luck> gives every stack
         // of each side those values (C9).
         if ( const char * values = std::getenv( "H4_COMBAT_MORALE" ) ) {
@@ -817,15 +1471,166 @@ namespace Game
         CombatTurns::newRound( scene.armies, scene.blows );
         // C10c (COMBAT.md 18f): an exchange that is the acting stack's poison at the start of its turn, and a lost turn's pause
         // (its spell's name on the panel) before the next stack.
+        // C14a: Auto Combat (the panel's toggle, FUN_0062E9E0; the side's +0x4C / +0x474 flag): the computer's rule plays the player's side too until it is switched off.
+        bool autoCombat = false;
+        // S1: the spell being cast (-1: none) and whether the hero cast this turn.
+        int32_t castingSpell = -1;
+        bool castThisTurn = false;
+        // S4 (COMBAT.md 28d): the army spells. mass_spell.cpp's t_mass_spell_factory (FUN_0078C7F0 from the pairs at 0x0098BF08) makes each mass
+        // spell out of its single one - the single's effect, power and target rules on every stack it may go on: Bloodfrenzy -> Bloodlust, Celestial
+        // Armor -> Spiritual Armor, Holy Shout -> Holy Word, Mass Bless -> Bless ... (-1: not one of them).
+        const auto massSingle = []( const int32_t spell ) {
+            static constexpr std::array<std::pair<int32_t, int32_t>, 26> pairs{ { { 12, 13 },  { 29, 58 },   { 32, 61 },   { 52, 47 },   { 80, 10 },   { 127, 109 }, { 81, 15 },
+                                                                                  { 82, 23 },  { 83, 27 },   { 84, 35 },   { 85, 45 },   { 86, 48 },   { 87, 104 },  { 88, 56 },
+                                                                                  { 89, 102 }, { 90, 115 },  { 91, 117 },  { 92, 118 },  { 93, 120 },  { 94, 121 },  { 95, 140 },
+                                                                                  { 96, 105 }, { 97, 143 },  { 98, 145 },  { 99, 148 },  { 100, 185 } } };
+            for ( const auto & [mass, single] : pairs )
+                if ( mass == spell )
+                    return single;
+            return -1;
+        };
+        // The army spells cast at once, without a target (t_mass_spell's +0xC, FUN_0078CB00): the mass spells and mass_spell.cpp's own Defender (31),
+        // Unholy Song (34), Prayer (114) and Plague (110), which go on every stack their own columns allow. 🟡 Not yet: Mass Dispel, Mass Exorcism,
+        // Mass Healing (their single spells are S5), Divine Intervention, Sanctuary, Mana Flare, Necromancy Ward, Life Drain.
+        const auto armySpell = [&massSingle]( const int32_t spell ) {
+            if ( spell == 83 || spell == 84 || spell == 88 )
+                return false;
+            return massSingle( spell ) >= 0 || spell == 31 || spell == 34 || spell == 114 || spell == CombatEffects::PLAGUE || spell == 4 // S4b
+                   || spell == CombatEffects::MANA_FLARE || spell == CombatEffects::NECROMANCY_WARD || spell == CombatEffects::SANCTUARY || spell == CombatEffects::LIFE_DRAIN; // S4c
+            // S4b: Armageddon (t_armageddon +0xC FUN_00718A20: at once, on everyone it may go on)
+        };
+        // S4c (COMBAT.md 28f), FUN_005EBE10: a spell's cost in battle - the caster's own (🟡 a hero's artifact terms, FUN_00725300), the table's cost again
+        // under Power Drain (0x71) and again under Magic Leech (0x49), 2 less under Mana Flare (0x4D), at least 1.
+        const auto combatCost = []( const CombatArmies::Figure & caster, const int32_t spell ) {
+            const int32_t table = Game::Spells::info( spell ).cost;
+            int32_t cost = table;
+            if ( caster.hasEffect( CombatEffects::POWER_DRAIN ) )
+                cost += table;
+            if ( caster.hasEffect( CombatEffects::MAGIC_LEECH ) )
+                cost += table;
+            if ( caster.hasEffect( CombatEffects::MANA_FLARE ) )
+                cost -= 2;
+            return std::max( 1, cost );
+        };
+        // S4c: the round until which a side may not cast Sanctuary again (battlefield +0x498 + side x 4: the round it was cast + 9, FUN_0057BF40).
+        std::array<int32_t, 2> sanctuaryUntil{ -1, -1 };
+        // What S1 casts: the single-target blessings and curses (damage, summoning and area spells wait for S2-S5).
+        const auto castableSpell = [&armySpell]( const int32_t spell ) {
+            const Game::Spells::Info & info = Game::Spells::info( spell );
+            if ( armySpell( spell ) )
+                return info.level > 0 && info.combat;
+            // S4b: the area spells - Fireball, Inferno, Cloud of Confusion, Fire Ring - and Chain Lightning.
+            if ( spell == 43 || spell == 66 || spell == 19 || spell == 41 || spell == 17 || spell == 14 ) // S4d: Sparks
+                return info.level > 0 && info.combat;
+            // S3: the single-target damage spells - Magic Fist 72, Magic Arrow 71, Ice Bolt 63, Fire Bolt 39, Lightning 69, Holy Word 61 (Death targets only), Disintegrate 26,
+            // Implosion 65 - and S1's single-target blessings and curses.
+            static constexpr std::array<int32_t, 8> bolts{ 72, 71, 63, 39, 69, 61, 26, 65 };
+            if ( std::find( bolts.begin(), bolts.end(), spell ) != bolts.end() )
+                return info.level > 0 && info.combat;
+            return info.level > 0 && info.combat && ( info.blessing || info.curse ) && !info.damage && !info.summoning;
+        };
+        // S2 (COMBAT.md 28c): heroes4.exe's per-target check FUN_005B7660(caster, spell, target, text) and the help text it leaves: first the creature's
+        // side (FUN_005B3330: immune_to_magic / fire / cold, not_mechanical / undead / elemental, no_effect - the order of CombatEffects::canAffect), then a
+        // spell without the Enemies column refused on an enemy ("blessing.spells") and one without the Friends column refused on a friend ("curse.spells");
+        // `aimed` (one stack, not an army spell) adds the Curse / Damage / Summoning and Blessing flag rules; Holy Word / Holy Shout only on Death targets.
+        // A valid target: "cast_on.spells" - "Cast %spell_name on %the_creatures." 🟡 Not in: the protected enemy test (FUN_005F5740), the line of sight
+        // of flag 0x80000 ("cannot_see.spells").
+        const auto spellTargetCheck = [&]( const int32_t spell, const size_t index, const bool aimed = true ) -> std::pair<bool, std::string> {
+            if ( acting < 0 || index >= scene.armies.figures.size() )
+                return { false, {} };
+            const CombatArmies::Figure & caster = scene.armies.figures[static_cast<size_t>( acting )];
+            const CombatArmies::Figure & target = scene.armies.figures[index];
+            if ( !CombatTurns::alive( target ) )
+                return { false, {} };
+            const Game::Spells::Info & info = Game::Spells::info( spell );
+            const bool friendly = target.side == caster.side;
+            const bool one = target.stack.hero || target.stack.count == 1;
+            const Game::Town::CreatureInfo * creature = target.stack.hero ? nullptr : Game::Town::creatureInfoById( target.stack.creature );
+            const std::string name = target.stack.hero ? target.stack.heroName : creature == nullptr ? std::string() : one ? creature->name : creature->plural;
+            const std::string theName = target.stack.hero ? name : "the " + name;
+            const std::string spellName = info.name;
+            const auto text = [&]( const std::string & key ) {
+                std::string line = Game::Town::stringsText( key );
+                const std::string capitalSpell = spellName;
+                std::string capitalThe = theName;
+                if ( !capitalThe.empty() )
+                    capitalThe[0] = static_cast<char>( std::toupper( static_cast<unsigned char>( capitalThe[0] ) ) );
+                for ( const auto & [token, value] : std::vector<std::pair<std::string, std::string>>{ { "%The_creatures", capitalThe },
+                                                                                                    { "%The_creature", capitalThe },
+                                                                                                    { "%the_creatures", theName },
+                                                                                                    { "%the_creature", theName },
+                                                                                                    { "%Spell_name", capitalSpell },
+                                                                                                    { "%spell_name", spellName } } )
+                    for ( size_t at = line.find( token ); at != std::string::npos; at = line.find( token, at + value.size() ) )
+                        line.replace( at, token.size(), value );
+                return line;
+            };
+            const std::string isAre = one ? ".is.spells" : ".are.spells";
+            if ( !CombatEffects::canAffect( target, spell ) ) {
+                if ( CombatMelee::hasAbility( target, "magic_immunity" ) )
+                    return { false, text( "immune_to_magic" + isAre ) };
+                if ( info.fire && CombatMelee::hasAbility( target, "fire_resistance" ) )
+                    return { false, text( "immune_to_fire" + isAre ) };
+                if ( info.cold && CombatMelee::hasAbility( target, "cold_resistance" ) )
+                    return { false, text( "immune_to_cold" + isAre ) };
+                if ( !info.affectsMechanical && CombatMelee::hasAbility( target, "mechanical" ) )
+                    return { false, text( "not_mechanical.spells" ) };
+                if ( !info.affectsUndead && CombatMelee::hasAbility( target, "undead" ) )
+                    return { false, text( "not_undead.spells" ) };
+                if ( !info.affectsElementals && CombatMelee::hasAbility( target, "elemental" ) )
+                    return { false, text( "not_elemental.spells" ) };
+                if ( info.fear )
+                    return { false, text( "immune_to_spell" + isAre ) };
+                if ( spell == CombatEffects::HOLY_WORD || spell == CombatEffects::HOLY_SHOUT )
+                    return { false, text( "evil_only.spells" ) };
+                return { false, text( "no_effect.spells" ) };
+            }
+            // S4 (COMBAT.md 28d): FUN_005B3330 with a caster (FUN_005B3F80) tests the table's Enemies (flag 4) and Friends (flag 8) columns - all an army
+            // spell's targets get; aimed at one stack, FUN_005B7660 then refuses a spell with none of Curse, Damage, Summoning on an enemy and one with
+            // neither Blessing nor Summoning on a friend (the damage spells' columns allow friends).
+            if ( !friendly && !info.enemies )
+                return { false, text( "blessing.spells" ) };
+            if ( friendly && !info.friends )
+                return { false, text( "curse.spells" ) };
+            if ( aimed && !friendly && !info.curse && !info.damage && !info.summoning )
+                return { false, text( "blessing.spells" ) };
+            if ( aimed && friendly && !info.blessing && !info.summoning )
+                return { false, text( "curse.spells" ) };
+            return { true, text( "cast_on.spells" ) };
+        };
+        const auto spellTargetValid = [&]( const int32_t spell, const size_t index ) { return spellTargetCheck( spell, index ).first; };
         bool poisonTick = false;
+        bool spellTick = false; // S3: the exchange is the hero's damage spell; the turn ends after it
+        bool regenerationTick = false; // C10d: the exchange is the acting stack's regeneration
         uint32_t lostTurnUntil = 0;
+        // C12a, FUN_0056F420: when a side has no living stack the battle ends after a pause (3 s at the combat speed).
+        uint32_t endAt = 0;
+        int32_t endWinner = -2;
         std::function<void( uint32_t, bool )> beginTurn;
         std::function<void( uint32_t )> startTurn;
         startTurn = [&]( const uint32_t now ) {
             for ( CombatArmies::Figure & figure : scene.armies.figures )
                 figure.active = false;
+            if ( endAt != 0 )
+                return;
+            {
+                bool alive[2]{ false, false };
+                for ( const CombatArmies::Figure & figure : scene.armies.figures )
+                    if ( CombatTurns::alive( figure ) )
+                        alive[figure.side] = true;
+                if ( !alive[0] || !alive[1] ) {
+                    endWinner = alive[0] ? 0 : alive[1] ? 1 : -1;
+                    endAt = std::max<uint32_t>( now + CombatTurns::scaled( 3000 ), 1 );
+                    acting = -1;
+                    scene.reach = CombatTurns::Reach{};
+                    std::cout << "The battle is over: " << ( endWinner < 0 ? "everyone died" : endWinner == 0 ? "the attacker won" : "the defender won" ) << std::endl;
+                    return;
+                }
+            }
             scene.reach = CombatTurns::Reach{};
             attackPlacesFor = -1;
+            castThisTurn = false;
+            castingSpell = -1;
             for ( ;; ) {
                 acting = CombatTurns::nextFigure( scene.armies, lastSide );
                 if ( acting < 0 ) {
@@ -853,7 +1658,7 @@ namespace Game
                     candidate.action = "fidget";
                     candidate.frame = -1;
                     frozenFigure = acting;
-                    moralePauseUntil = std::max<uint32_t>( now + 1000, 1 );
+                    moralePauseUntil = std::max<uint32_t>( now + CombatTurns::scaled( 1000 ), 1 );
                     return;
                 }
             }
@@ -871,11 +1676,41 @@ namespace Game
             if ( acting < 0 )
                 return;
             CombatArmies::Figure & figure = scene.armies.figures[static_cast<size_t>( acting )];
+            // C10d, FUN_005679F0 first: regeneration, once a round (+0xA4D, cleared by FUN_005ED400), heals up to 50 of the top
+            // creature's wounds (🟡 a hero's 20 + 2 x level, C11; the Regeneration spell's power, C15) - its message, its number.
+            if ( poisonFirst && !figure.regenerated && figure.wounds > 0 && CombatMelee::hasAbility( figure, "regeneration" ) ) {
+                figure.regenerated = true;
+                exchange = CombatMelee::Exchange::regenerate( scene.armies, static_cast<size_t>( acting ), std::min( 50, figure.wounds ), scene.blows, now );
+                regenerationTick = true;
+                numbersShown = 0;
+                spellAnimsShown = 0;
+                for ( const std::string & line : exchange.log() )
+                    std::cout << "  " << line << std::endl;
+                exchangeLogged = exchange.log().size();
+                return;
+            }
             if ( poisonFirst && figure.hasEffect( CombatEffects::POISON ) && !figure.poisonedThisRound && figure.poison > 0 ) {
                 figure.poisonedThisRound = true;
                 exchange = CombatMelee::Exchange( scene.armies, static_cast<size_t>( acting ), CombatEffects::POISON, figure.poison, scene.blows, now );
                 poisonTick = true;
                 numbersShown = 0;
+                spellAnimsShown = 0;
+                for ( const std::string & line : exchange.log() )
+                    std::cout << "  " << line << std::endl;
+                exchangeLogged = exchange.log().size();
+                return;
+            }
+            // S4, FUN_00567EF0: else Plague (+0x600, the damage its effect was put on with) the same way.
+            int32_t plague = 0;
+            for ( const CombatArmies::Figure::SpellEffect & effect : figure.effects )
+                if ( effect.spell == CombatEffects::PLAGUE )
+                    plague = effect.power;
+            if ( poisonFirst && plague > 0 && !figure.poisonedThisRound ) {
+                figure.poisonedThisRound = true;
+                exchange = CombatMelee::Exchange( scene.armies, static_cast<size_t>( acting ), CombatEffects::PLAGUE, plague, scene.blows, now );
+                poisonTick = true;
+                numbersShown = 0;
+                spellAnimsShown = 0;
                 for ( const std::string & line : exchange.log() )
                     std::cout << "  " << line << std::endl;
                 exchangeLogged = exchange.log().size();
@@ -893,17 +1728,26 @@ namespace Game
                 if ( instantMorale )
                     startTurn( now );
                 else
-                    lostTurnUntil = std::max<uint32_t>( now + ( lost >= 0 ? 1000 : 300 ), 1 );
+                    lostTurnUntil = std::max<uint32_t>( now + CombatTurns::scaled( lost >= 0 ? 1000 : 300 ), 1 );
                 return;
             }
-            if ( scene.armies.sides[static_cast<size_t>( figure.side )].computer ) {
-                computerUntil = now + 700;
+            if ( scene.armies.sides[static_cast<size_t>( figure.side )].computer || ( autoCombat && figure.side == 0 ) ) {
+                computerUntil = now + CombatTurns::scaled( 700 );
                 return;
             }
             scene.reach = CombatTurns::search( scene.armies, static_cast<size_t>( acting ), scene.obstacleList );
         };
+        // S4c: Sanctuary was cast this turn (its caster keeps it).
+        bool sanctuaryJustCast = false;
         const auto endTurn = [&]( const uint32_t now ) {
             if ( acting >= 0 ) {
+                CombatArmies::Figure & ended = scene.armies.figures[static_cast<size_t>( acting )];
+                // S4c, FUN_005691E0: a stack under Sanctuary that took any action but Defend loses it.
+                if ( ended.hasEffect( CombatEffects::SANCTUARY ) && !ended.defending && !sanctuaryJustCast ) {
+                    CombatEffects::remove( ended, CombatEffects::SANCTUARY );
+                    std::cout << "  it acted: Sanctuary is gone" << std::endl;
+                }
+                sanctuaryJustCast = false;
                 scene.armies.figures[static_cast<size_t>( acting )].acted = true;
                 // FUN_0056B310 -> FUN_005F2730: its timed effects lose a turn.
                 CombatEffects::countDown( scene.armies.figures[static_cast<size_t>( acting )] );
@@ -932,13 +1776,36 @@ namespace Game
         };
         // C7: the acting stack shoots when its mode is ranged.
         const auto shootMode = [&]() { return acting >= 0 && !walk.active() && !exchange.active() && shownMode() == 0; };
-        // C8d: the floating numbers in flight (FUN_005661F0), each 300000 / combat speed % ms (🟡 100 %).
+        // C8d: the floating numbers in flight (FUN_005661F0), each 300000 / combat speed % ms.
         std::vector<FloatingNumber> floats;
+        // The screen point over a stack's head: its footprint's centre raised by its height (FUN_005F6FE0, like the labels).
+        const auto headPoint = [&]( const CombatArmies::Figure & figure ) -> engine4heroes::Point {
+            const int32_t cx = figure.positionX() + figure.size * 8, cy = figure.positionY() + figure.size * 8;
+            const int32_t z = CombatObstacles::heightAt( scene.field, cx, cy ) + figure.height;
+            const int32_t fieldX = cy - cx + Battlefield::fieldWidth / 2;
+            const int32_t fieldY = ( cx + cy ) / 2 - ( CombatObstacles::gridRowCount * 16 - Battlefield::fieldHeight ) / 2 - z + scene.field.viewRaise;
+            const double scaleX = static_cast<double>( ground.width() ) / Battlefield::fieldWidth;
+            const double scaleY = static_cast<double>( ground.height() ) / Battlefield::fieldHeight;
+            return { layout.battlefield.x + static_cast<int32_t>( std::lround( fieldX * scaleX ) ), layout.battlefield.y + static_cast<int32_t>( std::lround( fieldY * scaleY ) ) };
+        };
+        // FUN_00575960: an effect's animation starts over its stack (nothing when the spell has no art).
+        const auto playSpell = [&]( const int32_t figure, const int32_t spell, const uint32_t now ) {
+            if ( figure < 0 )
+                return;
+            if ( const SpellArt * art = spellArtOf( spell ) )
+                playingSpells.push_back( { figure, art, now } );
+        };
+        const auto spawnSpellAnims = [&]( const CombatMelee::Exchange & ended, const uint32_t now ) {
+            const std::vector<CombatMelee::Exchange::SpellAnim> & anims = ended.spellAnims();
+            for ( ; spellAnimsShown < anims.size(); ++spellAnimsShown )
+                playSpell( anims[spellAnimsShown].figure, anims[spellAnimsShown].spell, now );
+        };
         // FUN_005EF290 -> FUN_005661F0: a stack that took damage gets "-damage" (Show Damage Numbers) and, when any died,
         // "-deaths" after it (Show Death Numbers), at its centre raised by its height, in its player's colour.
         // C10a: each phase of an exchange shows its numbers when its losses are counted; `numbersShown` of the exchange's
         // losses are up already.
         const auto spawnNumbers = [&]( const CombatMelee::Exchange & ended, const uint32_t now ) {
+            spawnSpellAnims( ended, now );
             const std::vector<CombatMelee::Exchange::Loss> & losses = ended.losses();
             for ( size_t lossIndex = numbersShown; lossIndex < losses.size(); ++lossIndex ) {
                 const CombatMelee::Exchange::Loss & loss = losses[lossIndex];
@@ -954,10 +1821,11 @@ namespace Game
                 number.x = layout.battlefield.x + static_cast<int32_t>( std::lround( fieldX * scaleX ) );
                 number.y = layout.battlefield.y + static_cast<int32_t>( std::lround( fieldY * scaleY ) );
                 number.start = now;
+                number.life = CombatTurns::scaled( 3000 );
                 // C10f: a vampire's heal (FUN_005F38F0 -> FUN_00566B60) - "+hit points" (🟡 its icon not looked up).
                 if ( loss.healed > 0 && combatOptions.otherNumbers ) {
                     number.text = "+" + std::to_string( loss.healed );
-                    number.icon.clear();
+                    number.icon = "heal"; // FUN_005F38F0 pushes 2: combat_messages heal
                     floats.push_back( number );
                     std::cout << "  numbers over " << ( figure.side == 0 ? "attacker" : "defender" ) << " slot " << figure.slot << ": +" << loss.healed << std::endl;
                     continue;
@@ -978,7 +1846,7 @@ namespace Game
                 }
                 if ( combatOptions.deathNumbers && loss.deaths > 0 ) {
                     number.text = "-" + std::to_string( loss.deaths );
-                    number.icon = "death";
+                    number.icon = loss.icon.empty() ? "death" : loss.icon; // stone gaze: stoned (FUN_00878D90)
                     floats.push_back( number );
                 }
                 std::cout << "  numbers over " << ( figure.side == 0 ? "attacker" : "defender" ) << " slot " << figure.slot << ": -" << loss.damage << " damage, -"
@@ -986,7 +1854,7 @@ namespace Game
             }
         };
         // C8: the action message the creature panel shows (COMBAT.md 14b) - a blow's while its animation plays, Wait's and
-        // Defend's for 1500 x 100 / combat speed % ms (FUN_006065B0; 🟡 at 100% until the speed option is traced).
+        // Defend's for 1500 x 100 / combat speed % ms (FUN_006065B0).
         struct TimedMessage
         {
             int32_t figure{ -1 };
@@ -1003,7 +1871,7 @@ namespace Game
             }
             return false;
         };
-        const auto postMessage = [&]( const int32_t figure, const std::string & key, const uint32_t now ) { timedMessage = { figure, key, now + 1500 }; };
+        const auto postMessage = [&]( const int32_t figure, const std::string & key, const uint32_t now ) { timedMessage = { figure, key, now + CombatTurns::scaled( 1500 ) }; };
         // What the panel shows, to tell when it changes.
         const auto panelState = [&]( const uint32_t timeMs ) {
             int32_t figure = -1;
@@ -1015,9 +1883,25 @@ namespace Game
                 state += "/" + std::to_string( self.wounds ) + "/" + std::to_string( self.shots ) + "/" + std::to_string( self.stack.count ) + "/m"
                          + std::to_string( shownMode() ) + ( self.waited ? "w" : "" );
             }
+            // COMBAT.md 18l: the spell animations change frame.
+            for ( const PlayingSpell & playing : playingSpells ) {
+                const uint32_t frameMs = std::max<uint32_t>( 1, CombatTurns::scaled( static_cast<uint32_t>( playing.art->animation.frameMs ) ) );
+                if ( timeMs >= playing.start && ( timeMs - playing.start ) / frameMs < playing.art->animation.frames.size() )
+                    state += "~" + std::to_string( playing.figure ) + ":" + std::to_string( ( timeMs - playing.start ) / frameMs );
+            }
+            for ( size_t i = 0; i < scene.armies.figures.size(); ++i ) {
+                const CombatArmies::Figure & stackAt = scene.armies.figures[i];
+                if ( !CombatTurns::alive( stackAt ) )
+                    continue;
+                const SpellArt * art = stackAt.hasEffect( CombatEffects::HYPNOTIZE ) || stackAt.hasEffect( CombatEffects::CHARM ) ? spellArt( "hypnotize_effect" )
+                                       : stackAt.hasEffect( 6 ) ? spellArt( "berserk_effect" )
+                                                               : nullptr;
+                if ( art != nullptr )
+                    state += "^" + std::to_string( i ) + ":" + std::to_string( timeMs / static_cast<uint32_t>( art->animation.frameMs ) );
+            }
             // C8d: the floating numbers move every 100 ms.
             for ( const FloatingNumber & number : floats )
-                if ( timeMs >= number.start && timeMs - number.start < 3000 )
+                if ( timeMs >= number.start && timeMs - number.start < number.life )
                     state += "#" + std::to_string( ( timeMs - number.start ) / 100 );
             return state;
         };
@@ -1044,7 +1928,9 @@ namespace Game
                 const CombatArmies::Figure & figure = scene.armies.figures[static_cast<size_t>( pictured )];
                 // 🟡 Centred in the ring (FUN_0064DDB0 places it by a "hero_icon" marker of a layout not found); heroes get
                 // their portraits with C11.
-                if ( const engine4heroes::Sprite * picture = figure.stack.hero ? nullptr : creaturePicture( figure.stack.creature ) )
+                // C11c: a hero's portrait (vtable +0x48 at 52 px, FUN_00729AA0).
+                if ( const engine4heroes::Sprite * picture = figure.stack.hero ? ( figure.stack.portrait52 != nullptr && !figure.stack.portrait52->empty() ? figure.stack.portrait52.get() : nullptr )
+                                                                              : creaturePicture( figure.stack.creature ) )
                     engine4heroes::Blit( *picture, display, layout.ring.x() + ( layout.ring.width() - picture->width() ) / 2,
                                          layout.ring.y() + ( layout.ring.height() - picture->height() ) / 2 );
             }
@@ -1060,11 +1946,12 @@ namespace Game
             if ( acting < 0 )
                 return;
             const CombatArmies::Figure & self = scene.armies.figures[static_cast<size_t>( acting )];
-            if ( self.stack.hero )
-                return; // 🟡 a hero's hit points and spell points come with C11
-            const Game::Town::CreatureInfo * info = Game::Town::creatureInfoById( self.stack.creature );
-            writeInBox( "health_text", std::to_string( std::max( 0, ( info != nullptr ? info->hitPoints : 0 ) - self.wounds ) ) );
-            writeInBox( "spell_points_text", "0" ); // 🟡 creatures' spell points with C15
+            // C11a: a hero's hit points are its own (COMBAT.md 19); its spell points come with C15.
+            CombatMelee::Numbers shownNumbers;
+            CombatMelee::numbers( self, shownNumbers );
+            writeInBox( "health_text", std::to_string( std::max( 0, shownNumbers.hitPoints - self.wounds ) ) );
+            // The stack's vtable +0x60: a hero's spell points (C11c), a creature's from table.creatures (C10d).
+            writeInBox( "spell_points_text", std::to_string( self.stack.hero ? self.stack.spellPoints : self.spellPoints ) );
             writeInBox( "shots_text", !self.stack.ranged ? Game::Town::stringsText( "not_applicable.dialog" )
                                       : CombatMelee::hasAbility( self, "unlimited_shots" ) ? Game::Town::stringsText( "infinity_abbreviation.misc" )
                                       : self.stack.ranged ? " " + std::to_string( self.shots ) + " " + Game::Town::stringsText( "shots.dialog" )
@@ -1080,16 +1967,58 @@ namespace Game
                 engine4heroes::Blit( piece, display, piece.x(), piece.y() );
             for ( const PanelButton & b : layout.buttons ) {
                 const bool hovered = events.isMouseCursorPosInArea( b.area );
-                const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( b.area );
+                const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( b.area ) || ( autoCombat && b.marker == "auto_attack" );
                 const bool modeButton = b.marker == "melee" && !b.modeLooks[static_cast<size_t>( shownMode() )].empty();
                 const auto & looks = modeButton ? b.modeLooks[static_cast<size_t>( shownMode() )] : b.looks;
                 // FUN_005655E0: Wait is disabled once the stack waited (FUN_00633300).
                 const bool disabled = b.marker == "wait" && acting >= 0 && scene.armies.figures[static_cast<size_t>( acting )].waited;
-                auto look = looks.find( disabled ? "disabled" : pressed ? "pressed" : hovered ? "highlighted" : "released" );
-                if ( look == looks.end() )
-                    look = looks.find( "released" );
+                // S1: while a spell is being cast the Cast Spell place shows Cancel Spell (layers.button.combat.cancel_spell).
+                static const std::vector<std::pair<std::string, engine4heroes::Sprite>> cancelArt = loadNamedLayers( "layers.button.combat.cancel_spell.h4d" );
+                std::map<std::string, engine4heroes::Sprite> cancelLooks;
+                if ( castingSpell >= 0 && b.marker == "cast_spell" )
+                    for ( const auto & [lookName, art] : cancelArt )
+                        cancelLooks.emplace( lookName, art );
+                const auto & shownLooks = cancelLooks.empty() ? looks : cancelLooks;
+                auto look = shownLooks.find( disabled ? "disabled" : pressed ? "pressed" : hovered ? "highlighted" : "released" );
+                if ( look == shownLooks.end() )
+                    look = shownLooks.find( "released" );
                 if ( look != looks.end() )
                     engine4heroes::Blit( look->second, display, b.area.x + look->second.x(), b.area.y + look->second.y() );
+            }
+            // COMBAT.md 18l: the spell animations over the stacks - the effects going on once, and Hypnotize / Charm / Berserk looped
+            // while they hold (only when no other animation plays over the stack, FUN_005F7150's +0xBFC test).
+            {
+                const auto drawSpell = [&]( const SpellArt & art, const CombatArmies::Figure & figure, const uint32_t frameIndex ) {
+                    const engine4heroes::Point head = headPoint( figure );
+                    const int32_t index = art.animation.frames[frameIndex % art.animation.frames.size()];
+                    if ( index < 0 || index >= static_cast<int32_t>( art.animation.images.size() ) )
+                        return;
+                    const engine4heroes::Sprite & image = art.animation.images[static_cast<size_t>( index )];
+                    if ( image.empty() )
+                        return;
+                    // The canvas's bottom centre on the head.
+                    const int32_t originX = head.x - ( art.right - art.left ) / 2 - art.left;
+                    const int32_t originY = head.y - ( art.bottom - art.top ) - art.top;
+                    engine4heroes::Blit( image, display, originX + image.x(), originY + image.y() );
+                };
+                std::vector<bool> busy( scene.armies.figures.size(), false );
+                for ( const PlayingSpell & playing : playingSpells ) {
+                    const uint32_t frameMs = std::max<uint32_t>( 1, CombatTurns::scaled( static_cast<uint32_t>( playing.art->animation.frameMs ) ) );
+                    if ( timeMs < playing.start || ( timeMs - playing.start ) / frameMs >= playing.art->animation.frames.size() )
+                        continue;
+                    busy[static_cast<size_t>( playing.figure )] = true;
+                    drawSpell( *playing.art, scene.armies.figures[static_cast<size_t>( playing.figure )], ( timeMs - playing.start ) / frameMs );
+                }
+                for ( size_t i = 0; i < scene.armies.figures.size(); ++i ) {
+                    const CombatArmies::Figure & figure = scene.armies.figures[i];
+                    if ( busy[i] || !CombatTurns::alive( figure ) )
+                        continue;
+                    const SpellArt * art = figure.hasEffect( CombatEffects::HYPNOTIZE ) || figure.hasEffect( CombatEffects::CHARM ) ? spellArt( "hypnotize_effect" )
+                                           : figure.hasEffect( 6 ) ? spellArt( "berserk_effect" ) // Berserk
+                                                                   : nullptr;
+                    if ( art != nullptr )
+                        drawSpell( *art, figure, timeMs / static_cast<uint32_t>( art->animation.frameMs ) );
+                }
             }
             // The floating numbers over the field: 1 px up and left every 100 ms (FUN_0088C930( .., -1, -1, 100 )).
             {
@@ -1097,7 +2026,7 @@ namespace Game
                 const int32_t fontHeight = layout.battlefield.width * 40 / Battlefield::fieldWidth;
                 const engine4heroes::FontSize size = engine4heroes::fontForBoxHeight( fontHeight );
                 for ( const FloatingNumber & number : floats ) {
-                    if ( timeMs < number.start || timeMs - number.start >= 3000 )
+                    if ( timeMs < number.start || timeMs - number.start >= number.life )
                         continue;
                     const int32_t step = static_cast<int32_t>( ( timeMs - number.start ) / 100 );
                     const engine4heroes::Image text = colouredText( number.text, size, number.colour );
@@ -1191,7 +2120,7 @@ namespace Game
                 if ( other.side == self.side || !CombatMelee::fights( other ) || r < 0 || c < 0 || r >= other.size || c >= other.size )
                     continue;
                 // C10e, FUN_005F5740: a coward cannot attack a stack with at least its total hit points.
-                if ( CombatEffects::cowardBlocks( self, other ) )
+                if ( CombatEffects::attackBlocked( self, other ) ) // S4c: or under Sanctuary
                     continue;
                 if ( CombatObstacles::footprint( other.size )[static_cast<size_t>( r * other.size + c )] )
                     return static_cast<int32_t>( i );
@@ -1220,6 +2149,72 @@ namespace Game
             }
             return -1;
         };
+        // S4b (COMBAT.md 28e): the area spells' aim. fireball.cpp's t_fireball (Fireball 43, Cloud of Confusion 19: radius 0x40; t_inferno 66: 0x70;
+        // vtable +0x48) aims at the cell under the mouse (FUN_00564E70, the point its centre); t_fire_ring (41) at the stack under the mouse - its
+        // centre, the ring 8 x its size + 0x30 out, the stack itself spared (FUN_00715E30) - or else at the cell, 8 x 3 + 0x30 (FUN_00715EA0).
+        // The stacks taken (FUN_00717030 / FUN_00715C50): every living one whose edge - |centre - point| - 8 x size (FUN_005F4540) - is under the
+        // radius and that the spell may go on (FUN_005B63D0: immunities, the Friends / Enemies columns - friends too). The cast needs an enemy among
+        // them (FUN_00717280 / FUN_005B7370: "no_enemies.spells", else "cast_spell.spells"). 🟡 The line of sight to the point (FUN_00570550:
+        // "cannot_see_cell.spells") - only castle walls block it (C16); the cell centre taken as +8 (the original's offset 0x00ABA870 is set at start).
+        struct SpellAim
+        {
+            bool valid{ false };
+            int32_t x16{ 0 }, y16{ 0 };
+            std::vector<size_t> targets;
+            bool enemy{ false };
+        };
+        const auto blastRadius = []( const int32_t spell ) { return spell == 43 || spell == 19 ? 0x40 : spell == 66 ? 0x70 : 0; };
+        const auto aimsAtPoint = [&blastRadius]( const int32_t spell ) { return blastRadius( spell ) > 0 || spell == 41; };
+        // The aim at cell (row, col); `over`: the stack there (Fire Ring rings it), -1 none.
+        const auto spellAimAt = [&]( const int32_t spell, const int32_t row, const int32_t col, const int32_t over ) {
+            SpellAim aim;
+            if ( acting < 0 || !aimsAtPoint( spell ) || row < 0 )
+                return aim;
+            int32_t radius = blastRadius( spell );
+            int32_t spared = -1;
+            aim.x16 = row * 16 + 8;
+            aim.y16 = col * 16 + 8;
+            if ( spell == 41 ) {
+                if ( over >= 0 && CombatTurns::alive( scene.armies.figures[static_cast<size_t>( over )] ) ) {
+                    const CombatArmies::Figure & ringed = scene.armies.figures[static_cast<size_t>( over )];
+                    aim.x16 = ringed.row * 16 + ringed.size * 8;
+                    aim.y16 = ringed.col * 16 + ringed.size * 8;
+                    radius = 8 * ringed.size + 0x30;
+                    spared = over;
+                }
+                else
+                    radius = 8 * 3 + 0x30;
+            }
+            const CombatArmies::Figure & caster = scene.armies.figures[static_cast<size_t>( acting )];
+            for ( size_t i = 0; i < scene.armies.figures.size(); ++i ) {
+                const CombatArmies::Figure & figure = scene.armies.figures[i];
+                if ( !CombatTurns::alive( figure ) || static_cast<int32_t>( i ) == spared )
+                    continue;
+                const int32_t dr = figure.row * 16 + figure.size * 8 - aim.x16, dc = figure.col * 16 + figure.size * 8 - aim.y16;
+                const int32_t edge = static_cast<int32_t>( std::sqrt( static_cast<double>( dr * dr + dc * dc ) ) ) - 8 * figure.size;
+                if ( edge < radius && spellTargetCheck( spell, i, false ).first ) {
+                    aim.targets.push_back( i );
+                    aim.enemy = aim.enemy || figure.side != caster.side;
+                }
+            }
+            aim.valid = true;
+            return aim;
+        };
+        // The aim under the mouse: the cell there and, for Fire Ring, the living stack there.
+        const auto spellAim = [&]( const int32_t spell, const engine4heroes::Point & mouse ) {
+            if ( !( layout.battlefield & mouse ) )
+                return SpellAim{};
+            const double scaleX = static_cast<double>( Battlefield::fieldWidth ) / std::max( ground.width(), 1 );
+            const double scaleY = static_cast<double>( Battlefield::fieldHeight ) / std::max( ground.height(), 1 );
+            const CombatTurns::Cell point = CombatTurns::pointAt( scene.field, static_cast<int32_t>( ( mouse.x - layout.battlefield.x ) * scaleX ),
+                                                                  static_cast<int32_t>( ( mouse.y - layout.battlefield.y ) * scaleY ) );
+            if ( point.first < 0 )
+                return SpellAim{};
+            int32_t over = stackAt( mouse );
+            if ( over >= 0 && !CombatTurns::alive( scene.armies.figures[static_cast<size_t>( over )] ) )
+                over = -1;
+            return spellAimAt( spell, point.first / 16, point.second / 16, over );
+        };
         // C7: the enemy a shooting stack would shoot, or -1.
         const auto shotTarget = [&]( const engine4heroes::Point & mouse ) -> int32_t {
             CombatTurns::Cell point;
@@ -1231,11 +2226,112 @@ namespace Game
             if ( target < 0 )
                 return nullptr;
             if ( attackPlacesFor != target ) {
-                attackPlaces = CombatMelee::places( scene.armies, scene.reach, static_cast<size_t>( target ) );
+                attackPlaces = CombatMelee::places( scene.armies, scene.reach, static_cast<size_t>( target ), true ); // later turns too (10i)
                 attackPlacesFor = target;
             }
             return CombatMelee::choose( attackPlaces, scene.armies.figures[static_cast<size_t>( target )], point.first, point.second );
         };
+        // S4d (COMBAT.md 28e): Sparks (t_spell_sparks) is aimed like a blow - over a stack it may go on (FUN_005B7660) the place to strike it from
+        // (FUN_0056F600, the melee places; FUN_0056F900 the sword cursor), within the caster's movement this turn ("too_far.sparks" beyond it,
+        // "no_angle.sparks" with no place, "no_enemies.spells" off a stack); the caster walks there (FUN_00867720) and sprays.
+        std::vector<CombatMelee::Place> sparksPlaces;
+        int32_t sparksPlacesFor = -1;
+        // A spells text with the caster (%The_caster / %the_caster), the target (%The_creatures, %the_creatures: "the peasants", a hero's name) and
+        // the spell (%Spell_name / %spell_name) filled in.
+        const auto spellText = [&]( const std::string & key, const int32_t spell, const int32_t target ) {
+            std::string line = Game::Town::stringsText( key );
+            const auto nameOf = [&]( const int32_t index ) -> std::string {
+                if ( index < 0 )
+                    return {};
+                const CombatArmies::Figure & figure = scene.armies.figures[static_cast<size_t>( index )];
+                if ( figure.stack.hero )
+                    return figure.stack.heroName;
+                const Game::Town::CreatureInfo * creature = Game::Town::creatureInfoById( figure.stack.creature );
+                return creature == nullptr ? std::string() : "the " + ( figure.stack.count == 1 ? creature->name : creature->plural );
+            };
+            const auto capital = []( std::string text ) {
+                if ( !text.empty() )
+                    text[0] = static_cast<char>( std::toupper( static_cast<unsigned char>( text[0] ) ) );
+                return text;
+            };
+            const std::string caster = nameOf( acting ), creatures = nameOf( target ), spellName = Game::Spells::info( spell ).name;
+            for ( const auto & [token, value] : std::vector<std::pair<std::string, std::string>>{ { "%The_caster", capital( caster ) }, { "%the_caster", caster },
+                                                                                                { "%The_creatures", capital( creatures ) }, { "%the_creatures", creatures },
+                                                                                                { "%Spell_name", spellName }, { "%spell_name", spellName } } )
+                line = replaceAll( line, token, value );
+            return line;
+        };
+        const auto sparksPlace = [&]( const engine4heroes::Point & mouse, int32_t & target, std::string & refusal ) -> const CombatMelee::Place * {
+            refusal.clear();
+            target = stackAt( mouse );
+            if ( acting < 0 || target < 0 || !CombatTurns::alive( scene.armies.figures[static_cast<size_t>( target )] ) ) {
+                target = -1;
+                refusal = "=" + spellText( "no_enemies.spells", 14, -1 );
+                return nullptr;
+            }
+            if ( const auto check = spellTargetCheck( 14, static_cast<size_t>( target ) ); !check.first ) {
+                refusal = "=" + check.second;
+                return nullptr;
+            }
+            if ( scene.reach.figure != acting ) {
+                refusal = "=" + spellText( "no_angle.sparks", 14, target );
+                return nullptr;
+            }
+            if ( sparksPlacesFor != target ) {
+                sparksPlaces = CombatMelee::places( scene.armies, scene.reach, static_cast<size_t>( target ), true );
+                sparksPlacesFor = target;
+            }
+            const double scaleX = static_cast<double>( Battlefield::fieldWidth ) / std::max( ground.width(), 1 );
+            const double scaleY = static_cast<double>( Battlefield::fieldHeight ) / std::max( ground.height(), 1 );
+            const CombatTurns::Cell point = CombatTurns::pointAt( scene.field, static_cast<int32_t>( ( mouse.x - layout.battlefield.x ) * scaleX ),
+                                                                  static_cast<int32_t>( ( mouse.y - layout.battlefield.y ) * scaleY ) );
+            const CombatMelee::Place * place = CombatMelee::choose( sparksPlaces, scene.armies.figures[static_cast<size_t>( target )], point.first, point.second );
+            if ( place == nullptr ) {
+                refusal = "=" + spellText( "no_angle.sparks", 14, target );
+                return nullptr;
+            }
+            if ( scene.reach.turnsTo( place->row, place->col ) > 1 ) {
+                refusal = "=" + spellText( "too_far.sparks", 14, target );
+                return nullptr;
+            }
+            return place;
+        };
+        // FUN_00866160: the stacks the spray takes from the caster at (row, col) facing `angle` - the cells of a disk of its size + 6 round it (3 past
+        // its edge; FUN_005FC9C0) whose centre lies within 90 degrees of the facing (FUN_0051EE70 / FUN_0051EDA0, the facing x 45), the stacks on them
+        // but the caster that Sparks (0x0E) may go on, friend or foe.
+        const auto sparksVictims = [&]( const int32_t row, const int32_t col, const int32_t angle ) {
+            std::vector<size_t> victims;
+            if ( acting < 0 )
+                return victims;
+            const CombatArmies::Figure & caster = scene.armies.figures[static_cast<size_t>( acting )];
+            const int32_t span = caster.size + 6;
+            const std::vector<uint8_t> disk = CombatObstacles::footprint( span );
+            const int32_t facing = ( ( angle % 360 + 360 + 22 ) / 45 % 8 ) * 45;
+            const int32_t centreRow = row * 16 + caster.size * 8, centreCol = col * 16 + caster.size * 8;
+            for ( int32_t r = 0; r < span; ++r )
+                for ( int32_t c = 0; c < span; ++c ) {
+                    if ( static_cast<size_t>( r * span + c ) >= disk.size() || !disk[static_cast<size_t>( r * span + c )] )
+                        continue;
+                    const int32_t cellRow = row - 3 + r, cellCol = col - 3 + c;
+                    int32_t difference = std::abs( CombatMelee::angleOf( cellRow * 16 + 8 - centreRow, cellCol * 16 + 8 - centreCol ) - facing ) % 360;
+                    if ( difference > 180 )
+                        difference = 360 - difference;
+                    if ( difference * 2 >= 0xB5 )
+                        continue;
+                    for ( size_t i = 0; i < scene.armies.figures.size(); ++i ) {
+                        const CombatArmies::Figure & other = scene.armies.figures[i];
+                        const int32_t dr = cellRow - other.row, dc = cellCol - other.col;
+                        if ( static_cast<int32_t>( i ) == acting || !CombatTurns::alive( other ) || dr < 0 || dc < 0 || dr >= other.size || dc >= other.size
+                             || !CombatObstacles::footprint( other.size )[static_cast<size_t>( dr * other.size + dc )] )
+                            continue;
+                        if ( std::find( victims.begin(), victims.end(), i ) == victims.end() && spellTargetCheck( 14, i, false ).first )
+                            victims.push_back( i );
+                    }
+                }
+            return victims;
+        };
+        // The spray once the caster stands in its place: walked there first, the angle kept until it arrives.
+        int32_t sparksAngle = -1;
         // FUN_0056EF40: the blow begins (the acting stack in its place).
         // C10a: the movement points the attacker spent walking up (battlefield +0x314: charging, first strike) and where it
         // stood before (Strike and Return goes back there, FUN_0056EBC0).
@@ -1246,6 +2342,7 @@ namespace Game
             exchange = CombatMelee::Exchange( scene.armies, static_cast<size_t>( acting ), static_cast<size_t>( target ), CombatTurns::turnKey( self ),
                                               scene.blows, now, attackMoved );
             numbersShown = 0;
+            spellAnimsShown = 0;
             attackMoved = 0;
             for ( const std::string & line : exchange.log() )
                 std::cout << "  " << line << std::endl;
@@ -1259,6 +2356,7 @@ namespace Game
             exchange = CombatMelee::Exchange( scene.armies, scene.obstacleList, static_cast<size_t>( acting ), static_cast<size_t>( target ),
                                               CombatTurns::turnKey( self ), scene.blows, now );
             numbersShown = 0;
+            spellAnimsShown = 0;
             for ( const std::string & line : exchange.log() )
                 std::cout << "  " << line << std::endl;
             exchangeLogged = exchange.log().size();
@@ -1293,10 +2391,17 @@ namespace Game
             spawnNumbers( exchange, now );
             const int32_t fleeing = exchange.fleeing();
             exchange = CombatMelee::Exchange{};
-            if ( poisonTick ) {
+            if ( spellTick ) {
+                spellTick = false;
+                endTurn( now );
+                return;
+            }
+            if ( poisonTick || regenerationTick ) {
+                const bool poisonNext = regenerationTick; // C10d: after regenerating, the poison
                 poisonTick = false;
+                regenerationTick = false;
                 if ( acting >= 0 && CombatTurns::alive( scene.armies.figures[static_cast<size_t>( acting )] ) )
-                    beginTurn( now, false );
+                    beginTurn( now, poisonNext );
                 else
                     endTurn( now );
                 return;
@@ -1333,6 +2438,7 @@ namespace Game
                             best.emplace_back( row, col );
                         }
                     if ( !best.empty() ) {
+                        playSpell( fleeing, CombatEffects::PANIC, now );
                         const CombatTurns::Cell to = best[static_cast<size_t>( scene.blows( runner.id, scarer.id, 0x1D ) % static_cast<int32_t>( best.size() ) )];
                         std::vector<CombatTurns::Cell> path = away.path( to.first, to.second );
                         std::cout << "  " << ( runner.side == 0 ? "attacker" : "defender" ) << " slot " << runner.slot << " flees to " << to.first << "," << to.second
@@ -1349,27 +2455,672 @@ namespace Game
             }
             afterBlows( now );
         };
-        // The cursor: walk or fly over a reachable place (layers.cursor.combat.walk / fly, four frames
-        // round their hot spot), else the arrow.
-        std::string shownCursor;
-        const auto updateCursor = [&]( const engine4heroes::Point & mouse, const uint32_t now ) {
-            std::string wanted = "normal";
+        // C13a (COMBAT.md 26): the computer's turn for the acting stack. 🟡 NOT heroes4.exe's scoring (its actions - melee, move, ranged single / area, wait, defend,
+        // spell - are scored in combat_ai.cpp, not traced yet): a simple rule of the same shape - a shooter shoots the target it hurts most, else the stack strikes the
+        // enemy that is worth most to hurt (the damage it would do, less what it takes back) from the nearest place it can reach, else it walks towards the nearest
+        // enemy, else it defends. The same turn is Auto Combat's (C14).
+        const auto autoTurn = [&]( const uint32_t now ) {
+            if ( acting < 0 )
+                return;
+            const size_t me = static_cast<size_t>( acting );
+            CombatArmies::Figure & self = scene.armies.figures[me];
+            scene.reach = CombatTurns::search( scene.armies, me, scene.obstacleList );
+            std::vector<size_t> enemies;
+            for ( size_t i = 0; i < scene.armies.figures.size(); ++i )
+                if ( scene.armies.figures[i].side != self.side && CombatTurns::alive( scene.armies.figures[i] ) )
+                    enemies.push_back( i );
+            if ( enemies.empty() ) {
+                endTurn( now );
+                return;
+            }
+            // S4c: those under Sanctuary (or beyond a coward) cannot be struck or shot; with none other, it defends.
+            enemies.erase( std::remove_if( enemies.begin(), enemies.end(), [&]( const size_t i ) { return CombatEffects::attackBlocked( self, scene.armies.figures[i] ); } ),
+                           enemies.end() );
+            if ( enemies.empty() ) {
+                std::cout << "  the computer defends (no enemy it may attack)" << std::endl;
+                self.defending = true;
+                endTurn( now );
+                return;
+            }
+            // What a creature's hit point is worth: its experience value over its hit points (a hero: (level + 1) x 100 over its own).
+            const auto pointWorth = []( const CombatArmies::Figure & figure ) {
+                CombatMelee::Numbers numbers;
+                if ( !CombatMelee::numbers( figure, numbers ) )
+                    return 0.0;
+                const double strength = figure.stack.hero ? ( std::max( figure.stack.level, 1 ) + 1 ) * 100.0 : static_cast<double>( AdvActor::creatureStrength( figure.stack.creature ) );
+                return strength / std::max( 1, numbers.hitPoints );
+            };
+            const auto blowWorth = [&]( const CombatArmies::Figure & attacker, const CombatArmies::Figure & target, const bool ranged ) {
+                const auto [least, most] = CombatMelee::estimate( attacker, target );
+                const double damage = ( least + most ) / 2.0 * CombatMelee::attackCount( attacker, ranged );
+                return std::min( damage, static_cast<double>( CombatMelee::totalHitPoints( target ) ) ) * pointWorth( target );
+            };
+            // A shooter shoots the target it hurts most.
+            if ( CombatMelee::canShoot( scene.armies, me ) ) {
+                size_t best = enemies.front();
+                double bestWorth = -1;
+                for ( const size_t enemy : enemies ) {
+                    const double worth = blowWorth( self, scene.armies.figures[enemy], true );
+                    if ( worth > bestWorth ) {
+                        bestWorth = worth;
+                        best = enemy;
+                    }
+                }
+                std::cout << "  the computer shoots defender/attacker slot " << scene.armies.figures[best].slot << std::endl;
+                startShot( static_cast<int32_t>( best ), now );
+                return;
+            }
+            // Melee: the best target with a place it strikes from this turn.
             int32_t target = -1;
-            if ( shotTarget( mouse ) >= 0 ) {
-                // FUN_0055EB90: the bow.
+            CombatMelee::Place strike;
+            double bestWorth = 0;
+            for ( const size_t enemy : enemies ) {
+                const std::vector<CombatMelee::Place> places = CombatMelee::places( scene.armies, scene.reach, enemy, false );
+                if ( places.empty() )
+                    continue;
+                const CombatArmies::Figure & other = scene.armies.figures[enemy];
+                double worth = blowWorth( self, other, false );
+                if ( !CombatMelee::hasAbility( self, "no_retaliation" ) )
+                    worth -= 0.7 * blowWorth( other, self, false );
+                if ( target < 0 || worth > bestWorth ) {
+                    target = static_cast<int32_t>( enemy );
+                    bestWorth = worth;
+                    strike = *std::min_element( places.begin(), places.end(), []( const CombatMelee::Place & a, const CombatMelee::Place & b ) { return a.cost < b.cost; } );
+                }
+            }
+            if ( target >= 0 ) {
+                attackMoved = static_cast<int32_t>( scene.reach.cost[static_cast<size_t>( CombatTurns::cellIndex( strike.row, strike.col ) )] );
+                attackStart = { self.row, self.col };
+                std::vector<CombatTurns::Cell> path = scene.reach.path( strike.row, strike.col );
+                std::cout << "  the computer attacks slot " << scene.armies.figures[static_cast<size_t>( target )].slot << " from " << strike.row << "," << strike.col << " ("
+                          << ( path.size() > 0 ? path.size() - 1 : 0 ) << " steps)" << std::endl;
+                if ( path.size() > 1 ) {
+                    CombatEffects::release( scene.armies, me );
+                    walk = CombatTurns::Walk( scene.armies, me, std::move( path ), now );
+                    scene.reach = CombatTurns::Reach{};
+                    attackTarget = target;
+                }
+                else {
+                    startExchange( target, now );
+                }
+                return;
+            }
+            // Nothing to strike now: towards the nearest enemy (the place it reaches soonest to strike one from).
+            int32_t headTurns = -1;
+            int32_t headCost = 0;
+            CombatTurns::Cell headFor{ -1, -1 };
+            for ( const size_t enemy : enemies ) {
+                for ( const CombatMelee::Place & place : CombatMelee::places( scene.armies, scene.reach, enemy, true ) ) {
+                    const int32_t turns = scene.reach.turnsTo( place.row, place.col );
+                    if ( turns < 0 )
+                        continue;
+                    if ( headTurns < 0 || turns < headTurns || ( turns == headTurns && static_cast<int32_t>( place.cost ) < headCost ) ) {
+                        headTurns = turns;
+                        headCost = static_cast<int32_t>( place.cost );
+                        headFor = { place.row, place.col };
+                    }
+                }
+            }
+            if ( headFor.first >= 0 ) {
+                std::vector<CombatTurns::Cell> path = scene.reach.thisTurn( headFor.first, headFor.second );
+                if ( path.size() > 1 ) {
+                    std::cout << "  the computer heads for " << headFor.first << "," << headFor.second << " (" << path.size() - 1 << " steps, " << headTurns << " turns)" << std::endl;
+                    CombatEffects::release( scene.armies, me );
+                    walk = CombatTurns::Walk( scene.armies, me, std::move( path ), now );
+                    scene.reach = CombatTurns::Reach{};
+                    return;
+                }
+            }
+            std::cout << "  the computer defends" << std::endl;
+            self.defending = true;
+            endTurn( now );
+        };
+        // S1: the hero casts `castingSpell` on the stack `picked`: the spell points spent, the resist roll, the effect and its animation, the message; the hero's turn is over.
+        const auto castSpellOn = [&]( const int32_t picked, const uint32_t now ) {
+        CombatArmies::Figure & caster = scene.armies.figures[static_cast<size_t>( acting )];
+        CombatArmies::Figure & target = scene.armies.figures[static_cast<size_t>( picked )];
+        const Game::Spells::Info & info = Game::Spells::info( castingSpell );
+        int32_t power = 0;
+        for ( const auto & [known, value] : caster.stack.spells )
+            if ( known == castingSpell )
+                power = value;
+        if ( power == 0 && info.damage ) // (a spell the hero was not given, headless casts): the spell's power at the hero's level
+            power = Game::Spells::power( castingSpell, std::max( caster.stack.level, 1 ), 100 );
+        caster.stack.spellPoints = std::max( 0, caster.stack.spellPoints - combatCost( caster, castingSpell ) );
+        bool resisted = false;
+        const bool takes = CombatEffects::takesHold( caster, target, castingSpell, scene.blows, &resisted );
+        std::cout << "  " << info.name << " on " << ( target.side == 0 ? "attacker" : "defender" ) << " slot " << target.slot << ( takes ? "" : ": resisted" ) << " (power " << power
+                  << ", " << info.cost << " spell points, " << caster.stack.spellPoints << " left)" << std::endl;
+        if ( takes && info.damage ) {
+            // S3: the damage is the spell's power less the target's magic resistance (FUN_0040D000); it goes through the usual exchange (the number, the deaths).
+            const int32_t damage = CombatEffects::spellDamage( target, &caster, power, castingSpell == 17 ? 69 : castingSpell );
+            std::cout << "  " << damage << " damage" << std::endl;
+            if ( const SpellArt * art = spellArtOf( castingSpell ) )
+                playingSpells.push_back( { picked, art, now } );
+            if ( castingSpell == 17 ) {
+                // S4b, t_chain_lightning (+0x1C FUN_005C8660, the hops FUN_005C7BF0): the first stack takes the power less its resistance as
+                // Lightning's (FUN_0040D000(.., 0x45)); then the power halves and it leaps to the nearest stack - centre to centre - not struck yet
+                // that Chain Lightning may go on, friend or foe (FUN_005C7EF0); five strikes at most, none once the power is below 1.
+                // 🟡 A tie for the nearest is drawn at random in the original (FUN_00603690); here the first of them.
+                std::vector<std::pair<size_t, int32_t>> strikes;
+                if ( damage > 0 )
+                    strikes.emplace_back( static_cast<size_t>( picked ), damage );
+                std::vector<size_t> struck{ static_cast<size_t>( picked ) };
+                int32_t hop = power;
+                size_t last = static_cast<size_t>( picked );
+                while ( struck.size() < 5 && ( hop /= 2 ) >= 1 ) {
+                    const CombatArmies::Figure & from = scene.armies.figures[last];
+                    int64_t best = -1;
+                    size_t next = 0;
+                    for ( size_t i = 0; i < scene.armies.figures.size(); ++i ) {
+                        const CombatArmies::Figure & figure = scene.armies.figures[i];
+                        if ( !CombatTurns::alive( figure ) || std::find( struck.begin(), struck.end(), i ) != struck.end()
+                             || !spellTargetCheck( castingSpell, i, false ).first )
+                            continue;
+                        const int64_t dr = figure.row * 16 + figure.size * 8 - ( from.row * 16 + from.size * 8 );
+                        const int64_t dc = figure.col * 16 + figure.size * 8 - ( from.col * 16 + from.size * 8 );
+                        if ( best < 0 || dr * dr + dc * dc < best ) {
+                            best = dr * dr + dc * dc;
+                            next = i;
+                        }
+                    }
+                    if ( best < 0 )
+                        break;
+                    struck.push_back( next );
+                    last = next;
+                    const int32_t leap = CombatEffects::spellDamage( scene.armies.figures[next], &caster, hop, 69 );
+                    std::cout << "  leaps to " << ( scene.armies.figures[next].side == 0 ? "attacker" : "defender" ) << " slot " << scene.armies.figures[next].slot << ": "
+                              << leap << " damage" << std::endl;
+                    if ( leap > 0 )
+                        strikes.emplace_back( next, leap );
+                }
+                if ( !strikes.empty() ) {
+                    exchange = CombatMelee::Exchange::spellDamages( scene.armies, strikes, castingSpell, scene.blows, now );
+                    numbersShown = 0;
+                    spellAnimsShown = 0;
+                    for ( const std::string & line : exchange.log() )
+                        std::cout << "  " << line << std::endl;
+                    exchangeLogged = exchange.log().size();
+                    spellTick = true;
+                }
+            }
+            else if ( damage > 0 ) {
+                exchange = CombatMelee::Exchange( scene.armies, static_cast<size_t>( picked ), castingSpell, damage, scene.blows, now );
+                numbersShown = 0;
+                spellAnimsShown = 0;
+                for ( const std::string & line : exchange.log() )
+                    std::cout << "  " << line << std::endl;
+                exchangeLogged = exchange.log().size();
+                spellTick = true;
+            }
+        }
+        else if ( takes ) {
+            CombatEffects::add( target, castingSpell, target.active, power );
+            if ( const SpellArt * art = spellArtOf( castingSpell ) )
+                playingSpells.push_back( { picked, art, now } );
+        }
+        std::string cast = Game::Town::stringsText( "combat_action.cast_spell" );
+        for ( const char * token : { "%Spell", "%spell" } )
+            cast = replaceAll( cast, token, info.name );
+        postMessage( acting, "=" + cast, now );
+        castThisTurn = true;
+        castingSpell = -1;
+        scene.reach = CombatTurns::Reach{};
+        if ( !spellTick )
+            endTurn( now );
+        };
+        // S4 (COMBAT.md 28d): the hero casts the army spell `castingSpell` at once (t_mass_spell +0xC FUN_0078CB00 / +0x24 FUN_0078CE60): every stack the
+        // spell's own check allows (for a mass spell, its single spell's - FUN_005B3330 with the caster: immunities, the Friends / Enemies columns, the
+        // alignment rules) gets the single spell's effect after its resist roll (FUN_00575F70), Holy Shout's Holy Word does its damage, Plague puts its
+        // damage over time on without a roll (FUN_0078E320). No stack it can touch: "spell_no_effect.spells", nothing spent, the spell dropped.
+        // Returns whether it was cast.
+        const auto castArmySpell = [&]( const uint32_t now ) {
+            const int32_t spell = castingSpell;
+            castingSpell = -1;
+            const int32_t single = massSingle( spell ) >= 0 ? massSingle( spell ) : spell;
+            const Game::Spells::Info & info = Game::Spells::info( spell );
+            // S4c, t_spell_sanctuary +0xC FUN_0078DC40 / FUN_0057C020: once a side has cast Sanctuary, not again for 9 rounds -
+            // "sanctuary_in_timeout.spells".
+            if ( spell == CombatEffects::SANCTUARY && acting >= 0 && round <= sanctuaryUntil[static_cast<size_t>( scene.armies.figures[static_cast<size_t>( acting )].side )] ) {
+                std::cout << "  Sanctuary: not again until round " << sanctuaryUntil[static_cast<size_t>( scene.armies.figures[static_cast<size_t>( acting )].side )] + 1
+                          << std::endl;
+                if ( std::getenv( "H4_COMBAT_SHOT" ) == nullptr )
+                    Game::showInformationMessage( replaceAll( replaceAll( Game::Town::stringsText( "sanctuary_in_timeout.spells" ), "%Spell_name", info.name ), "%spell_name", info.name ) );
+                return false;
+            }
+            std::vector<size_t> targets;
+            for ( size_t i = 0; i < scene.armies.figures.size(); ++i )
+                if ( spellTargetCheck( single, i, false ).first && !( spell == CombatEffects::LIFE_DRAIN && static_cast<int32_t>( i ) == acting ) )
+                    targets.push_back( i );
+            if ( targets.empty() ) {
+                std::cout << "  " << info.name << ": no stack it can touch" << std::endl;
+                if ( std::getenv( "H4_COMBAT_SHOT" ) == nullptr )
+                    Game::showInformationMessage( replaceAll( replaceAll( Game::Town::stringsText( "spell_no_effect.spells" ), "%Spell_name", info.name ), "%spell_name", info.name ) );
+                return false;
+            }
+            CombatArmies::Figure & caster = scene.armies.figures[static_cast<size_t>( acting )];
+            int32_t power = 0;
+            for ( const auto & [known, value] : caster.stack.spells )
+                if ( known == spell )
+                    power = value;
+            if ( power == 0 ) // (a spell the hero was not given, headless casts): the spell's power at the hero's level
+                power = Game::Spells::power( spell, std::max( caster.stack.level, 1 ), 100 );
+            caster.stack.spellPoints = std::max( 0, caster.stack.spellPoints - combatCost( caster, spell ) );
+            std::cout << "  " << info.name << " (power " << power << ", " << info.cost << " spell points, " << caster.stack.spellPoints << " left) on " << targets.size()
+                      << " stacks" << std::endl;
+            std::vector<std::pair<size_t, int32_t>> damages;
+            int32_t drained = 0; // S4c: Life Drain's half of the damage
+            for ( const size_t index : targets ) {
+                CombatArmies::Figure & target = scene.armies.figures[index];
+                const std::string where = std::string( target.side == 0 ? "attacker" : "defender" ) + " slot " + std::to_string( target.slot );
+                if ( spell == CombatEffects::PLAGUE ) {
+                    const int32_t damage = CombatEffects::spellDamage( target, &caster, power, spell );
+                    CombatEffects::add( target, spell, target.active, damage );
+                    std::cout << "    " << where << ": Plague, " << damage << " a turn" << std::endl;
+                }
+                else if ( spell == CombatEffects::LIFE_DRAIN ) {
+                    // S4c, t_life_drain +0x1C FUN_0078EC60: the damage (no resist roll), half of what it takes kept for the caster.
+                    const int32_t damage = CombatEffects::spellDamage( target, &caster, power, spell );
+                    drained += std::min( damage, CombatMelee::totalHitPoints( target ) ) / 2;
+                    std::cout << "    " << where << ": " << damage << " damage" << std::endl;
+                    if ( damage > 0 )
+                        damages.emplace_back( index, damage );
+                }
+                else if ( !CombatEffects::takesHold( caster, target, single, scene.blows ) ) {
+                    std::cout << "    " << where << ": resisted" << std::endl;
+                    continue;
+                }
+                else if ( Game::Spells::info( single ).damage ) {
+                    const int32_t damage = CombatEffects::spellDamage( target, &caster, power, single );
+                    std::cout << "    " << where << ": " << damage << " damage" << std::endl;
+                    if ( damage > 0 )
+                        damages.emplace_back( index, damage );
+                }
+                else {
+                    CombatEffects::add( target, single, target.active, power );
+                    std::cout << "    " << where << ": " << Game::Spells::info( single ).name << std::endl;
+                }
+                if ( const SpellArt * art = spellArtOf( single ) )
+                    playingSpells.push_back( { static_cast<int32_t>( index ), art, now } );
+            }
+            if ( spell == CombatEffects::LIFE_DRAIN && drained > 0 ) {
+                // FUN_0078EF60, once the drain is back: the caster's wounds heal by it, the rest goes on as the spell's effect with that power (the
+                // hit points it adds, +0x80; 🟡 the extra hit points are not counted yet), "+%d" over the caster.
+                const int32_t healed = std::min( drained, caster.wounds );
+                caster.wounds -= healed;
+                if ( drained > healed )
+                    CombatEffects::add( caster, CombatEffects::LIFE_DRAIN, caster.active, drained - healed );
+                std::cout << "    the caster drains " << drained << " (" << healed << " of its wounds healed)" << std::endl;
+            }
+            if ( spell == CombatEffects::SANCTUARY ) {
+                sanctuaryUntil[static_cast<size_t>( caster.side )] = round + 9;
+                sanctuaryJustCast = true;
+            }
+            std::string cast = Game::Town::stringsText( "combat_action.cast_spell" );
+            for ( const char * token : { "%Spell", "%spell" } )
+                cast = replaceAll( cast, token, info.name );
+            postMessage( acting, "=" + cast, now );
+            castThisTurn = true;
+            scene.reach = CombatTurns::Reach{};
+            if ( !damages.empty() ) {
+                exchange = CombatMelee::Exchange::spellDamages( scene.armies, damages, single, scene.blows, now, spell == 4 || spell == CombatEffects::LIFE_DRAIN ); // S4b: Armageddon strikes everyone at once
+                numbersShown = 0;
+                spellAnimsShown = 0;
+                for ( const std::string & line : exchange.log() )
+                    std::cout << "  " << line << std::endl;
+                exchangeLogged = exchange.log().size();
+                spellTick = true;
+            }
+            else
+                endTurn( now );
+            return true;
+        };
+        // S4b: the hero casts the area spell `castingSpell` at `aim` (t_fireball +0x24 FUN_00717470): the points spent, the blast's art at the point
+        // (FUN_00717690 -> FUN_00718630 "spells.fireball"; t_inferno +0x4C FUN_00718880: at the centre and the four diagonals radius - 0x40 out), then
+        // every stack taken gets the spell at once - the damage, the power less its magic resistance (+0x1C FUN_007183E0 -> FUN_0040D000, no resist
+        // roll), or Cloud of Confusion's Confusion after its resist roll (FUN_00719900 -> FUN_00575F70(.., 0x15)). False when no enemy is taken.
+        // 🟡 Magic Mirror bouncing it (ability 0x27 / spell 0x4A, FUN_00575BB0), the blast's timing against the reactions.
+        const auto castBlastAt = [&]( const SpellAim & aim, const uint32_t now ) {
+            const int32_t spell = castingSpell;
+            if ( !aim.valid || !aim.enemy || acting < 0 )
+                return false;
+            castingSpell = -1;
+            CombatArmies::Figure & caster = scene.armies.figures[static_cast<size_t>( acting )];
+            const Game::Spells::Info & info = Game::Spells::info( spell );
+            int32_t power = 0;
+            for ( const auto & [known, value] : caster.stack.spells )
+                if ( known == spell )
+                    power = value;
+            if ( power == 0 )
+                power = Game::Spells::power( spell, std::max( caster.stack.level, 1 ), 100 );
+            caster.stack.spellPoints = std::max( 0, caster.stack.spellPoints - combatCost( caster, spell ) );
+            std::cout << "  " << info.name << " at " << aim.x16 << "," << aim.y16 << " (power " << power << ", " << info.cost << " spell points, " << caster.stack.spellPoints
+                      << " left) on " << aim.targets.size() << " stacks" << std::endl;
+            std::vector<std::pair<size_t, int32_t>> damages;
+            for ( const size_t index : aim.targets ) {
+                CombatArmies::Figure & target = scene.armies.figures[index];
+                const std::string where = std::string( target.side == 0 ? "attacker" : "defender" ) + " slot " + std::to_string( target.slot );
+                if ( spell == 19 ) {
+                    if ( CombatEffects::takesHold( caster, target, CombatEffects::CONFUSION, scene.blows ) ) {
+                        CombatEffects::add( target, CombatEffects::CONFUSION, target.active, power );
+                        if ( const SpellArt * art = spellArtOf( CombatEffects::CONFUSION ) )
+                            playingSpells.push_back( { static_cast<int32_t>( index ), art, now } );
+                        std::cout << "    " << where << ": Confusion" << std::endl;
+                    }
+                    else
+                        std::cout << "    " << where << ": resisted" << std::endl;
+                    continue;
+                }
+                const int32_t damage = CombatEffects::spellDamage( target, &caster, power, spell );
+                std::cout << "    " << where << ": " << damage << " damage" << std::endl;
+                if ( damage > 0 )
+                    damages.emplace_back( index, damage );
+                if ( spell == 41 )
+                    if ( const SpellArt * art = spellArtOf( spell ) )
+                        playingSpells.push_back( { static_cast<int32_t>( index ), art, now } );
+            }
+            std::vector<std::pair<int32_t, int32_t>> impacts;
+            if ( spell == 43 )
+                impacts.emplace_back( aim.x16, aim.y16 );
+            if ( spell == 66 ) {
+                const int32_t out = blastRadius( spell ) - 0x40;
+                impacts = { { aim.x16, aim.y16 }, { aim.x16 - out, aim.y16 - out }, { aim.x16 - out, aim.y16 + out }, { aim.x16 + out, aim.y16 + out }, { aim.x16 + out, aim.y16 - out } };
+            }
+            std::string cast = Game::Town::stringsText( "combat_action.cast_spell" );
+            for ( const char * token : { "%Spell", "%spell" } )
+                cast = replaceAll( cast, token, info.name );
+            postMessage( acting, "=" + cast, now );
+            castThisTurn = true;
+            scene.reach = CombatTurns::Reach{};
+            for ( CombatArmies::Figure & figure : scene.armies.figures )
+                figure.targeted = false;
+            if ( !damages.empty() ) {
+                exchange = CombatMelee::Exchange::spellDamages( scene.armies, damages, spell, scene.blows, now, true, "combat_actor.spells.fireball.h4d", impacts );
+                numbersShown = 0;
+                spellAnimsShown = 0;
+                for ( const std::string & line : exchange.log() )
+                    std::cout << "  " << line << std::endl;
+                exchangeLogged = exchange.log().size();
+                spellTick = true;
+            }
+            else
+                endTurn( now );
+            return true;
+        };
+        // S4d: the caster, in its place, sprays Sparks the way of `angle` (t_spell_sparks +0x24 FUN_008670A0): it turns that way, the points are spent
+        // and every stack the spray takes (FUN_00866160) gets the power less its magic resistance at once (FUN_00866C60's three sparks, FUN_00866710:
+        // FUN_0040D000(.., power, 0x0E) each). 🟡 The three "spells.sparks" missiles (S6).
+        const auto castSparks = [&]( const int32_t angle, const uint32_t now ) {
+            if ( acting < 0 )
+                return;
+            castingSpell = -1;
+            sparksAngle = -1;
+            CombatArmies::Figure & caster = scene.armies.figures[static_cast<size_t>( acting )];
+            caster.facing = CombatMelee::facingOf( angle );
+            const Game::Spells::Info & info = Game::Spells::info( 14 );
+            int32_t power = 0;
+            for ( const auto & [known, value] : caster.stack.spells )
+                if ( known == 14 )
+                    power = value;
+            if ( power == 0 )
+                power = Game::Spells::power( 14, std::max( caster.stack.level, 1 ), 100 );
+            caster.stack.spellPoints = std::max( 0, caster.stack.spellPoints - combatCost( caster, 14 ) );
+            const std::vector<size_t> victims = sparksVictims( caster.row, caster.col, angle );
+            std::cout << "  Sparks from " << caster.row << "," << caster.col << " at " << angle << " degrees (power " << power << ", " << caster.stack.spellPoints
+                      << " spell points left) on " << victims.size() << " stacks" << std::endl;
+            std::vector<std::pair<size_t, int32_t>> damages;
+            for ( const size_t index : victims ) {
+                CombatArmies::Figure & target = scene.armies.figures[index];
+                const int32_t damage = CombatEffects::spellDamage( target, &caster, power, 14 );
+                std::cout << "    " << ( target.side == 0 ? "attacker" : "defender" ) << " slot " << target.slot << ": " << damage << " damage" << std::endl;
+                if ( damage > 0 )
+                    damages.emplace_back( index, damage );
+            }
+            std::string cast = Game::Town::stringsText( "combat_action.cast_spell" );
+            for ( const char * token : { "%Spell", "%spell" } )
+                cast = replaceAll( cast, token, info.name );
+            postMessage( acting, "=" + cast, now );
+            castThisTurn = true;
+            scene.reach = CombatTurns::Reach{};
+            for ( CombatArmies::Figure & figure : scene.armies.figures )
+                figure.targeted = false;
+            if ( !damages.empty() ) {
+                exchange = CombatMelee::Exchange::spellDamages( scene.armies, damages, 14, scene.blows, now, true );
+                numbersShown = 0;
+                spellAnimsShown = 0;
+                for ( const std::string & line : exchange.log() )
+                    std::cout << "  " << line << std::endl;
+                exchangeLogged = exchange.log().size();
+                spellTick = true;
+            }
+            else
+                endTurn( now );
+        };
+        // The computer's rule plays every stack turn at once (animations skipped, the clock only counts) until the battle is over or `turns` ran out (C14b, and the
+        // headless H4_COMBAT_AIRUN). Returns the clock's last value.
+        const auto simulate = [&]( const int32_t turns ) {
+            uint32_t t = 100000;
+            for ( int32_t turn = 0; turn < turns && acting >= 0 && endAt == 0; ++turn ) {
+                autoTurn( t );
+                for ( int32_t guard = 0; guard < 2000 && ( walk.active() || exchange.active() ); ++guard ) {
+                    if ( walk.active() ) {
+                        if ( !walk.update( scene.armies, t ) ) {
+                            walk = CombatTurns::Walk{};
+                            if ( attackTarget >= 0 )
+                                startExchange( attackTarget, t );
+                            else
+                                endTurn( t );
+                        }
+                    }
+                    else {
+                        while ( exchange.update( scene.armies, t ) )
+                            t += 20;
+                        finishExchange( t );
+                    }
+                    t += 20;
+                }
+            }
+            return t;
+        };
+        if ( quick ) {
+            // Quick Combat: no screen - the battle is fought out and the results dialog shown (the original's quick combat resolves "immediately and without going to the
+            // Combat Screen").
+            simulate( 5000 );
+            std::cout << "Quick combat: " << ( endAt == 0 ? "no end after 5000 turns" : endWinner < 0 ? "everyone died" : endWinner == 0 ? "the attacker won" : "the defender won" )
+                      << std::endl;
+            if ( endAt == 0 )
+                return finish( CombatOutcome::LEFT );
+            showCombatResults( scene.armies, endWinner );
+            return finish( endWinner < 0 ? CombatOutcome::BOTH_DIED : endWinner == 0 ? CombatOutcome::WON : CombatOutcome::LOST );
+        }
+        // The cursor: walk, fly or teleport over a reachable place (layers.cursor.combat.walk / fly / teleport, four frames
+        // round their hot spot), else the arrow.
+        // COMBAT.md 10h, FUN_00571A50 (the battlefield's mouse-over): the mouse coming onto another stack (+0x378) that loops its
+        // wait and is not Frozen makes it play its fidget once (FUN_005ED7B0(3)) - creatures and heroes alike; the stacks the
+        // pointed action would hit are "targeted" (+0xB75, FUN_00576BD0): target_shadow under them, what stands in front of
+        // them drawn see-through. Outside the player's choice the stack under the mouse is the one targeted (and the cursor is
+        // the "?" info one).
+        // Plays a stack's fidget once if it loops its wait, is not Frozen and has the art (FUN_005ED7B0(3)).
+        const auto startFidget = [&]( CombatArmies::Figure & figure, const uint32_t now ) -> bool {
+            if ( figure.action != "wait" || figure.oneShotStart != 0 || figure.hasEffect( CombatEffects::FROZEN ) )
+                return false;
+            CombatArmies::Figure probe = figure;
+            probe.action = "fidget";
+            if ( const AdvObject::Model * model = CombatArmies::poseModel( probe ); model == nullptr || model->frameCount() <= 0 )
+                return false;
+            figure.action = "fidget";
+            figure.frame = 0;
+            figure.oneShotStart = std::max<uint32_t>( now, 1 );
+            return true;
+        };
+        // COMBAT.md 10j, FUN_00563870 (a battlefield timer, running only while the player chooses or looks, +0x500 2 / 3): each
+        // time it fires, one creature stack picked at random among those looping their wait (alive, not Frozen) plays its fidget;
+        // the next firing is the fidget's length + 1000 + rand % 2001 ms away (nobody to pick: 500 ms). 🟡 The first firing,
+        // 500 ms into the battle, and whether heroes are among the candidates (left out here) are guesses.
+        uint32_t idleFidgetAt = 0;
+        const auto updateIdleFidget = [&]( const uint32_t now ) -> bool {
+            if ( acting < 0 || walk.active() || exchange.active() || frozenFigure >= 0 )
+                return false;
+            if ( idleFidgetAt == 0 )
+                idleFidgetAt = now + 500;
+            if ( now < idleFidgetAt )
+                return false;
+            std::vector<size_t> candidates;
+            for ( size_t i = 0; i < scene.armies.figures.size(); ++i ) {
+                const CombatArmies::Figure & figure = scene.armies.figures[i];
+                if ( !figure.stack.hero && figure.stack.count > 0 && figure.action == "wait" && !figure.hasEffect( CombatEffects::FROZEN ) )
+                    candidates.push_back( i );
+            }
+            if ( candidates.empty() ) {
+                idleFidgetAt = now + 500;
+                return false;
+            }
+            CombatArmies::Figure & figure = scene.armies.figures[candidates[static_cast<size_t>( std::rand() ) % candidates.size()]];
+            const bool started = startFidget( figure, now );
+            uint32_t length = 0;
+            if ( started ) {
+                const AdvActor::Model * actor = AdvActor::combatModel( figure.stack.figure );
+                const AdvActor::ActionGroup * group = actor != nullptr ? actor->group( "fidget" ) : nullptr;
+                const AdvObject::Model * model = CombatArmies::poseModel( figure );
+                length = static_cast<uint32_t>( ( model != nullptr ? model->frameCount() : 0 ) * 1000 / std::max( group != nullptr ? group->fps : 10, 1 ) );
+            }
+            idleFidgetAt = now + length + 1000 + static_cast<uint32_t>( std::rand() ) % 2001;
+            return started;
+        };
+        int32_t hovered = -1;
+        const auto updateHover = [&]( const engine4heroes::Point & mouse, const uint32_t now ) -> bool {
+            bool changed = false;
+            int32_t over = stackAt( mouse );
+            if ( over >= 0 && !CombatTurns::alive( scene.armies.figures[static_cast<size_t>( over )] ) )
+                over = -1;
+            if ( over != hovered ) {
+                hovered = over;
+                if ( over >= 0 ) {
+                    CombatArmies::Figure & figure = scene.armies.figures[static_cast<size_t>( over )];
+                    const bool busy = ( walk.active() && walk.figure() == over ) || exchange.active() || over == frozenFigure;
+                    if ( !busy && startFidget( figure, now ) )
+                        changed = true;
+                }
+            }
+            std::vector<size_t> targets;
+            const bool choosing = acting >= 0 && scene.reach.figure >= 0 && !walk.active() && !exchange.active();
+            // S4b: aiming an area spell, every stack its blast would take shows its target shadow (FUN_00717B40 -> FUN_00576BD0).
+            if ( castingSpell >= 0 && aimsAtPoint( castingSpell ) && !walk.active() && !exchange.active() )
+                targets = spellAim( castingSpell, mouse ).targets;
+            else if ( castingSpell == 14 && !walk.active() && !exchange.active() ) {
+                // S4d: the stacks Sparks would take from the place the cursor shows.
+                int32_t sparked = -1;
+                std::string refusal;
+                if ( const CombatMelee::Place * place = sparksPlace( mouse, sparked, refusal ) )
+                    targets = sparksVictims( place->row, place->col, place->angle );
+            }
+            else if ( choosing ) {
+                int32_t meleeTarget = -1;
+                if ( const int32_t shot = shotTarget( mouse ); shot >= 0 ) {
+                    // FUN_00569310: an area shot takes everyone in its blast.
+                    const CombatArmies::Figure & target = scene.armies.figures[static_cast<size_t>( shot )];
+                    targets = CombatMelee::shotRadius( scene.armies.figures[static_cast<size_t>( acting )] ) > 0
+                                  ? CombatMelee::blastVictims( scene.armies, static_cast<size_t>( acting ), target.positionX() + target.size * 8,
+                                                               target.positionY() + target.size * 8 )
+                                  : std::vector<size_t>{ static_cast<size_t>( shot ) };
+                }
+                else if ( const CombatMelee::Place * place = attackPlace( mouse, meleeTarget ) ) {
+                    // The blow's area from the place it would strike from (C10b).
+                    CombatArmies::Armies there = scene.armies;
+                    there.figures[static_cast<size_t>( acting )].row = place->row;
+                    there.figures[static_cast<size_t>( acting )].col = place->col;
+                    targets = CombatMelee::areaVictims( there, static_cast<size_t>( acting ), static_cast<size_t>( meleeTarget ) );
+                    targets.insert( targets.begin(), static_cast<size_t>( meleeTarget ) );
+                }
+            }
+            // Nothing the action would hit (a friend, an enemy out of reach), or outside the choice: the stack under the mouse.
+            if ( targets.empty() && over >= 0 )
+                targets.push_back( static_cast<size_t>( over ) );
+            for ( size_t i = 0; i < scene.armies.figures.size(); ++i ) {
+                const bool targeted = std::find( targets.begin(), targets.end(), i ) != targets.end();
+                if ( scene.armies.figures[i].targeted != targeted ) {
+                    scene.armies.figures[i].targeted = targeted;
+                    changed = true;
+                }
+            }
+            return changed;
+        };
+        // A one-shot action (the hover fidget) plays its frames once at 1000 / fps (wait and fidget are not scaled by the combat
+        // speed, COMBAT.md 12f), then the stack waits again; anything else posing it ends it.
+        const auto advanceOneShots = [&]( const uint32_t now ) {
+            for ( CombatArmies::Figure & figure : scene.armies.figures ) {
+                if ( figure.oneShotStart == 0 )
+                    continue;
+                if ( figure.action != "fidget" ) {
+                    figure.oneShotStart = 0;
+                    continue;
+                }
+                const AdvActor::Model * actor = AdvActor::combatModel( figure.stack.figure );
+                const AdvActor::ActionGroup * group = actor != nullptr ? actor->group( "fidget" ) : nullptr;
+                const AdvObject::Model * model = CombatArmies::poseModel( figure );
+                const int32_t frames = model != nullptr ? model->frameCount() : 0;
+                const uint32_t frameMs = static_cast<uint32_t>( 1000 / std::max( group != nullptr ? group->fps : 10, 1 ) );
+                const int32_t frame = static_cast<int32_t>( ( now - std::min( now, figure.oneShotStart ) ) / frameMs );
+                if ( frame >= frames ) {
+                    figure.action = "wait";
+                    figure.frame = -1;
+                    figure.oneShotStart = 0;
+                }
+                else
+                    figure.frame = frame;
+            }
+        };
+        std::string shownCursor;
+        const auto updateCursor = [&]( const engine4heroes::Point & mouse, const uint32_t /*now*/ ) {
+            // COMBAT.md 10i: a cursor's layers are its variants, picked by name (FUN_0058E0D0 / FUN_00590400) - not frames.
+            std::string wanted = "normal";
+            std::string layer;
+            int32_t target = -1;
+            if ( castingSpell >= 0 ) {
+                // S1: over a stack the spell can be put on, the cast cursor (cursor.combat.cast).
+                // S2: over a stack it cannot go on, no_cast (cursor.combat.no_cast).
+                // S4b: an area spell - cast where the blast takes an enemy, else no_cast (FUN_00717B40: FUN_005743D0 / FUN_005743A0).
+                if ( aimsAtPoint( castingSpell ) ) {
+                    if ( const SpellAim aim = spellAim( castingSpell, mouse ); aim.valid )
+                        wanted = aim.enemy ? "cast" : "no_cast";
+                }
+                else if ( castingSpell == 14 ) {
+                    // S4d: Sparks - the sword the way the caster would face (FUN_0056F900), else no_cast.
+                    int32_t sparked = -1;
+                    std::string refusal;
+                    if ( const CombatMelee::Place * place = sparksPlace( mouse, sparked, refusal ) ) {
+                        wanted = std::string( "melee." ) + CombatMelee::cursorDirection( place->angle );
+                        layer = "1";
+                    }
+                    else if ( layout.battlefield & mouse )
+                        wanted = "no_cast";
+                }
+                else                 if ( const int32_t over = stackAt( mouse ); over >= 0 )
+                    wanted = spellTargetValid( castingSpell, static_cast<size_t>( over ) ) ? "cast" : "no_cast";
+            }
+            else if ( const int32_t shot = shotTarget( mouse ); shot >= 0 ) {
+                // FUN_00570BD0: the bow, its layer the shot's divisor ("1", "2", "4", "8"; FUN_00570960).
                 wanted = "shoot";
+                layer = std::to_string( CombatMelee::shotDivisor( scene.armies, scene.obstacleList, static_cast<size_t>( acting ), static_cast<size_t>( shot ) ) );
             }
             else if ( const CombatMelee::Place * strike = attackPlace( mouse, target ) ) {
-                // FUN_0056F900: the sword pointing the way of the blow.
+                // FUN_0056F900: the sword pointing the way of the blow, its layer the turns it takes to get there (FUN_005714A0).
                 wanted = std::string( "melee." ) + CombatMelee::cursorDirection( strike->angle );
+                layer = std::to_string( std::max( scene.reach.turnsTo( strike->row, strike->col ), 1 ) );
             }
-            else if ( !walk.active() && !exchange.active() && scene.reach.figure >= 0 ) {
+            else if ( !walk.active() && !exchange.active() && scene.reach.figure >= 0 && hovered < 0 ) {
+                // FUN_005718A0 / FUN_005715E0: walk, fly or teleport, the layer the turns it takes.
                 const CombatTurns::Cell place = hoveredPlace( mouse );
                 const CombatArmies::Figure & figure = scene.armies.figures[static_cast<size_t>( acting )];
-                if ( place.first >= 0 && scene.reach.reachable( place.first, place.second ) && ( place.first != figure.row || place.second != figure.col ) )
-                    wanted = figure.stack.flying ? "fly" : "walk";
+                if ( place.first >= 0 && scene.reach.reachableLater( place.first, place.second ) && ( place.first != figure.row || place.second != figure.col ) ) {
+                    wanted = CombatTurns::teleports( figure ) ? "teleport" : CombatTurns::flies( figure ) ? "fly" : "walk"; // C10g: cursor.combat.teleport
+                    layer = std::to_string( std::max( scene.reach.turnsTo( place.first, place.second ), 1 ) );
+                }
             }
-            const std::string key = wanted + std::to_string( wanted == "normal" ? 0 : now / 100 % 4 );
+            // COMBAT.md 10h: over a stack of the player's own army nothing can be done to - the "?" (cursor.combat.info, +0x364).
+            if ( wanted == "normal" && hovered >= 0 && !scene.armies.sides[static_cast<size_t>( scene.armies.figures[static_cast<size_t>( hovered )].side )].computer )
+                wanted = "info";
+            const std::string key = wanted + "/" + layer;
             if ( key == shownCursor )
                 return;
             shownCursor = key;
@@ -1382,19 +3133,18 @@ namespace Game
             if ( layers.empty() )
                 layers = loadNamedLayers( "layers.cursor.combat." + wanted + ".h4d" );
             engine4heroes::Point hotSpot{ 0, 0 };
-            std::vector<const engine4heroes::Sprite *> frames;
+            const engine4heroes::Sprite * shown = nullptr;
             for ( const auto & [name, sprite] : layers ) {
                 if ( name == "hot_spot" )
                     hotSpot = { sprite.x(), sprite.y() };
-                else
-                    frames.push_back( &sprite );
+                else if ( shown == nullptr || name == layer )
+                    shown = &sprite; // the named layer, else the first
             }
-            if ( frames.empty() ) {
+            if ( shown == nullptr ) {
                 showCombatPointer();
                 return;
             }
-            // 🟡 The frames' rate is not traced: 10 a second.
-            Cursor::Get().setCustomImage( *frames[( now / 100 ) % frames.size()], hotSpot );
+            Cursor::Get().setCustomImage( *shown, hotSpot );
         };
 
         showCombatPointer();
@@ -1405,6 +3155,43 @@ namespace Game
         if ( const char * shot = std::getenv( "H4_COMBAT_SHOT" ) ) {
             engine4heroes::save( display, shot );
             std::cout << "Saved the battle screen to " << shot << std::endl;
+            // Headless: H4_DUMP_LAYER=<resource.h4d> lists a layout's pieces (name, position, size, marker or art).
+            if ( const char * resource = std::getenv( "H4_DUMP_LAYER" ) ) {
+                for ( const auto & [name, sprite] : loadNamedLayers( resource ) ) {
+                    std::cout << "  piece " << name << " at " << sprite.x() << "," << sprite.y() << " " << sprite.width() << "x" << sprite.height()
+                              << ( isRegionMarker( sprite ) ? " marker" : "" ) << std::endl;
+                    // H4_DUMP_SAVE=<prefix> also saves each piece on a grey board as <prefix><name>.bmp.
+                    if ( const char * prefix = std::getenv( "H4_DUMP_SAVE" ); prefix != nullptr && !sprite.empty() ) {
+                        engine4heroes::Image board( sprite.width() + 8, sprite.height() + 8 );
+                        engine4heroes::Fill( board, 0, 0, board.width(), board.height(), 0xFF808080u );
+                        engine4heroes::Blit( sprite, board, 4, 4 );
+                        engine4heroes::save( board, std::string( prefix ) + name + ".bmp" );
+                    }
+                }
+            }
+            // COMBAT.md 18l: H4_COMBAT_SPELLART=1 lists which spell effects have their animation (frames, ms per frame, canvas).
+            if ( std::getenv( "H4_COMBAT_SPELLART" ) != nullptr ) {
+                for ( const int32_t spell : { CombatEffects::STUN, CombatEffects::BLIND, CombatEffects::FROZEN, CombatEffects::BIND, CombatEffects::HYPNOTIZE,
+                                              CombatEffects::CHARM, CombatEffects::STONE_GAZE, CombatEffects::DEVOUR, CombatEffects::PANIC, CombatEffects::POISON,
+                                              CombatEffects::REGENERATION, CombatEffects::REBIRTH, CombatEffects::WEAKNESS, CombatEffects::CURSE, 0x2A, 0x47 } ) {
+                    const SpellArt * art = spellArtOf( spell );
+                    std::cout << "  spell art " << Game::Spells::info( spell ).name << ": ";
+                    if ( art == nullptr )
+                        std::cout << "none" << std::endl;
+                    else
+                        std::cout << art->animation.frames.size() << " frames, " << art->animation.frameMs << " ms, canvas " << art->right - art->left << "x"
+                                  << art->bottom - art->top << std::endl;
+                }
+                for ( const char * name : { "hypnotize_effect", "berserk_effect" } ) {
+                    const SpellArt * art = spellArt( name );
+                    std::cout << "  spell art " << name << ": ";
+                    if ( art == nullptr )
+                        std::cout << "none" << std::endl;
+                    else
+                        std::cout << art->animation.frames.size() << " frames, " << art->animation.frameMs << " ms, canvas " << art->right - art->left << "x"
+                                  << art->bottom - art->top << std::endl;
+                }
+            }
             // H4_COMBAT_ASK=retreat,surrender,options (any of them): the questions as text (with H4_AUTO_YES answered), the
             // Options dialog saved as <shot>.options.bmp (C8b).
             if ( const char * ask = std::getenv( "H4_COMBAT_ASK" ) ) {
@@ -1423,6 +3210,16 @@ namespace Game
                         showScrollMenu( { Game::Town::stringsText( "melee.combat" ), Game::Town::stringsText( "move.combat" ), Game::Town::stringsText( "ranged.combat" ) }, b->area,
                                         std::string( shot ) + ".menu.bmp" );
                     }
+                // "hero": the played hero's dialog as <shot>.hero.bmp (C11c).
+                if ( std::strstr( ask, "hero" ) != nullptr )
+                    for ( const CombatArmies::Figure & figure : scene.armies.figures )
+                        if ( figure.stack.hero && figure.side == 0 ) {
+                            draw( 0 );
+                            std::vector<std::pair<std::string, engine4heroes::Rect>> pieces;
+                            drawCreatureDialog( display, figure, pieces );
+                            engine4heroes::save( display, std::string( shot ) + ".hero.bmp" );
+                            break;
+                        }
                 // "stack": each side's first creature stack's dialog as <shot>.stack<side>.bmp (C8c).
                 if ( std::strstr( ask, "stack" ) != nullptr )
                     for ( int32_t side = 0; side < 2; ++side )
@@ -1442,17 +3239,77 @@ namespace Game
                 const char * comma = std::strchr( move, ',' );
                 const int32_t col = comma != nullptr ? std::atoi( comma + 1 ) : -1;
                 scene.showGrid = std::strstr( move, "grid" ) != nullptr;
+                // C10g: H4_COMBAT_TYPES=<mover creature>,<enemy creature> gives the mover and the enemies those creatures' numbers
+                // and abilities (their figures stay); H4_COMBAT_PUT=<row>,<col> stands the first enemy there.
+                if ( const char * types = std::getenv( "H4_COMBAT_TYPES" ) ) {
+                    int32_t mine = -1, theirs = -1;
+                    std::sscanf( types, "%d,%d", &mine, &theirs );
+                    for ( int32_t guard = 0; guard < 20 && acting >= 0; ++guard ) {
+                        const CombatArmies::Figure & figure = scene.armies.figures[static_cast<size_t>( acting )];
+                        if ( !scene.armies.sides[static_cast<size_t>( figure.side )].computer && CombatMelee::fights( figure ) )
+                            break;
+                        endTurn( 0 );
+                    }
+                    CombatArmies::Figure & self = scene.armies.figures[static_cast<size_t>( acting )];
+                    for ( CombatArmies::Figure & figure : scene.armies.figures ) {
+                        const int32_t creature = &figure == &self ? mine : figure.side != self.side ? theirs : -1;
+                        if ( creature < 0 || figure.stack.hero )
+                            continue;
+                        figure.stack.creature = creature;
+                        figure.stack.flying = CombatMelee::hasAbility( figure, "flying" );
+                        if ( const Game::Town::CreatureInfo * info = Game::Town::creatureInfoById( creature ) )
+                            figure.stack.movement = info->move * 100;
+                        CombatEffects::prepare( figure );
+                    }
+                }
+                if ( const char * put = std::getenv( "H4_COMBAT_PUT" ) ) {
+                    for ( CombatArmies::Figure & figure : scene.armies.figures )
+                        if ( figure.side != scene.armies.figures[static_cast<size_t>( acting )].side && CombatMelee::fights( figure ) ) {
+                            std::sscanf( put, "%d,%d", &figure.row, &figure.col );
+                            break;
+                        }
+                }
+                scene.reach = CombatTurns::search( scene.armies, static_cast<size_t>( acting ), scene.obstacleList );
                 std::vector<CombatTurns::Cell> path = scene.reach.path( row, col );
+                if ( path.empty() ) {
+                    // Not a place it can reach: the nearest that is.
+                    int32_t best = -1;
+                    for ( int32_t r = 0; r < CombatObstacles::gridRowCount; ++r )
+                        for ( int32_t c = 0; c < 128; ++c )
+                            if ( scene.reach.reachable( r, c ) ) {
+                                const int32_t distance = ( r - row ) * ( r - row ) + ( c - col ) * ( c - col );
+                                if ( best < 0 || distance < best ) {
+                                    best = distance;
+                                    path = scene.reach.path( r, c );
+                                }
+                            }
+                    if ( !path.empty() )
+                        std::cout << "  " << row << "," << col << " cannot be reached; the nearest place that can: " << path.back().first << ","
+                                  << path.back().second << std::endl;
+                }
                 std::cout << "Move to " << row << "," << col << ": " << ( path.empty() ? std::string( "not reachable" ) : std::to_string( path.size() - 1 ) + " steps" )
-                          << std::endl;
+                          << ( path.empty() ? std::string() : ", cost " + std::to_string( scene.reach.cost[static_cast<size_t>( CombatTurns::cellIndex( path.back().first, path.back().second ) )] ) )
+                          << " of " << scene.reach.movement << std::endl;
+                for ( size_t i = 1; i < path.size(); ++i ) {
+                    const uint32_t stepCost = scene.reach.cost[static_cast<size_t>( CombatTurns::cellIndex( path[i].first, path[i].second ) )]
+                                              - scene.reach.cost[static_cast<size_t>( CombatTurns::cellIndex( path[i - 1].first, path[i - 1].second ) )];
+                    if ( stepCost > 150 )
+                        std::cout << "  step to " << path[i].first << "," << path[i].second << " costs " << stepCost << " (zone of control)" << std::endl;
+                }
                 if ( path.size() > 1 ) {
                     CombatEffects::release( scene.armies, static_cast<size_t>( acting ) ); // C10f: a mantis that moves lets go
                     walk = CombatTurns::Walk( scene.armies, static_cast<size_t>( acting ), std::move( path ), 0 );
                     scene.reach = CombatTurns::Reach{};
                     uint32_t t = 0;
                     bool savedHalf = false;
+                    std::string lastAction;
                     while ( walk.update( scene.armies, t ) ) {
                         const CombatArmies::Figure & walker = scene.armies.figures[static_cast<size_t>( walk.figure() )];
+                        if ( walker.action != lastAction ) {
+                            lastAction = walker.action;
+                            std::cout << "  " << t << " ms: " << walker.action << " at " << walker.positionX() / 16 << "," << walker.positionY() / 16 << " facing "
+                                      << walker.facing << std::endl;
+                        }
                         if ( !savedHalf && t >= 600 ) {
                             savedHalf = true;
                             ground = scene.render( t );
@@ -1471,6 +3328,48 @@ namespace Game
                     engine4heroes::save( display, std::string( shot ) + ".moved.bmp" );
                 }
             }
+            // COMBAT.md 10h: H4_COMBAT_HOVER=<side>,<slot> points the mouse at that stack's centre: the hover's fidget (logged frame
+            // by frame, <shot>.hover.bmp halfway) and the targets, the cursor's name.
+            if ( const char * value = std::getenv( "H4_COMBAT_HOVER" ) ) {
+                int32_t side = 0, slot = 0, skip = 0;
+                std::sscanf( value, "%d,%d,%d", &side, &slot, &skip );
+                for ( int32_t i = 0; i < skip && acting >= 0; ++i )
+                    endTurn( 0 ); // a third number: that many turns passed first (to point as a later stack)
+                if ( skip > 0 && acting >= 0 )
+                    scene.reach = CombatTurns::search( scene.armies, static_cast<size_t>( acting ), scene.obstacleList );
+                for ( size_t i = 0; i < scene.armies.figures.size(); ++i ) {
+                    const CombatArmies::Figure & figure = scene.armies.figures[i];
+                    if ( figure.side != side || figure.slot != slot )
+                        continue;
+                    const int32_t cx = figure.positionX() + figure.size * 8, cy = figure.positionY() + figure.size * 8;
+                    const int32_t z = CombatObstacles::heightAt( scene.field, cx, cy );
+                    const int32_t fieldX = cy - cx + Battlefield::fieldWidth / 2;
+                    const int32_t fieldY = ( cx + cy ) / 2 - ( CombatObstacles::gridRowCount * 16 - Battlefield::fieldHeight ) / 2 - z + scene.field.viewRaise;
+                    const engine4heroes::Point mouse{ layout.battlefield.x + fieldX * ground.width() / Battlefield::fieldWidth,
+                                                      layout.battlefield.y + fieldY * ground.height() / Battlefield::fieldHeight };
+                    uint32_t t = 1000;
+                    updateHover( mouse, t );
+                    updateCursor( mouse, t );
+                    std::cout << "Hover over " << ( side == 0 ? "attacker" : "defender" ) << " slot " << slot << ": the stack under the mouse is "
+                              << hovered << ", cursor " << shownCursor << ", targeted:";
+                    for ( size_t j = 0; j < scene.armies.figures.size(); ++j )
+                        if ( scene.armies.figures[j].targeted )
+                            std::cout << " " << j;
+                    std::cout << std::endl;
+                    bool saved = false;
+                    for ( int32_t guard = 0; guard < 500 && scene.armies.figures[i].oneShotStart != 0; ++guard ) {
+                        advanceOneShots( t );
+                        if ( !saved && scene.armies.figures[i].frame >= 3 ) {
+                            saved = true;
+                            ground = scene.render( t );
+                            draw( t );
+                            engine4heroes::save( display, std::string( shot ) + ".hover.bmp" );
+                        }
+                        t += 20;
+                    }
+                    std::cout << "  " << scene.armies.figures[i].action << " again after " << t - 1000 << " ms" << std::endl;
+                }
+            }
             // C10c: H4_COMBAT_EFFECT=<side>,<slot>,<spell>[;...] puts that spell effect on the stack first (as if not acting).
             if ( const char * value = std::getenv( "H4_COMBAT_EFFECT" ) ) {
                 for ( const char * at = value; at != nullptr && *at != '\0'; ) {
@@ -1485,6 +3384,26 @@ namespace Game
                     if ( at != nullptr )
                         ++at;
                 }
+                // COMBAT.md 18l: the screen with the looped effect animations over the stacks.
+                ground = scene.render( 400 );
+                draw( 400 );
+                engine4heroes::save( display, std::string( shot ) + ".effects.bmp" );
+                // COMBAT.md 16d: with H4_COMBAT_ASK=stack, each stack's dialog with its spells as <shot>.spells<side>-<slot>.bmp.
+                if ( const char * ask = std::getenv( "H4_COMBAT_ASK" ); ask != nullptr && std::strstr( ask, "stack" ) != nullptr )
+                    for ( const CombatArmies::Figure & figure : scene.armies.figures )
+                        if ( !figure.effects.empty() ) {
+                            draw( 0 );
+                            std::vector<std::pair<std::string, engine4heroes::Rect>> pieces;
+                            drawCreatureDialog( display, figure, pieces );
+                            engine4heroes::save( display, std::string( shot ) + ".spells" + std::to_string( figure.side ) + "-" + std::to_string( figure.slot ) + ".bmp" );
+                            // More than four on a list: the second page as <...>.page2.bmp.
+                            const std::array<std::vector<int32_t>, 2> lists = stackSpellLists( figure );
+                            if ( lists[0].size() > 4 || lists[1].size() > 4 ) {
+                                draw( 0 );
+                                drawCreatureDialog( display, figure, pieces, { 1, 1 }, 1 );
+                                engine4heroes::save( display, std::string( shot ) + ".spells" + std::to_string( figure.side ) + "-" + std::to_string( figure.slot ) + ".page2.bmp" );
+                            }
+                        }
             }
             // C10f: H4_COMBAT_LOSE=<side>,<slot>,<n> takes n creatures off the stack first (its starting count stays).
             if ( const char * value = std::getenv( "H4_COMBAT_LOSE" ) ) {
@@ -1493,6 +3412,192 @@ namespace Game
                 for ( CombatArmies::Figure & figure : scene.armies.figures )
                     if ( figure.side == side && figure.slot == slot )
                         figure.stack.count = std::max( 1, figure.stack.count - lost );
+            }
+            // C12c: H4_COMBAT_LEAVE=retreat|surrender leaves the battle that way: the results dialog is saved as <shot>.results.bmp and the outcome returned.
+            if ( const char * how = std::getenv( "H4_COMBAT_LEAVE" ) ) {
+                const bool retreat = std::strcmp( how, "retreat" ) == 0;
+                const ResultInfo ended{ retreat ? 1 : 2, scene.armies.sides[0].retreatTown };
+                draw( 0 );
+                showCombatResults( scene.armies, 1, &ended );
+                return finish( retreat ? CombatOutcome::RETREATED : CombatOutcome::SURRENDERED );
+            }
+            // C12a: H4_COMBAT_END=<winner side, -1 both> kills the other side's stacks (the winner's lose a third) and shows the
+            // results dialog as <shot>.results.bmp.
+            if ( const char * value = std::getenv( "H4_COMBAT_END" ) ) {
+                const int32_t winner = std::atoi( value );
+                for ( CombatArmies::Figure & figure : scene.armies.figures )
+                    figure.stack.count = ( winner >= 0 && figure.side == winner ) ? std::max( figure.stack.hero ? 1 : 0, figure.startCount - figure.startCount / 3 ) : 0;
+                if ( std::getenv( "H4_COMBAT_HERODIES" ) != nullptr ) // C12b: the played hero falls in the won battle
+                    for ( CombatArmies::Figure & figure : scene.armies.figures )
+                        if ( figure.side == 0 && figure.stack.hero )
+                            figure.stack.count = 0;
+                draw( 0 );
+                showCombatResults( scene.armies, winner );
+                return finish( winner < 0 ? CombatOutcome::BOTH_DIED : winner == 0 ? CombatOutcome::WON : CombatOutcome::LOST );
+            }
+            // Headless: H4_VIDEO_TEST=<name> decodes the Bink video bink.<name>.h4d and saves its 1st, 20th and last pictures as
+            // <shot>.video<n>.bmp, listing its size, speed, length and audio.
+            if ( const char * name = std::getenv( "H4_VIDEO_TEST" ) ) {
+                if ( auto player = Video::Player::open( name ) ) {
+                    engine4heroes::Image picture;
+                    int32_t count = 0, lastMs = 0;
+                    size_t audioSamples = 0;
+                    for ( int32_t ms = player->next( picture ); ms >= 0; ms = player->next( picture ), ++count ) {
+                        lastMs = ms;
+                        audioSamples += player->takeAudio().size();
+                        if ( count == 0 || count == 19 )
+                            engine4heroes::save( picture, std::string( shot ) + ".video" + std::to_string( count ) + ".bmp" );
+                    }
+                    engine4heroes::save( picture, std::string( shot ) + ".videolast.bmp" );
+                    std::cout << "  video " << name << ": " << player->width() << "x" << player->height() << " at " << player->framesPerSecond() << " fps, " << count << " pictures, "
+                              << lastMs << " ms, audio " << audioSamples / 2 << " samples at " << player->audioRate() << " Hz" << std::endl;
+                }
+                else {
+                    std::cout << "  video " << name << ": cannot be opened" << std::endl;
+                }
+            }
+            // Headless: H4_ACTOR_TEST=<resource> (an adv_actor) saves the first picture of its idle group's first facing that has art as <shot>.actor.bmp.
+            if ( const char * resource = std::getenv( "H4_ACTOR_TEST" ) ) {
+                if ( const AdvActor::Model * actor = AdvActor::model( resource ); actor != nullptr )
+                    for ( const AdvActor::ActionGroup & group : actor->groups ) {
+                        std::cout << "  group " << group.name << " fps " << group.fps << ":";
+                        for ( const std::string & facing : group.facings )
+                            std::cout << " [" << facing << "]";
+                        std::cout << std::endl;
+                    }
+                if ( const AdvActor::Model * actor = AdvActor::model( resource ); actor != nullptr && actor->idleGroup() != nullptr ) {
+                    for ( const std::string & facing : actor->idleGroup()->facings ) {
+                        const AdvActor::Sequence * sequence = facing.empty() ? nullptr : AdvActor::sequence( facing );
+                        if ( sequence == nullptr || sequence->frames.empty() )
+                            continue;
+                        const size_t pick = std::getenv( "H4_ACTOR_FRAME" ) != nullptr ? std::min( sequence->frames.size() - 1, static_cast<size_t>( std::atoi( std::getenv( "H4_ACTOR_FRAME" ) ) ) ) : 0;
+                        const engine4heroes::Sprite & frame = sequence->frames[pick];
+                        std::cout << "  actor " << resource << ": " << sequence->frames.size() << " images, first " << frame.width() << "x" << frame.height() << " at " << frame.x() << "," << frame.y() << std::endl;
+                        engine4heroes::Image board( frame.width() + 8, frame.height() + 8 );
+                        engine4heroes::Fill( board, 0, 0, board.width(), board.height(), 0xFF808080u );
+                        engine4heroes::Blit( frame, board, 4, 4 );
+                        engine4heroes::save( board, std::string( shot ) + ".actor.bmp" );
+                        break;
+                    }
+                }
+                else {
+                    std::cout << "  actor " << resource << ": not found" << std::endl;
+                }
+            }
+            // Headless: H4_SPELL_LIST=1 lists the combat spells of the table (id, keyword, name, level, cost, school, power, flags, the help's start).
+            if ( std::getenv( "H4_SPELL_LIST" ) != nullptr )
+                for ( int32_t spell = 0; spell < Game::Spells::COUNT; ++spell ) {
+                    const Game::Spells::Info & info = Game::Spells::info( spell );
+                    if ( info.level <= 0 || ( !info.combat && std::strcmp( std::getenv( "H4_SPELL_LIST" ), "all" ) != 0 ) )
+                        continue;
+                    std::cout << "  spell " << spell << " " << info.keyword << " \"" << info.name << "\" L" << info.level << " cost " << info.cost << " school " << info.school << " power "
+                              << info.powerBase << "/" << info.powerIncrease << "/" << info.powerPerLevel << ( info.adventure ? " ADV" : "" ) << ( info.combat ? " CMB" : "" )
+                              << ( info.teachable ? " teach" : "" ) << ( info.damage ? " damage" : "" ) << ( info.blessing ? " blessing" : "" )
+                              << ( info.curse ? " curse" : "" ) << ( info.summoning ? " summoning" : "" ) << ( info.enemies ? " enemies" : "" ) << ( info.friends ? " friends" : "" ) << " | " << info.helpText.substr( 0, 110 ) << std::endl;
+                }
+            // S1 headless: H4_COMBAT_CAST=<spell>,<side>,<slot> lets the played hero cast the spell on that stack and plays one more turn.
+            if ( const char * cast = std::getenv( "H4_COMBAT_CAST" ); cast != nullptr && acting >= 0 ) {
+                int32_t spell = -1, side = 0, slot = 0;
+                std::sscanf( cast, "%d,%d,%d", &spell, &side, &slot );
+                for ( int32_t guard = 0; guard < 20 && acting >= 0 && !( scene.armies.figures[static_cast<size_t>( acting )].stack.hero && scene.armies.figures[static_cast<size_t>( acting )].side == 0 ); ++guard )
+                    endTurn( 0 );
+                int32_t picked = -1;
+                for ( size_t i = 0; i < scene.armies.figures.size(); ++i )
+                    if ( scene.armies.figures[i].side == side && scene.armies.figures[i].slot == slot )
+                        picked = static_cast<int32_t>( i );
+                castingSpell = spell;
+                if ( picked >= 0 && acting >= 0 )
+                    std::cout << "  target check: " << spellTargetCheck( spell, static_cast<size_t>( picked ) ).second << std::endl;
+                // S4d: Sparks at that stack - from the place nearest its centre the hero reaches, put there at once (the walk skipped).
+                if ( acting >= 0 && picked >= 0 && spell == 14 ) {
+                    // With H4_COMBAT_PUT=<row>,<col> the target stands there first.
+                    if ( const char * put = std::getenv( "H4_COMBAT_PUT" ) ) {
+                        std::sscanf( put, "%d,%d", &scene.armies.figures[static_cast<size_t>( picked )].row, &scene.armies.figures[static_cast<size_t>( picked )].col );
+                        scene.reach = CombatTurns::Reach{};
+                    }
+                    const CombatArmies::Figure & at = scene.armies.figures[static_cast<size_t>( picked )];
+                    if ( scene.reach.figure != acting )
+                        scene.reach = CombatTurns::search( scene.armies, static_cast<size_t>( acting ), scene.obstacleList );
+                    const std::vector<CombatMelee::Place> places = CombatMelee::places( scene.armies, scene.reach, static_cast<size_t>( picked ), true );
+                    const CombatMelee::Place * place = CombatMelee::choose( places, at, at.row * 16 + at.size * 8, at.col * 16 + at.size * 8 );
+                    if ( place == nullptr )
+                        std::cout << "  " << spellText( "no_angle.sparks", 14, picked ) << std::endl;
+                    else if ( scene.reach.turnsTo( place->row, place->col ) > 1 )
+                        std::cout << "  " << spellText( "too_far.sparks", 14, picked ) << " (" << scene.reach.turnsTo( place->row, place->col ) << " turns)" << std::endl;
+                    else {
+                        scene.armies.figures[static_cast<size_t>( acting )].row = place->row;
+                        scene.armies.figures[static_cast<size_t>( acting )].col = place->col;
+                        castSparks( place->angle, 0 );
+                        if ( exchange.active() ) {
+                            uint32_t t = 100000;
+                            while ( exchange.update( scene.armies, t ) )
+                                t += 20;
+                            finishExchange( t );
+                        }
+                    }
+                }
+                // S4b: an area spell is aimed at that stack's centre cell (Fire Ring: at the stack).
+                else if ( acting >= 0 && picked >= 0 && aimsAtPoint( spell ) ) {
+                    const CombatArmies::Figure & at = scene.armies.figures[static_cast<size_t>( picked )];
+                    const SpellAim aim = spellAimAt( spell, at.row + at.size / 2, at.col + at.size / 2, picked );
+                    std::cout << "  aim: " << aim.targets.size() << " stacks, " << ( aim.enemy ? "an enemy among them" : "no enemy" ) << std::endl;
+                    if ( !castBlastAt( aim, 0 ) )
+                        std::cout << "  " << Game::Town::stringsText( "no_enemies.spells" ) << std::endl;
+                    if ( exchange.active() ) {
+                        uint32_t t = 100000;
+                        while ( exchange.update( scene.armies, t ) )
+                            t += 20;
+                        finishExchange( t );
+                    }
+                }
+                // S4: an army spell (the side and slot are not used) is cast at once.
+                else if ( acting >= 0 && armySpell( spell ) ) {
+                    castArmySpell( 0 );
+                    if ( exchange.active() ) {
+                        uint32_t t = 100000;
+                        while ( exchange.update( scene.armies, t ) )
+                            t += 20;
+                        finishExchange( t );
+                    }
+                }
+                else if ( picked >= 0 && acting >= 0 && spellTargetValid( spell, static_cast<size_t>( picked ) ) ) {
+                    castSpellOn( picked, 0 );
+                    if ( exchange.active() ) {
+                        uint32_t t = 100000;
+                        while ( exchange.update( scene.armies, t ) )
+                            t += 20;
+                        finishExchange( t );
+                    }
+                }
+                else
+                    std::cout << "  cannot cast spell " << spell << " on side " << side << " slot " << slot << std::endl;
+                for ( const CombatArmies::Figure & figure : scene.armies.figures ) {
+                    std::cout << "  " << ( figure.side == 0 ? "attacker" : "defender" ) << " slot " << figure.slot << ": effects";
+                    for ( const CombatArmies::Figure::SpellEffect & effect : figure.effects )
+                        std::cout << " " << Game::Spells::info( effect.spell ).name << "(" << effect.turns << ", power " << effect.power << ")";
+                    std::cout << ", spell points " << ( figure.stack.hero ? figure.stack.spellPoints : figure.spellPoints ) << std::endl;
+                }
+            }
+            // C13a headless: H4_COMBAT_AIRUN=<turns> lets the computer's rule play both sides for that many stack turns (animations skipped) and lists the stacks.
+            if ( const char * runs = std::getenv( "H4_COMBAT_AIRUN" ) ) {
+                const uint32_t t = simulate( std::atoi( runs ) );
+                std::cout << "After " << runs << " turns:" << std::endl;
+                for ( const CombatArmies::Figure & figure : scene.armies.figures )
+                    std::cout << "  " << ( figure.side == 0 ? "attacker" : "defender" ) << " slot " << figure.slot << ": " << figure.stack.count << " left (of " << figure.startCount << ") at "
+                              << figure.row << "," << figure.col << std::endl;
+                if ( endAt != 0 )
+                    std::cout << "The battle is over: " << ( endWinner < 0 ? "everyone died" : endWinner == 0 ? "the attacker won" : "the defender won" ) << std::endl;
+                ground = scene.render( t );
+                draw( t );
+                engine4heroes::save( display, std::string( shot ) + ".airun.bmp" );
+            }
+            // C11a: H4_COMBAT_WOUND=<side>,<slot>,<hit points> wounds that stack (the hero has 100 at level 1) before the check.
+            if ( const char * value = std::getenv( "H4_COMBAT_WOUND" ) ) {
+                int32_t side = -1, slot = -1, wound = 0;
+                std::sscanf( value, "%d,%d,%d", &side, &slot, &wound );
+                for ( CombatArmies::Figure & figure : scene.armies.figures )
+                    if ( figure.side == side && figure.slot == slot )
+                        figure.wounds = wound;
             }
             // C10b: H4_COMBAT_CROWD=1 brings the target's friends round it (beside, behind, before) for the area attacks' checks;
             // =2 also brings one of the attacker's friends behind it; a second number gives them all that creature's numbers.
@@ -1511,8 +3616,10 @@ namespace Game
                         continue;
                     other.row = enemy.row + offsets[next].first;
                     other.col = enemy.col + offsets[next].second;
-                    if ( creature != nullptr )
+                    if ( creature != nullptr ) {
                         other.stack.creature = std::atoi( creature + 1 );
+                        CombatEffects::prepare( other );
+                    }
                     ++next;
                 }
                 if ( std::atoi( value ) >= 2 )
@@ -1553,6 +3660,14 @@ namespace Game
                             scene.armies.figures[static_cast<size_t>( acting )].stack.creature = mine;
                         if ( theirs >= 0 )
                             scene.armies.figures[static_cast<size_t>( target )].stack.creature = theirs;
+                        // K2: a target made a shooter can shoot back (its ranged flag and shots, as the battle's setup gives them).
+                        CombatArmies::Figure & swapped = scene.armies.figures[static_cast<size_t>( target )];
+                        if ( const Game::Town::CreatureInfo * creature = swapped.stack.hero ? nullptr : Game::Town::creatureInfoById( swapped.stack.creature ) ) {
+                            swapped.stack.ranged = CombatMelee::hasAbility( swapped, "ranged" );
+                            swapped.shots = swapped.stack.ranged ? creature->shots : 0;
+                        }
+                        CombatEffects::prepare( scene.armies.figures[static_cast<size_t>( acting )] );
+                        CombatEffects::prepare( scene.armies.figures[static_cast<size_t>( target )] );
                     }
                     crowd( target );
                     // <shot>.aim.bmp: the shooter's turn, its panel (C8).
@@ -1625,10 +3740,12 @@ namespace Game
                             self.stack.creature = mine;
                         if ( theirs >= 0 )
                             enemy.stack.creature = theirs;
+                        CombatEffects::prepare( self );
+                        CombatEffects::prepare( enemy );
                     }
-                    // A third number sets the enemy's count (to see a stack die).
+                    // A third number sets the enemy's count, as if it began the battle with it (to see a stack die).
                     if ( const char * third = comma != nullptr ? std::strchr( comma + 1, ',' ) : nullptr )
-                        enemy.stack.count = std::max( 1, std::atoi( third + 1 ) );
+                        enemy.stack.count = enemy.startCount = std::max( 1, std::atoi( third + 1 ) );
                     crowd( target );
                     scene.reach =CombatTurns::search( scene.armies, static_cast<size_t>( acting ), scene.obstacleList );
                     const std::vector<CombatMelee::Place> places = CombatMelee::places( scene.armies, scene.reach, static_cast<size_t>( target ) );
@@ -1659,7 +3776,7 @@ namespace Game
                         uint32_t from = t;
                         while ( exchange.update( scene.armies, t ) ) {
                             const CombatArmies::Figure & victim = scene.armies.figures[static_cast<size_t>( target )];
-                            if ( !savedStrike && ( victim.action == "flinch" || victim.action == "die" ) ) {
+                            if ( !savedStrike && ( victim.action == "flinch" || victim.action == "die" || victim.action == "block" ) ) {
                                 savedStrike = true;
                                 ground = scene.render( t );
                                 draw( t );
@@ -1762,9 +3879,17 @@ namespace Game
                 Cursor::Get().SetThemes( Cursor::POINTER, true );
                 shownCursor.clear();
                 if ( action == "retreat" && askRetreat() )
-                    return CombatOutcome::RETREATED;
+                {
+                    const ResultInfo ended{ 1, scene.armies.sides[0].retreatTown };
+                    showCombatResults( scene.armies, 1, &ended );
+                    return finish( CombatOutcome::RETREATED );
+                }
                 if ( action == "surrender" && askSurrender() )
-                    return CombatOutcome::SURRENDERED;
+                {
+                    const ResultInfo ended{ 2, scene.armies.sides[0].retreatTown };
+                    showCombatResults( scene.armies, 1, &ended );
+                    return finish( CombatOutcome::SURRENDERED );
+                }
                 if ( action == "combat_options" && Game::showCombatOptionsDialog( combatOptions ) ) {
                     scene.showShading = combatOptions.movementShadow;
                     scene.showGrid = combatOptions.grid;
@@ -1785,7 +3910,68 @@ namespace Game
                 pressed = "wait";
             else if ( events.isKeyPressed( engine4heroes::Key::KEY_D ) )
                 pressed = "defend";
-            if ( playersTurn && pressed == "wait" && !scene.armies.figures[static_cast<size_t>( acting )].waited ) {
+            // C10d: a berserk stack (the ability or the Berserk spell) is the computer's in heroes4.exe (FUN_005737E0) and never waits;
+            // 🟡 until the battle AI (C13) the player still moves it, but it cannot wait.
+            const bool berserk = acting >= 0
+                                 && ( CombatMelee::hasAbility( scene.armies.figures[static_cast<size_t>( acting )], "berserk" )
+                                      || scene.armies.figures[static_cast<size_t>( acting )].hasEffect( CombatEffects::BERSERK ) );
+            // S1 (COMBAT_SPELLS_PLAN.md, COMBAT.md 28): Cast Spell (FUN_0062EA10 -> FUN_00572800): the hero's spell book on the Combat Spells; the spell picked is asked for a
+            // target (the button turns into Cancel Spell); Cancel Spell, or Escape, drops it.
+            if ( pressed == "cast_spell" || ( castingSpell >= 0 && events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) ) ) {
+                if ( castingSpell >= 0 ) {
+                    castingSpell = -1;
+                    shownCursor.clear();
+                    changed = true;
+                }
+                else if ( playersTurn && acting >= 0 && !castThisTurn && scene.armies.figures[static_cast<size_t>( acting )].stack.hero
+                          && scene.armies.figures[static_cast<size_t>( acting )].side == 0 ) {
+                    const CombatArmies::Figure & caster = scene.armies.figures[static_cast<size_t>( acting )];
+                    Game::SpellBookView book;
+                    book.startFilter = 6; // the Combat Spells
+                    book.spellPoints = caster.stack.spellPoints;
+                    book.maxSpellPoints = caster.stack.maxSpellPoints;
+                    book.title = []( const std::string & item ) { return Game::interfaceHelpTexts( "spellbook", item ).first; };
+                    for ( const auto & [spell, power] : caster.stack.spells ) {
+                        const Game::Spells::Info & info = Game::Spells::info( spell );
+                        Game::SpellBookSpell entry;
+                        entry.spell = spell;
+                        entry.cost = combatCost( caster, spell ); // S4c: Mana Flare, Power Drain, Magic Leech
+                        std::string line = info.spellBookText;
+                        for ( const char * token : { "%Spell_Name", "%Spell_name", "%spell_name" } )
+                            line = replaceAll( line, token, info.name );
+                        line = replaceAll( line, "%power", std::to_string( power ) );
+                        entry.line = line;
+                        entry.castable = castableSpell( spell ) && entry.cost <= caster.stack.spellPoints;
+                        book.spells.push_back( std::move( entry ) );
+                    }
+                    draw( now );
+                    display.render();
+                    Cursor::Get().SetThemes( Cursor::POINTER, true );
+                    const int32_t spell = Game::showSpellBook( book );
+                    shownCursor.clear();
+                    if ( spell >= 0 && armySpell( spell ) ) {
+                        // S4: an army spell has no target to aim; it is cast at once.
+                        castingSpell = spell;
+                        castArmySpell( now );
+                    }
+                    else if ( spell >= 0 ) {
+                        castingSpell = spell;
+                        std::cout << "  casting " << Game::Spells::info( spell ).name << ": a target?" << std::endl;
+                    }
+                    changed = true;
+                }
+            }
+            if ( pressed == "auto_attack" ) {
+                // C14a: the toggle; switched on in the player's turn, the computer takes the turn at once.
+                autoCombat = !autoCombat;
+                std::cout << "  Auto Combat " << ( autoCombat ? "on" : "off" ) << std::endl;
+                if ( autoCombat && playersTurn && !walk.active() && !exchange.active() ) {
+                    scene.reach = CombatTurns::Reach{};
+                    autoTurn( now );
+                }
+                changed = true;
+            }
+            if ( playersTurn && pressed == "wait" && !scene.armies.figures[static_cast<size_t>( acting )].waited && !berserk ) {
                 // FUN_00572EA0: "Wait" on the panel, the stack goes to the end of the round (its key negated).
                 std::cout << "  waits" << std::endl;
                 postMessage( acting, "combat_action.wait", now );
@@ -1840,7 +4026,44 @@ namespace Game
 
             // A click on an enemy it can strike: the stack walks to the place the cursor shows and strikes (C6).
             // A click on a place the stack can reach: it walks there.
-            if ( playersTurn && events.MouseClickLeft( layout.battlefield ) ) {
+            // S1: the target of the spell being cast - a stack the spell can be put on; the effect, the spell points, the turn over.
+            if ( castingSpell >= 0 && acting >= 0 && !walk.active() && !exchange.active() && events.MouseClickLeft( layout.battlefield ) ) {
+                // S4b: an area spell goes off where it is aimed when the blast takes an enemy (FUN_00717DD0 / FUN_00715820).
+                const int32_t picked = aimsAtPoint( castingSpell ) || castingSpell == 14 ? -1 : stackAt( events.getMouseCursorPos() );
+                if ( castingSpell == 14 ) {
+                    // S4d (FUN_00867900 -> FUN_00867720): Sparks - the caster walks to the place, then sprays; already there, at once.
+                    int32_t sparked = -1;
+                    std::string refusal;
+                    if ( const CombatMelee::Place * place = sparksPlace( events.getMouseCursorPos(), sparked, refusal ) ) {
+                        std::vector<CombatTurns::Cell> path = scene.reach.path( place->row, place->col );
+                        const int32_t angle = place->angle;
+                        std::cout << "  Sparks: walks " << ( path.size() > 0 ? path.size() - 1 : 0 ) << " steps to " << place->row << "," << place->col << std::endl;
+                        if ( path.size() > 1 ) {
+                            CombatEffects::release( scene.armies, static_cast<size_t>( acting ) );
+                            walk = CombatTurns::Walk( scene.armies, static_cast<size_t>( acting ), std::move( path ), now );
+                            scene.reach = CombatTurns::Reach{};
+                            sparksAngle = angle;
+                            castingSpell = -1;
+                        }
+                        else
+                            castSparks( angle, now );
+                        shownCursor.clear();
+                        changed = true;
+                    }
+                }
+                else if ( aimsAtPoint( castingSpell ) ) {
+                    if ( castBlastAt( spellAim( castingSpell, events.getMouseCursorPos() ), now ) ) {
+                        shownCursor.clear();
+                        changed = true;
+                    }
+                }
+                else if ( picked >= 0 && spellTargetValid( castingSpell, static_cast<size_t>( picked ) ) ) {
+                    castSpellOn( picked, now );
+                    shownCursor.clear();
+                    changed = true;
+                }
+            }
+            if ( playersTurn && castingSpell < 0 && events.MouseClickLeft( layout.battlefield ) ) {
                 const CombatTurns::Cell place = hoveredPlace( events.getMouseCursorPos() );
                 const CombatArmies::Figure & figure = scene.armies.figures[static_cast<size_t>( acting )];
                 int32_t target = -1;
@@ -1848,7 +4071,22 @@ namespace Game
                     startShot( shot, now );
                     changed = true;
                 }
-                else if ( const CombatMelee::Place * strike = attackPlace( events.getMouseCursorPos(), target ) ) {
+                else if ( const CombatMelee::Place * strike = attackPlace( events.getMouseCursorPos(), target );
+                          strike != nullptr && scene.reach.turnsTo( strike->row, strike->col ) > 1 ) {
+                    // COMBAT.md 10i: a place it reaches in a later turn - this turn it goes as far along the way as it can (🟡 inferred
+                    // from the turn count on the cursor; the click's action not followed).
+                    std::vector<CombatTurns::Cell> path = scene.reach.thisTurn( strike->row, strike->col );
+                    std::cout << "  heads for defender slot " << scene.armies.figures[static_cast<size_t>( target )].slot << " ("
+                              << scene.reach.turnsTo( strike->row, strike->col ) << " turns), " << ( path.size() > 0 ? path.size() - 1 : 0 ) << " steps now"
+                              << std::endl;
+                    if ( path.size() > 1 ) {
+                        CombatEffects::release( scene.armies, static_cast<size_t>( acting ) );
+                        walk = CombatTurns::Walk( scene.armies, static_cast<size_t>( acting ), std::move( path ), now );
+                        scene.reach = CombatTurns::Reach{};
+                        changed = true;
+                    }
+                }
+                else if ( strike != nullptr ) {
                     attackMoved = static_cast<int32_t>( scene.reach.cost[static_cast<size_t>( CombatTurns::cellIndex( strike->row, strike->col ) )] );
                     attackStart = { figure.row, figure.col };
                     std::vector<CombatTurns::Cell> path = scene.reach.path( strike->row, strike->col );
@@ -1866,8 +4104,9 @@ namespace Game
                     }
                     changed = true;
                 }
-                else if ( place.first >= 0 && ( place.first != figure.row || place.second != figure.col ) ) {
-                    std::vector<CombatTurns::Cell> path = scene.reach.path( place.first, place.second );
+                else if ( place.first >= 0 && hovered < 0 && ( place.first != figure.row || place.second != figure.col ) ) {
+                    // 10i: a place reached in a later turn - as far along the way as it gets this turn.
+                    std::vector<CombatTurns::Cell> path = scene.reach.thisTurn( place.first, place.second );
                     if ( path.size() > 1 ) {
                         std::cout << "  moves to " << place.first << "," << place.second << " (" << path.size() - 1 << " steps, cost "
                                   << scene.reach.cost[static_cast<size_t>( CombatTurns::cellIndex( place.first, place.second ) )] << ")" << std::endl;
@@ -1885,6 +4124,8 @@ namespace Game
                         fleeWalk = false;
                         afterBlows( now );
                     }
+                    else if ( sparksAngle >= 0 )
+                        castSparks( sparksAngle, now ); // S4d: Sparks once the caster arrives
                     else if ( attackTarget >= 0 )
                         startExchange( attackTarget, now );
                     else
@@ -1900,6 +4141,15 @@ namespace Game
                 if ( !going )
                     finishExchange( now );
                 changed = true;
+            }
+            // C12a: the pause after the last stack fell is over - the results dialog.
+            if ( endAt != 0 && now >= endAt ) {
+                std::cout << "Combat results shown" << std::endl;
+                draw( now );
+                display.render();
+                Cursor::Get().SetThemes( Cursor::POINTER, true );
+                showCombatResults( scene.armies, endWinner );
+                return finish( endWinner < 0 ? CombatOutcome::BOTH_DIED : endWinner == 0 ? CombatOutcome::WON : CombatOutcome::LOST );
             }
             // C10c: a lost turn's pause over - the next stack.
             if ( lostTurnUntil != 0 && now >= lostTurnUntil ) {
@@ -1925,13 +4175,18 @@ namespace Game
             moraleEvents.clear();
             if ( acting >= 0 && computerUntil != 0 && now >= computerUntil ) {
                 computerUntil = 0;
-                std::cout << "  (the computer's stacks pass until C13)" << std::endl;
-                endTurn( now );
+                autoTurn( now ); // C13a: the computer acts
                 changed = true;
             }
 
             const engine4heroes::Point mouse = events.getMouseCursorPos();
             const bool held = events.isMouseLeftButtonPressed();
+            // COMBAT.md 10h: the stack under the mouse fidgets, the action's targets get their shadow; one-shot actions run out.
+            if ( updateHover( mouse, now ) )
+                changed = true;
+            if ( updateIdleFidget( now ) )
+                changed = true;
+            advanceOneShots( now );
             bool redraw = changed;
             if ( std::vector<int32_t> frames = scene.frames( now ); changed || frames != shownFrames ) {
                 shownFrames = std::move( frames );
@@ -1963,15 +4218,52 @@ namespace Game
                     if ( combatOptions.movementShadow )
                         scene.reach = CombatTurns::search( scene.armies, static_cast<size_t>( shown ), scene.obstacleList );
                     ground = scene.render( now );
-                    draw( now );
+                    // COMBAT.md 16d: the dialog is a t_popup_window kept at battlefield +0x360 until its OK button closes it (FUN_0071F5F0(1) ->
+                    // vtable +0x3C FUN_006A6750 -> FUN_0056CBB0), not when the button is let go; the curse and blessing scroll bars page the spells.
+                    // 🟡 Escape / Enter close it too (not traced); the computer's turn closing it (FUN_00567D00) does not arise - it is the player's.
+                    const CombatArmies::Figure & figure = scene.armies.figures[static_cast<size_t>( shown )];
+                    const std::array<std::vector<int32_t>, 2> lists = stackSpellLists( figure );
+                    std::array<int32_t, 2> pages{ 0, 0 };
+                    std::array<Game::ScrollInput, 2> scrolls;
                     std::vector<std::pair<std::string, engine4heroes::Rect>> pieces;
-                    drawCreatureDialog( display, scene.armies.figures[static_cast<size_t>( shown )], pieces );
-                    display.render();
-                    while ( events.HandleEvents( true, true ) && events.isMouseRightButtonPressed() ) {
+                    const auto pieceArea = [&pieces]( const std::string & name ) {
+                        for ( const auto & [pieceName, rect] : pieces )
+                            if ( pieceName == name )
+                                return rect;
+                        return engine4heroes::Rect{ 0, 0, 0, 0 };
+                    };
+                    showCombatPointer();
+                    int32_t okLook = -1;
+                    bool dialogChanged = true;
+                    while ( events.HandleEvents( true, true ) ) {
+                        for ( size_t which = 0; which < 2; ++which ) {
+                            if ( lists[which].size() <= 4 )
+                                continue;
+                            const engine4heroes::Rect bar = pieceArea( which == 0 ? "curse_scrollbar" : "blessing_scrollbar" );
+                            scrolls[which].setGeometry( { bar.x, bar.y, bar.width, 50 }, { bar.x, bar.y + bar.height - 56, bar.width, 56 },
+                                                        { bar.x, bar.y + 50, bar.width, std::max( 0, bar.height - 106 ) }, 27, true );
+                            scrolls[which].setRange( 0, lastSpellPage( lists[which] ) );
+                            scrolls[which].setValue( pages[which] );
+                            if ( scrolls[which].handle( events, &dialogChanged ) )
+                                dialogChanged = true;
+                            pages[which] = scrolls[which].value();
+                        }
+                        const engine4heroes::Rect ok = pieceArea( "ok_button" );
+                        if ( events.MouseClickLeft( ok ) || events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) )
+                            break;
+                        const int32_t look = events.isMouseLeftButtonPressedAndHeldInArea( ok ) ? 2 : events.isMouseCursorPosInArea( ok ) ? 1 : 0;
+                        if ( look != okLook || dialogChanged ) {
+                            okLook = look;
+                            dialogChanged = false;
+                            draw( now );
+                            drawCreatureDialog( display, figure, pieces, pages, okLook, { scrolls[0].pressedArrow( events ), scrolls[1].pressedArrow( events ) } );
+                            display.render();
+                        }
                     }
+                    shownCursor.clear();
                     scene.reach = saved;
                     ground = scene.render( clock() );
-                    rightWasHeld = false;
+                    rightWasHeld = events.isMouseRightButtonPressed();
                     redraw = true;
                 }
             }
@@ -1992,6 +4284,54 @@ namespace Game
                     balloonAt = mouse;
                     redraw = redraw || !balloonText.empty();
                 }
+                else if ( castingSpell >= 0 && aimsAtPoint( castingSpell ) ) {
+                    // S4b (FUN_005B7370): aiming an area spell, "cast_spell.spells" where the blast takes an enemy, else "no_enemies.spells".
+                    if ( const SpellAim aim = spellAim( castingSpell, mouse ); aim.valid ) {
+                        std::string text = Game::Town::stringsText( aim.enemy ? "cast_spell.spells" : "no_enemies.spells" );
+                        for ( const char * token : { "%Spell_name", "%spell_name" } )
+                            text = replaceAll( text, token, Game::Spells::info( castingSpell ).name );
+                        balloonText = text;
+                        balloonAt = mouse;
+                        redraw = redraw || !balloonText.empty();
+                    }
+                }
+                else if ( castingSpell == 14 && ( layout.battlefield & mouse ) ) {
+                    // S4d (FUN_008674A0): Sparks - why it cannot go (no_enemies / no_angle / too_far / the target check's), else the target check's text.
+                    int32_t sparked = -1;
+                    std::string refusal;
+                    const CombatMelee::Place * place = sparksPlace( mouse, sparked, refusal );
+                    std::string text = place != nullptr && sparked >= 0 ? spellTargetCheck( 14, static_cast<size_t>( sparked ) ).second
+                                       : refusal.rfind( "=", 0 ) == 0 ? refusal.substr( 1 )
+                                                                       : Game::Town::stringsText( refusal );
+                    for ( const char * token : { "%Spell_name", "%spell_name" } )
+                        text = replaceAll( text, token, Game::Spells::info( 14 ).name );
+                    balloonText = text;
+                    balloonAt = mouse;
+                    redraw = redraw || !balloonText.empty();
+                }
+                else if ( hovered >= 0 ) {
+                    // S2: while a spell waits for a target, the stack's help text is the target check's (FUN_005B7660): "Cast .. on .." or why not.
+                    if ( castingSpell >= 0 ) {
+                        balloonText = spellTargetCheck( castingSpell, static_cast<size_t>( hovered ) ).second;
+                        balloonAt = mouse;
+                        redraw = redraw || !balloonText.empty();
+                    }
+                    else {
+                        // COMBAT.md 10h, FUN_00571A50: the battlefield's help text is the stack's name for its count (FUN_00656890: the
+                        // Name for one, else the Plural Name); a hero's is its own name (C11c).
+                        const CombatArmies::Figure & figure = scene.armies.figures[static_cast<size_t>( hovered )];
+                        if ( figure.stack.hero ) {
+                            balloonText = figure.stack.heroName;
+                            balloonAt = mouse;
+                            redraw = redraw || !balloonText.empty();
+                        }
+                        else if ( const Game::Town::CreatureInfo * info = Game::Town::creatureInfoById( figure.stack.creature ) ) {
+                            balloonText = figure.stack.count == 1 ? info->name : info->plural;
+                            balloonAt = mouse;
+                            redraw = true;
+                        }
+                    }
+                }
             }
             updateCursor( mouse, now );
             if ( redraw ) {
@@ -2002,6 +4342,6 @@ namespace Game
 
         Cursor::Get().SetThemes( Cursor::POINTER, true );
         std::cout << "Left the battle (no result yet)" << std::endl;
-        return CombatOutcome::LEFT;
+        return finish( CombatOutcome::LEFT );
     }
 }

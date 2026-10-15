@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "image.h"
 #include "math_base.h"
 
 namespace GameSave
@@ -53,6 +54,19 @@ namespace Game
     // and the check mark, no title) - e.g. "The prison cells are empty.". `preview` saves the screen to
     // materials-dialog-preview.png and returns (--preview-info-dialog).
     void showInformationMessage( const std::string & text, bool preview = false );
+    // heroes4.exe t_dialog_adv_spell_target (ADVENTURE_MAP.md §59b): which member of an army a spell goes to. Each target is a portrait (70x70 area), a
+    // name and a health line; `titleFormat` is "Cast <spell> on %hero_name." and shows the selected name. Returns the index picked with Okay (Enter), or -1.
+    struct SpellTarget
+    {
+        const engine4heroes::Sprite * portrait{ nullptr };
+        std::string name;
+        std::string health;
+        // The army ring the portrait sits in (the army strip's: the highlighted look for the selected entry) and the portrait's offset inside it.
+        const engine4heroes::Sprite * ring{ nullptr };
+        const engine4heroes::Sprite * ringHighlight{ nullptr };
+        engine4heroes::Point portraitInRing;
+    };
+    int32_t showSpellTargetDialog( const std::string & titleFormat, const std::vector<SpellTarget> & targets );
     bool confirmRestartGame( const std::function<void()> & updateBackground = {} );
     // An adventure-map message (heroes4.exe's t_basic_dialog) under a title, with what it gave:
     // materials as (material, amount) pairs in H4Map::Material order ids, then artifacts by their
@@ -105,6 +119,15 @@ namespace Game
     // at the anchor (the clicked element's bottom centre), kept on the screen. It stays while the
     // right button is held. A `previewPath` saves the screen with it instead and returns.
     void showRightClickHelp( const std::string & text, int32_t anchorX, int32_t anchorY, const std::string & previewPath = {} );
+    // K3b: the same with pictures in a row under the text (t_basic_dialog's picture rows: a creature, a skill's or spell's icon, a hero's
+    // portrait, the artifacts an object holds), each with its caption under it.
+    struct HelpPicture
+    {
+        engine4heroes::Sprite sprite;
+        std::string caption;
+    };
+    void showRightClickHelp( const std::string & text, int32_t anchorX, int32_t anchorY, const std::vector<HelpPicture> & pictures,
+                             const std::string & previewPath = {} );
     // An interface element's right-click text from table.interface.h4d (window, item; e.g.
     // "material_display", "gold"); empty when the table has no such row.
     std::string interfaceRightClickText( const std::string & window, const std::string & item );
@@ -177,6 +200,8 @@ namespace Game
     engine4heroes::Sprite artifactIcon( const std::string & artifact );
     // Its "Pick Up Text" column: what the message says when a hero picks it up (empty if none).
     std::string artifactPickUpText( const std::string & artifact );
+    // Its "Help Text" column (what it does).
+    std::string artifactHelpText( const std::string & artifact );
     // What an adventure message could not find for an artifact - its table.artifacts.h4d row, its
     // icon - or empty when it has both (for --check-random-tables).
     std::string artifactPresentationProblem( const std::string & artifact );

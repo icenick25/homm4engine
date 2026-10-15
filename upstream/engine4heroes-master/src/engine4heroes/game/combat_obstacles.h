@@ -92,6 +92,8 @@ namespace CombatObstacles
         bool flat{ false }; // drawn on the ground under every other sprite and shadow
         int32_t frame{ -1 }; // the animation frame, or -1 for the model's clock
         uint32_t phase{ 0 }; // the clock's offset
+        int32_t alpha{ 15 }; // 0..15: 8 for what stands in front of a targeted stack (FUN_00576660)
+        int32_t owner{ -1 }; // a figure's sprite: its index in the armies
     };
 
     // A model with a footprint of `size` anchored at combat cell (row, col), standing on the ground.
@@ -107,4 +109,7 @@ namespace CombatObstacles
 
     // Flat sprites, then every shadow, then the rest back to front.
     void drawSprites( TerrainRaster::Surface & surface, std::vector<Sprite> sprites, uint32_t timeMs );
+
+    // The surface rectangle a sprite covers at `timeMs` (its frame and base frame); false when it shows nothing.
+    bool bounds( const Sprite & sprite, uint32_t timeMs, int32_t & left, int32_t & top, int32_t & right, int32_t & bottom );
 }

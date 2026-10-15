@@ -30,6 +30,7 @@
     <ClCompile Include="src\engine4heroes\game\h4c_map_data.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_mainmenu.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_combat.cpp" />
+    <ClCompile Include="src\engine4heroes\game\video_player.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_spells.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_town.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_townscreen.cpp" />
@@ -92,6 +93,7 @@
     <ClInclude Include="src\engine4heroes\game\game_language.h" />
     <ClInclude Include="src\engine4heroes\game\game_mainmenu.h" />
     <ClInclude Include="src\engine4heroes\game\game_combat.h" />
+    <ClInclude Include="src\engine4heroes\game\video_player.h" />
     <ClInclude Include="src\engine4heroes\game\game_spells.h" />
     <ClInclude Include="src\engine4heroes\game\game_town.h" />
     <ClInclude Include="src\engine4heroes\game\game_townscreen.h" />

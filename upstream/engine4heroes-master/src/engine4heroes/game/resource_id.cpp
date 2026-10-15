@@ -221,6 +221,8 @@ namespace
         { AudioId::MISCELLANEOUS_TELEPORT_IN, "sound.miscellaneous.teleport_in.h4d" },
         { AudioId::MISCELLANEOUS_TELEPORT_OUT, "sound.miscellaneous.teleport_out.h4d" },
         { AudioId::COMBAT_START, "sound.combat.start.h4d" },
+        { AudioId::COMBAT_WIN, "sound.combat.win.h4d" },
+        { AudioId::COMBAT_LOSE, "sound.combat.lose.h4d" },
         { AudioId::COMBAT_MUSIC_1, "sound.combat.music.1.h4d" },
         { AudioId::COMBAT_MUSIC_2, "sound.combat.music.2.h4d" },
         { AudioId::COMBAT_MUSIC_3, "sound.combat.music.3.h4d" },

@@ -81,6 +81,9 @@ namespace Game
         int32_t count{ 0 };
         int32_t heroIndex{ -1 }; // the hero's MapData::heroes index
         std::vector<std::string> artifacts; // a creature stack's pack (bought in a town's shop)
+        int32_t wounds{ 0 }; // A1: the top creature's wounds (a hero's own), carried through the army screen
+        std::vector<int32_t> spellEffects; // A2: the boosts it carries until its next battle
+        float landShare{ 1.0f }; // K3d: its share of the day's land movement left, kept through the town screen
         bool empty() const
         {
             return !hero && ( creature < 0 || count <= 0 );
@@ -309,6 +312,33 @@ namespace Game
                                const std::string & gold, const std::function<std::string( int32_t )> & statusOf = {},
                                TeacherHeroes * heroes = nullptr );
 
+    // K1: the level-up dialog (heroes4.exe t_skill_choice_dialog, FUN_0084E780; layers.dialog.choose_skill; SKILLS.md 8b). The hero's 82 px
+    // portrait and name, "Level Up", the skills offered (`offered`: skill, mastery) as skill-frame buttons in frame_<i>_of_<n> with their
+    // names on a scroll plate under each - one of them always chosen, the first from the start (FUN_00850F50) - and what the chosen one
+    // makes of the hero (`previewOf(index)`, -1 for none): the "will become a level N <class>" line, damage and hit points, and the
+    // skills grid (current_skills_frame: a row per tree, its skills in id order, at most five rows of four) with the chosen skill at its
+    // new mastery under the highlight. OK or Enter closes it; there is no way out without a skill. A held right click on a skill shows
+    // its help text. Returns the chosen index (-1 when nothing is offered).
+    struct LevelUpPreview
+    {
+        std::string levelText;
+        std::string damage;
+        std::string hitPoints;
+        std::vector<std::pair<int32_t, int32_t>> skills;
+        int32_t chosenSkill{ -1 };
+    };
+    struct LevelUpDialog
+    {
+        std::string heroName;
+        engine4heroes::Sprite portrait;
+        std::vector<std::pair<int32_t, int32_t>> offered;
+        std::function<LevelUpPreview( int32_t index )> previewOf;
+        // A skill's icon at a mastery and size (layers.icons.skills.<tree>.<size>), its name and its help text (table.skills).
+        std::function<engine4heroes::Sprite( int32_t skill, int32_t mastery, int32_t size )> skillIcon;
+        std::function<std::pair<std::string, std::string>( int32_t skill, int32_t mastery )> skillTexts;
+    };
+    int32_t showLevelUpDialog( const LevelUpDialog & dialog );
+
     // The Mana Vortex's choice (heroes4.exe t_dialog_mana_vortex, FUN_006C1BA0 / FUN_006C1D90;
     // layers.dialog.mana_vortex): `title`, `text`, the heroes who can take the charge in the garrison
     // (`upper`) and, with an army at the gate, its row (`lower`; null: one row), the spell points icon
@@ -395,6 +425,8 @@ namespace Game
         std::array<int32_t, H4Map::MATERIAL_COUNT> earned{}; // a day's income per material (FUN_007E10F0)
         std::array<int32_t, H4Map::MATERIAL_COUNT> owned{};
         std::function<const engine4heroes::Sprite *( int32_t heroIndex )> heroPortrait;
+        // U4: the hero view's SpellBook button opens that hero's book to look at (heroes4.exe 0x0075A6C5: mode 0, nothing cast).
+        std::function<void( int32_t heroIndex )> spellBook;
     };
 
     // What was clicked in the Kingdom Overview: a town's picture or an army's leader (their indices in
@@ -489,6 +521,7 @@ namespace Game
         std::vector<SpellBookSpell> spells;
         int32_t spellPoints{ 0 };
         int32_t maxSpellPoints{ 0 };
+        int32_t startFilter{ 5 }; // the bookmark it opens on: 5 the Adventure Spells, 6 the Combat Spells
         std::function<std::string( const std::string & item )> title;
     };
 

@@ -45,6 +45,11 @@ namespace CombatMelee
         int32_t damageHigh{ 1 };
         double attack{ 1 };
         double defense{ 1 };
+        // C11a (COMBAT.md 19): a hero's ranged attack, its attack multipliers Y (vtable +0x28) and the defense multiplier's base Z.
+        double rangedAttack{ 0 }; // 0: the same as `attack`
+        double meleeMultiplier{ 1 };
+        double rangedMultiplier{ 1 };
+        double defenseMultiplier{ 1 };
     };
 
     // C10a: whether the figure's creature has the ability (its table keyword: "first_strike", "long_weapon", ...).
@@ -101,7 +106,8 @@ namespace CombatMelee
     };
 
     // Where the reach's figure can strike `target` from this turn.
-    std::vector<Place> places( const CombatArmies::Armies & armies, const CombatTurns::Reach & reach, size_t target );
+    // `later`: also the places reached in later turns (FUN_0056F600 offers them, the cursor showing the turns, FUN_005714A0).
+    std::vector<Place> places( const CombatArmies::Armies & armies, const CombatTurns::Reach & reach, size_t target, bool later = false );
 
     // FUN_0056F600: the place for a mouse at (x16, y16) of the grid - the one whose angle is nearest the mouse's
     // direction to the target's centre. Null when there is none.
@@ -155,6 +161,14 @@ namespace CombatMelee
         // C10c, FUN_00567EF0: a spell's damage at the start of the stack's turn (its poison) - the name with its picture, the damage
         // taken directly, the losses counted.
         Exchange( CombatArmies::Armies & armies, size_t figure, int32_t spell, int32_t damage, Battlefield::BattleRandom & random, uint32_t startMs );
+        // C10d, FUN_005679F0 at the start of the stack's turn: it regenerates `healed` hit points of its wounds -
+        // combat_action.regenerate_ability, the number shown.
+        static Exchange regenerate( CombatArmies::Armies & armies, size_t figure, int32_t healed, Battlefield::BattleRandom & random, uint32_t startMs );
+        // S4: an army spell's damage (Holy Shout) - each stack's (figure, damage) a spell-damage phase of its own, one after the other; S4b `together`: all at
+        // the same moment (a blast - Fireball, Armageddon).
+        static Exchange spellDamages( CombatArmies::Armies & armies, const std::vector<std::pair<size_t, int32_t>> & targets, int32_t spell, Battlefield::BattleRandom & random,
+                                      uint32_t startMs, bool together = false, const std::string & impactArt = {},
+                                      const std::vector<std::pair<int32_t, int32_t>> & impacts = {} );
 
         // The missiles in flight at `timeMs`, and the impacts playing (C10b: the boulder puff, the catapult's fireball), as sprites.
         std::vector<CombatObstacles::Sprite> missiles( const Battlefield::Field & field, uint32_t timeMs ) const;
@@ -182,7 +196,19 @@ namespace CombatMelee
             int32_t deaths{ 0 };
             int32_t luck{ 0 }; // C9: 1 good luck, 2 bad luck (the damage number's icon)
             int32_t healed{ 0 }; // C10f: the hit points a vampire got back (FUN_005F38F0's number)
+            std::string icon; // C10f: the combat_messages icon of a proc's number (FUN_00566B60: heal 2, stoned 3), else damage / death
         };
+        // C10g+: a spell effect's animation to play over a stack when its phase starts (FUN_00575960(stack, spell), animation.spell.*).
+        struct SpellAnim
+        {
+            int32_t figure{ -1 };
+            int32_t spell{ 0 };
+            uint32_t start{ 0 };
+        };
+        const std::vector<SpellAnim> & spellAnims() const
+        {
+            return _spellAnims;
+        }
         const std::vector<Loss> & losses() const
         {
             return _losses;
@@ -223,7 +249,7 @@ namespace CombatMelee
             }
         };
 
-        // t_move_missile (FUN_007A37F0 / FUN_007A3B00): from the shooter's centre to the target's, a tick every 50 ms.
+        // t_move_missile (FUN_007A37F0 / FUN_007A3B00): from the shooter's centre to the target's, a tick every 5000 / the combat speed % ms.
         struct Missile
         {
             std::string resource; // combat_actor.missile.<name>.h4d
@@ -232,11 +258,12 @@ namespace CombatMelee
             int32_t fromX{ 0 }, fromY{ 0 }, fromZ{ 0 }; // 1/16 cell, px above the ground
             int32_t toX{ 0 }, toY{ 0 }, toZ{ 0 };
             int32_t ticks{ 1 };
+            int32_t tickMs{ 50 }; // FUN_007A37F0: 5000 / the combat speed %
             bool arc{ false };
 
             uint32_t end() const
             {
-                return start + static_cast<uint32_t>( ticks * 50 );
+                return start + static_cast<uint32_t>( ticks * tickMs );
             }
         };
 
@@ -252,9 +279,10 @@ namespace CombatMelee
                 std::string group;
                 int32_t frames{ 1 };
                 int32_t fps{ 10 };
+                int32_t frameMs{ 100 }; // 100000 / (fps x the combat speed %), fixed when it starts
                 uint32_t duration() const
                 {
-                    return static_cast<uint32_t>( frames * 1000 / std::max( fps, 1 ) );
+                    return static_cast<uint32_t>( frames * std::max( frameMs, 1 ) );
                 }
             };
             std::vector<Segment> segments;
@@ -272,6 +300,8 @@ namespace CombatMelee
         };
 
         static Animation animation( const CombatArmies::Figure & figure, const std::string & action, int32_t facing, uint32_t start );
+        // C10d, FUN_005F62E0: a blocked stack's reaction - block (0) facing the striker, flinch when it has no block art.
+        static Animation blockReaction( const CombatArmies::Figure & figure, int32_t facing, uint32_t start );
         // The shooter's animation and its missile to (toX, toY) - 1/16 cell, toZ px up; returns when the missile arrives.
         uint32_t shoot( const CombatArmies::Figure & shooter, int32_t shooterIndex, int32_t facing, int32_t toX, int32_t toY, int32_t toZ, uint32_t start );
 
@@ -284,7 +314,10 @@ namespace CombatMelee
             BLOW,
             SPELL_DAMAGE,
             KILL, // C10f: `damage` creatures of the victim turned to stone (spell STONE_GAZE) or devoured (DEVOUR)
-            EFFECT
+            EFFECT,
+            RESISTED, // C10d: the victim's magic resistance stopped `spell` (combat_action.magic_resistance, FUN_00575DC0)
+            REBIRTH, // C10d: a phoenix stack that died casts Rebirth on itself (FUN_005F53C0 -> FUN_00804020)
+            HEAL // C10d: the victim regenerates `damage` hit points (FUN_005679F0)
         };
         struct Phase
         {
@@ -297,6 +330,7 @@ namespace CombatMelee
             int32_t damage{ 0 }; // a spell's damage, fixed when the hit landed
             int32_t spell{ -1 };
             bool mark{ false }; // C10c: a retaliation spent only when it goes (the target could not act when the blow began)
+            bool withPrevious{ false }; // S4b: starts at the same moment as the phase before it (a blast's victims all take their damage at once)
         };
         // C10c: a hit, for FUN_00553440's effects once its damage is resolved.
         struct Hit
@@ -307,6 +341,8 @@ namespace CombatMelee
             bool ranged{ false };
             int32_t count{ 0 }; // the striker's creatures when it hit (the record's +0x10)
         };
+        // C10b / S4b: an impact's art (combat_actor.<...>) played once at the point from `arrives`; returns when it is over.
+        uint32_t addImpact( const std::string & resource, int32_t x16, int32_t y16, uint32_t arrives );
         uint32_t startPhase( CombatArmies::Armies & armies, const Phase & phase, uint32_t start );
         void endPhase( CombatArmies::Armies & armies );
         // One stack's blow at `victimIndex` and whoever else its area takes (C10b): each rolled on its own, the reactions at the
@@ -325,6 +361,7 @@ namespace CombatMelee
         int32_t _panicked{ -1 };
         std::vector<Effect> _effects;
         std::vector<Note> _notes;
+        std::vector<SpellAnim> _spellAnims;
         std::vector<Phase> _phases;
         size_t _nextPhase{ 0 };
         uint32_t _phaseEnd{ 0 };

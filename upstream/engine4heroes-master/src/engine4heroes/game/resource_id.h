@@ -243,6 +243,9 @@ namespace AudioId
         // A battle begins (FUN_005020A0's 0x20; COMBAT.md 7), and its music: heroes4.exe picks one of
         // the six at random (FUN_0062B6A0).
         COMBAT_START,
+        // The results dialog's music (FUN_006AC080: combat.win / combat.lose, C12).
+        COMBAT_WIN,
+        COMBAT_LOSE,
         COMBAT_MUSIC_1,
         COMBAT_MUSIC_2,
         COMBAT_MUSIC_3,

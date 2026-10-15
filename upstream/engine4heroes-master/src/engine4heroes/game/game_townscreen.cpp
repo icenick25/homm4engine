@@ -2448,6 +2448,7 @@ namespace
             slot = stack;
         else {
             slot.count += stack.count;
+            slot.landShare = std::min( slot.landShare, stack.landShare ); // K3d: the merged stack keeps the lower rest (FUN_0063D300)
             slot.artifacts.insert( slot.artifacts.end(), stack.artifacts.begin(), stack.artifacts.end() );
         }
         stack = {};
@@ -5108,7 +5109,9 @@ namespace Game
                 return false;
             const int32_t creatureId = source.creature;
             // The target keeps its pack; a new stack starts without one (ðŸŸ¡ not traced).
+            const float share = target.empty() ? source.landShare : std::min( target.landShare, source.landShare ); // K3d
             target = { false, creatureId, dest, -1, target.empty() ? std::vector<std::string>{} : target.artifacts };
+            target.landShare = share;
             source.count = total - dest;
             if ( source.count <= 0 )
                 source = {};
@@ -6371,6 +6374,205 @@ namespace Game
         return chosen;
     }
 
+    int32_t showLevelUpDialog( const LevelUpDialog & dialog )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        Game::WindowLayer windowLayer( false ); // not movable (game_window_layer.h)
+        DialogView view;
+        const int32_t count = static_cast<int32_t>( std::min<size_t>( dialog.offered.size(), 3 ) );
+        if ( !prepareDialog( view, "", "choose_skill", display.width(), display.height() ) )
+            return count > 0 ? 0 : -1;
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        // FUN_0084E780 places these itself: a scroll plate under each offer, the highlight on the chosen skill's cell, the OK button.
+        const auto own = []( const std::string & name ) {
+            return name == "text_scroll" || name == "skill_location_highlight" || name.rfind( "frame_", 0 ) == 0 || name == "ok_button";
+        };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
+                               view.layout.art.end() );
+        view.layout.buttons.erase( std::remove_if( view.layout.buttons.begin(), view.layout.buttons.end(), [&]( const Button & b ) { return own( b.name ); } ),
+                                   view.layout.buttons.end() );
+        const Piece * scroll = findPiece( view.layout.pieces, "text_scroll" );
+        const Piece * highlight = findPiece( view.layout.pieces, "skill_location_highlight" );
+        // The offers: frame_<i>_of_<n> each; the plate and the name box keep their places from frame_1_of_3 (the file's own layout).
+        const std::optional<engine4heroes::Rect> sample = areaOf( "frame_1_of_3" );
+        const std::optional<engine4heroes::Rect> nameSample = areaOf( "skill_text" );
+        std::vector<engine4heroes::Rect> frames, names, plates;
+        for ( int32_t i = 1; i <= count; ++i ) {
+            const auto frame = areaOf( "frame_" + std::to_string( i ) + "_of_" + std::to_string( count ) );
+            if ( !frame )
+                break;
+            frames.push_back( *frame );
+            const int32_t dx = sample ? frame->x - sample->x : 0, dy = sample ? frame->y - sample->y : 0;
+            names.push_back( nameSample ? engine4heroes::Rect{ nameSample->x + dx, nameSample->y + dy, nameSample->width, nameSample->height }
+                                        : engine4heroes::Rect{ frame->x, frame->y + frame->height, frame->width, 30 } );
+            plates.push_back( scroll != nullptr ? engine4heroes::Rect{ scroll->sprite.x() + view.offsetX + dx, scroll->sprite.y() + view.offsetY + dy, scroll->sprite.width(),
+                                                                       scroll->sprite.height() }
+                                                : engine4heroes::Rect{} );
+        }
+        // The skills grid's cells (FUN_00850BE0): row 1 at skill_1..skill_4, rows 2-5 that far down as row_<r> lies under skill_1.
+        std::array<std::array<engine4heroes::Rect, 4>, 5> cells{};
+        const std::optional<engine4heroes::Rect> first = areaOf( "skill_1" );
+        for ( size_t column = 0; column < 4; ++column ) {
+            const auto cell = areaOf( "skill_" + std::to_string( column + 1 ) );
+            for ( size_t row = 0; row < 5; ++row ) {
+                const auto rowArea = row == 0 ? first : areaOf( "row_" + std::to_string( row + 1 ) );
+                if ( cell && rowArea && first )
+                    cells[row][column] = engine4heroes::Rect{ cell->x, cell->y + rowArea->y - first->y, cell->width, cell->height };
+            }
+        }
+        // Where each skill of the grid goes: a row per tree in the order its first skill comes by id, at most five, at most four a row.
+        const auto gridOf = []( const std::vector<std::pair<int32_t, int32_t>> & skills ) {
+            std::vector<std::pair<std::pair<int32_t, int32_t>, std::pair<size_t, size_t>>> placed;
+            std::array<int32_t, 9> rowOfTree;
+            rowOfTree.fill( -1 );
+            std::array<size_t, 5> used{};
+            int32_t rows = 0;
+            for ( int32_t skill = 0; skill < 36; ++skill ) {
+                const auto found = std::find_if( skills.begin(), skills.end(), [skill]( const auto & s ) { return s.first == skill; } );
+                if ( found == skills.end() || found->second < 0 )
+                    continue;
+                const size_t tree = static_cast<size_t>( skill < 9 ? skill : ( skill - 9 ) / 3 );
+                if ( rowOfTree[tree] < 0 ) {
+                    if ( rows == 5 )
+                        continue;
+                    rowOfTree[tree] = rows++;
+                }
+                const size_t row = static_cast<size_t>( rowOfTree[tree] );
+                if ( used[row] < 4 )
+                    placed.push_back( { *found, { row, used[row]++ } } );
+            }
+            return placed;
+        };
+        static const std::vector<Piece> skillFrame = loadPieces( "layers.button.skill_frame.h4d" );
+        static const std::vector<Piece> okArt = loadPieces( "layers.button.ok.h4d" );
+        const Piece * frameIcon = findPiece( skillFrame, "icon" );
+        const std::optional<engine4heroes::Rect> okArea = areaOf( "ok_button" );
+        std::vector<engine4heroes::Sprite> offerIcons;
+        for ( int32_t i = 0; i < count; ++i )
+            offerIcons.push_back( dialog.skillIcon ? dialog.skillIcon( dialog.offered[static_cast<size_t>( i )].first, dialog.offered[static_cast<size_t>( i )].second, 82 )
+                                                   : engine4heroes::Sprite() );
+        const std::string title = Town::stringsText( "skill_choice_choose_skill.misc" );
+
+        int32_t chosen = count > 0 ? 0 : -1;
+        LevelUpPreview preview = dialog.previewOf ? dialog.previewOf( chosen ) : LevelUpPreview{};
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto drawText = [&display]( const std::string & text, const std::optional<engine4heroes::Rect> & area, const int32_t fontHeight ) {
+            if ( area && !text.empty() )
+                drawCentred( text, *area, engine4heroes::fontForBoxHeight( fontHeight ), engine4heroes::FontColor::GRAY, display );
+        };
+        const auto blitCentred = [&display]( const engine4heroes::Sprite & sprite, const engine4heroes::Rect & area ) {
+            if ( !sprite.empty() )
+                engine4heroes::Blit( sprite, display, area.x + ( area.width - sprite.width() ) / 2, area.y + ( area.height - sprite.height() ) / 2 );
+        };
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            if ( const auto area = areaOf( "hero_portrait" ) )
+                blitCentred( dialog.portrait, *area );
+            const auto nameArea = areaOf( "hero_name" );
+            drawText( dialog.heroName, nameArea, nameArea ? nameArea->height : 20 );
+            const auto titleArea = areaOf( "dialog_text" );
+            drawText( title, titleArea, titleArea ? titleArea->height : 20 );
+            const auto levelArea = areaOf( "new_level_text" );
+            drawText( preview.levelText, levelArea, levelArea ? levelArea->height / 2 : 20 );
+            drawText( preview.damage, areaOf( "damage_text" ), 20 );
+            drawText( preview.hitPoints, areaOf( "hit_point_text" ), 20 );
+            for ( const auto & [skill, place] : gridOf( preview.skills ) ) {
+                const engine4heroes::Rect & cell = cells[place.first][place.second];
+                if ( cell.width == 0 )
+                    continue;
+                blitCentred( dialog.skillIcon ? dialog.skillIcon( skill.first, skill.second, 52 ) : engine4heroes::Sprite(), cell );
+                if ( skill.first == preview.chosenSkill && highlight != nullptr && first )
+                    engine4heroes::Blit( highlight->sprite, display, cell.x + highlight->sprite.x() + view.offsetX - first->x,
+                                         cell.y + highlight->sprite.y() + view.offsetY - first->y );
+            }
+            for ( size_t i = 0; i < frames.size(); ++i ) {
+                if ( scroll != nullptr )
+                    engine4heroes::Blit( scroll->sprite, display, plates[i].x, plates[i].y );
+                // The offer's skill-frame button (FUN_0084D7A0, as the universities' courses): Pressed when chosen, Highlighted under the pointer.
+                const bool isChosen = static_cast<int32_t>( i ) == chosen;
+                const Piece * look = findPiece( skillFrame, isChosen ? "pressed" : events.isMouseCursorPosInArea( frames[i] ) ? "highlighted" : "released" );
+                if ( look == nullptr )
+                    look = findPiece( skillFrame, "released" );
+                if ( look != nullptr )
+                    engine4heroes::Blit( look->sprite, display, frames[i].x + look->sprite.x(), frames[i].y + look->sprite.y() );
+                if ( frameIcon != nullptr && !offerIcons[i].empty() )
+                    engine4heroes::Blit( offerIcons[i], display, frames[i].x + frameIcon->sprite.x(), frames[i].y + frameIcon->sprite.y() );
+                const auto & [skill, mastery] = dialog.offered[i];
+                drawText( dialog.skillTexts ? dialog.skillTexts( skill, mastery ).first : std::string(), names[i], names[i].height / 2 );
+            }
+            if ( okArea ) {
+                const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( *okArea );
+                const Piece * look = findPiece( okArt, pressed ? "pressed" : events.isMouseCursorPosInArea( *okArea ) ? "highlighted" : "released" );
+                if ( look == nullptr )
+                    look = findPiece( okArt, "released" );
+                if ( look != nullptr )
+                    blitCentred( look->sprite, *okArea );
+            }
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return chosen;
+        // A held right click on an offer or a skill of the grid: the skill's help text (table.skills, FUN_008544C0).
+        const auto helpAt = [&]( const engine4heroes::Point & point ) -> std::pair<engine4heroes::Rect, std::string> {
+            const auto inside = []( const engine4heroes::Rect & r, const engine4heroes::Point & p ) {
+                return p.x >= r.x && p.y >= r.y && p.x < r.x + r.width && p.y < r.y + r.height;
+            };
+            for ( size_t i = 0; i < frames.size(); ++i )
+                if ( inside( frames[i], point ) && dialog.skillTexts )
+                    return { frames[i], dialog.skillTexts( dialog.offered[i].first, dialog.offered[i].second ).second };
+            for ( const auto & [skill, place] : gridOf( preview.skills ) )
+                if ( inside( cells[place.first][place.second], point ) && dialog.skillTexts )
+                    return { cells[place.first][place.second], dialog.skillTexts( skill.first, skill.second ).second };
+            return {};
+        };
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( ( okArea && clickSound( events, *okArea ) ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) )
+                break;
+            if ( events.isMouseRightButtonPressed() ) {
+                const auto [area, text] = helpAt( events.getMouseCursorPos() );
+                if ( !text.empty() ) {
+                    showRightClickHelp( text, area.x + area.width / 2, area.y + area.height );
+                    redraw();
+                }
+            }
+            bool changed = false;
+            for ( size_t i = 0; i < frames.size(); ++i )
+                if ( events.MouseClickLeft( frames[i] ) && chosen != static_cast<int32_t>( i ) ) {
+                    chosen = static_cast<int32_t>( i );
+                    if ( dialog.previewOf )
+                        preview = dialog.previewOf( chosen );
+                    changed = true;
+                }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            if ( okArea && events.isMouseCursorPosInArea( *okArea ) )
+                hover = *okArea;
+            for ( const engine4heroes::Rect & frame : frames )
+                if ( events.isMouseCursorPosInArea( frame ) )
+                    hover = frame;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return chosen;
+    }
+
     bool showManaVortexDialog( const std::string & title, const std::string & text, const TownArmy & upper, const TownArmy * lower,
                                const std::function<const engine4heroes::Sprite *( int32_t heroIndex )> & portrait,
                                const std::function<int32_t( const TownArmySlot & )> & gainOf, int32_t & row, int32_t & slot )
@@ -7180,6 +7382,11 @@ namespace Game
                     Game::showAdventureMessage( hero.name, hero.biography, {} );
                     redraw();
                 }
+                // U4: SpellBook - the hero's book, to look at (0x0075A6C5, mode 0: the All bookmark, nothing is cast).
+                if ( const auto box = panelPiece( "spellbook_released" ); box && selectedHero < overview.heroes.size() && overview.spellBook && clickSound( events, *box ) ) {
+                    overview.spellBook( overview.heroes[selectedHero].hero );
+                    redraw();
+                }
             }
             else {
                 // A click on an army's leader (FUN_0075A8B0, bound to its portrait button).
@@ -7613,7 +7820,7 @@ namespace Game
         // Information buttons (one per spell), and the markers.
         const auto own = []( const std::string & name ) {
             return name == "spell_name_background" || name == "spell_name_2_background" || name == "name_background" || name == "cost_background"
-                   || name == "header_background";
+                   || name == "header_background" || name == "charges"; // Charges: an item spell's charges, drawn by the window when there are any
         };
         view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
                                view.layout.art.end() );
@@ -7648,7 +7855,7 @@ namespace Game
             { "chaos", "chaos", []( const Game::Spells::Info & s ) { return s.school == 3; } },
             { "nature", "nature", []( const Game::Spells::Info & s ) { return s.school == 4; } },
         };
-        size_t filter = 5; // mode 2 (the adventure map) opens on the Adventure Spells (FUN_00868980)
+        size_t filter = static_cast<size_t>( std::clamp( book.startFilter, 0, 12 ) ); // mode 2 (the adventure map) opens on the Adventure Spells, combat on the Combat Spells (FUN_00868980)
         // The spells shown: the filter's, by level then name (FUN_0086A270).
         std::vector<const SpellBookSpell *> shown;
         const auto refill = [&]() {
@@ -7663,8 +7870,25 @@ namespace Game
             } );
         };
         refill();
+        // The bookmarks of the categories none of the caster's spells is in are not shown (the window's enabled flags, +0x384; heroes4.exe
+        // shows only the tabs with spells - a screenshot of the original: Blessings, Life, Combat, Adventure and All for a hero with Bind Wound alone).
+        // All is always there. 🟡 The flags' code (FUN_0086AF50) not followed.
+        view.layout.buttons.erase( std::remove_if( view.layout.buttons.begin(), view.layout.buttons.end(),
+                                                   [&]( const Button & b ) {
+                                                       for ( const Filter & f : filters )
+                                                           if ( b.name == f.button )
+                                                               return std::string( f.button ) != "all"
+                                                                      && std::none_of( book.spells.begin(), book.spells.end(), [&f]( const SpellBookSpell & s ) { return f.keep( Game::Spells::info( s.spell ) ); } );
+                                                       return false;
+                                                   } ),
+                                   view.layout.buttons.end() );
         const auto titleOf = [&]( const char * item ) {
             const std::string text = book.title ? book.title( item ) : std::string();
+            if ( text.empty() && book.title ) {
+                const std::string button = book.title( std::string( item ) + "_button" );
+                if ( !button.empty() )
+                    return button;
+            }
             return text.empty() ? std::string( item ) : text;
         };
 
@@ -7746,10 +7970,15 @@ namespace Game
         engine4heroes::Image under;
         engine4heroes::Copy( display, under );
         const auto drawSpread = [&]() {
-            // The category's banner (icons.spells.type, named as the bookmark) at header_icon, 5 px down (FUN_00868980).
+            // The category's plaque on the right page: Header_Background with the bookmark's title ("All Spells") in `header`.
+            if ( const Piece * plaque = pieceOf( "header_background" ) )
+                engine4heroes::Blit( plaque->sprite, display, plaque->sprite.x() + view.offsetX, plaque->sprite.y() + view.offsetY );
+            if ( const auto box = areaOf( "header" ) )
+                drawCentred( titleOf( filters[filter].item ), *box, engine4heroes::FontSize::ADVENTURE_MESSAGE, engine4heroes::FontColor::GRAY, display );
+            // The category's banner (icons.spells.type, named as the bookmark) at header_icon's top left, 5 px down (FUN_00868980; the user's screenshot of the original).
             if ( const auto box = areaOf( "header_icon" ) ) {
                 if ( const Piece * banner = findPiece( typeArt, filters[filter].button ) )
-                    engine4heroes::Blit( banner->sprite, display, box->x + ( box->width - banner->sprite.width() ) / 2, box->y + 5 );
+                    engine4heroes::Blit( banner->sprite, display, box->x, box->y + 5 ); // from the marker's left edge, as the original draws it (the art is wider than the marker)
             }
             for ( size_t slot = 0; slot < 12 && first + slot < shown.size(); ++slot ) {
                 const std::optional<engine4heroes::Point> origin = slotOrigin( slot );
@@ -7771,10 +8000,9 @@ namespace Game
                         engine4heroes::Blit( *look, display, at->x, at->y );
                     }
                 if ( const auto at = inSlot( "cost", *origin ) )
-                    drawCentred( std::to_string( spell.cost ), *at, engine4heroes::FontSize::SMALL, spell.castable ? engine4heroes::FontColor::GRAY : engine4heroes::FontColor::GRAY,
-                                 display );
+                    drawCentred( Game::Town::stringsText( "cost.mage_guild" ) + " " + std::to_string( spell.cost ), *at, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
                 if ( const auto at = inSlot( "name", *origin ) )
-                    drawCentred( spell.line.empty() ? info.name : spell.line, *at, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                    drawCentred( spell.line.empty() || spell.line == info.name ? info.name : info.name + "\n" + spell.line, *at, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
             }
         };
         // A spell's page (FUN_00870BA0): the page frame, the name on its title, the 180 px icon faded under the

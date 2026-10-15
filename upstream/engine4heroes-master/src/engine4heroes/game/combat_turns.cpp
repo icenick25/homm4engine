@@ -31,6 +31,8 @@
 #include "adv_actor_model.h"
 #include "adv_object_model.h"
 #include "combat_effects.h"
+#include "combat_melee.h"
+#include "configuration.h"
 #include "game_assets.h"
 #include "terrain_transition_builder.h"
 
@@ -171,6 +173,26 @@ namespace
 
 namespace CombatTurns
 {
+    int32_t frameMs( const int32_t fps )
+    {
+        return std::max( 1, 100000 / ( std::max( fps, 1 ) * std::max( Configuration::instance().combatSpeedPercent(), 1 ) ) );
+    }
+
+    uint32_t scaled( const uint32_t ms )
+    {
+        return std::max<uint32_t>( 1, ms * 100 / static_cast<uint32_t>( std::max( Configuration::instance().combatSpeedPercent(), 1 ) ) );
+    }
+
+    bool flies( const CombatArmies::Figure & figure )
+    {
+        return !figure.hasEffect( CombatEffects::BIND_FLYER ) && ( figure.stack.flying || figure.hasEffect( 0x2E ) );
+    }
+
+    bool teleports( const CombatArmies::Figure & figure )
+    {
+        return CombatMelee::hasAbility( figure, "teleport" );
+    }
+
     int32_t cellIndex( const int32_t row, const int32_t col )
     {
         if ( !CombatObstacles::insideGrid( row, col ) )
@@ -250,7 +272,7 @@ namespace CombatTurns
 
     bool alive( const CombatArmies::Figure & figure )
     {
-        return figure.stack.hero || figure.stack.count > 0;
+        return figure.stack.count > 0;
     }
 
     void newRound( CombatArmies::Armies & armies, Battlefield::BattleRandom & random )
@@ -263,6 +285,7 @@ namespace CombatTurns
             figure.acted = false;
             figure.waited = false;
             figure.poisonedThisRound = false; // C10c: +0xB69
+            figure.regenerated = false; // C10d: +0xA4D
             if ( figure.retaliated )
                 figure.retaliationMark += retaliationRound;
         }
@@ -287,8 +310,59 @@ namespace CombatTurns
 
     std::vector<Cell> Reach::path( const int32_t row, const int32_t col ) const
     {
+        return reachable( row, col ) ? pathLater( row, col ) : std::vector<Cell>{};
+    }
+
+    bool Reach::reachableLater( const int32_t row, const int32_t col ) const
+    {
+        const int32_t at = cellIndex( row, col );
+        return at >= 0 && static_cast<size_t>( at ) < cost.size() && cost[static_cast<size_t>( at )] != unreachable && standable[static_cast<size_t>( at )];
+    }
+
+    int32_t Reach::turnsTo( const int32_t row, const int32_t col ) const
+    {
+        const std::vector<Cell> way = pathLater( row, col );
+        if ( way.empty() )
+            return -1;
+        if ( way.size() == 1 )
+            return 1;
+        uint32_t base = 0;
+        int32_t turns = 0;
+        size_t reached = 0;
+        do {
+            ++turns;
+            size_t farthest = reached;
+            for ( size_t i = way.size(); i-- > reached + 1; ) {
+                const size_t at = static_cast<size_t>( cellIndex( way[i].first, way[i].second ) );
+                if ( cost[at] <= base + static_cast<uint32_t>( std::max( movement, 0 ) ) && standable[at] ) {
+                    farthest = i;
+                    break;
+                }
+            }
+            if ( farthest == reached || farthest + 1 == way.size() )
+                break;
+            reached = farthest;
+            base = cost[static_cast<size_t>( cellIndex( way[reached].first, way[reached].second ) )];
+        } while ( turns < 4 );
+        return turns;
+    }
+
+    std::vector<Cell> Reach::thisTurn( const int32_t row, const int32_t col ) const
+    {
+        std::vector<Cell> way = pathLater( row, col );
+        while ( way.size() > 1 ) {
+            const size_t at = static_cast<size_t>( cellIndex( way.back().first, way.back().second ) );
+            if ( cost[at] <= static_cast<uint32_t>( std::max( movement, 0 ) ) && standable[at] )
+                break;
+            way.pop_back();
+        }
+        return way;
+    }
+
+    std::vector<Cell> Reach::pathLater( const int32_t row, const int32_t col ) const
+    {
         std::vector<Cell> result;
-        if ( !reachable( row, col ) )
+        if ( !reachableLater( row, col ) )
             return result;
         const auto & rows = CombatObstacles::gridRows();
         int32_t at = cellIndex( row, col );
@@ -352,8 +426,50 @@ namespace CombatTurns
                 reach.standable[static_cast<size_t>( cellIndex( r, c ) )] = fits;
             }
 
-        // FUN_0060D610: Dijkstra over the 8 directions, 100 a step and 150 a corner step (c + c / 2); a walker
-        // only through places it fits, a flier over anything (🟡 its own costs are not traced through).
+        // FUN_0060D610: Dijkstra over the 8 directions, 100 a step, a corner step + half (c + c / 2); a walker only through places
+        // it fits, a flier over anything (🟡 its own costs are not traced through). C10g: a teleporter (FUN_0060C700, +0x50) goes
+        // over anything like a flier. Zones of control (FUN_00572370, not for a teleporter nor with ignore_zones_of_control): where
+        // the mover's footprint lies over an enemy's - which only a flier crossing other stacks can do, and then only a flying
+        // enemy counts (a walker: any) - every step that is not along the line between the two centres costs a quarter of the
+        // mover's movement points more (before the corner's half).
+        const bool crosses = flies( mover ) || teleports( mover );
+        const bool zones = !teleports( mover ) && !CombatMelee::hasAbility( mover, "ignore_zones_of_control" );
+        // FUN_0051EE00: the 45-degree sector (0..7) of a vector in rows / columns.
+        const auto sector = []( const int32_t rows, const int32_t columns ) {
+            const int32_t degrees = static_cast<int32_t>( std::atan2( static_cast<double>( columns ), static_cast<double>( -rows ) ) * 180.0 / 3.14159265358979 );
+            return ( ( ( ( 360 - degrees ) % 360 ) * 2 + 45 ) / 90 ) & 7;
+        };
+        const auto zoneFlags = [&]( const int32_t r, const int32_t c ) {
+            std::array<bool, 8> extra{};
+            if ( !zones )
+                return extra;
+            bool any = false;
+            for ( size_t i = 0; i < armies.figures.size(); ++i ) {
+                const CombatArmies::Figure & other = armies.figures[i];
+                if ( i == figureIndex || other.side == mover.side || !alive( other ) || ( flies( mover ) && !flies( other ) ) )
+                    continue;
+                const std::vector<uint8_t> otherMask = CombatObstacles::footprint( other.size );
+                bool overlaps = false;
+                for ( int32_t a = 0; a < mover.size && !overlaps; ++a )
+                    for ( int32_t b = 0; b < mover.size && !overlaps; ++b ) {
+                        if ( !mask[static_cast<size_t>( a * mover.size + b )] )
+                            continue;
+                        const int32_t i2 = r + a - other.row, j2 = c + b - other.col;
+                        overlaps = i2 >= 0 && j2 >= 0 && i2 < other.size && j2 < other.size && otherMask[static_cast<size_t>( i2 * other.size + j2 )];
+                    }
+                if ( !overlaps )
+                    continue;
+                if ( !any ) {
+                    extra.fill( true );
+                    any = true;
+                }
+                const int32_t axis = sector( r * 16 + mover.size * 8 - ( other.row * 16 + other.size * 8 ), c * 16 + mover.size * 8 - ( other.col * 16 + other.size * 8 ) ) & 3;
+                for ( size_t d = 0; d < 8; ++d )
+                    if ( ( sector( TerrainTransitionBuilder::directions[d].first, TerrainTransitionBuilder::directions[d].second ) & 3 ) == axis )
+                        extra[d] = false;
+            }
+            return extra;
+        };
         const int32_t start = cellIndex( mover.row, mover.col );
         if ( start < 0 )
             return reach;
@@ -371,13 +487,16 @@ namespace CombatTurns
             if ( cost != reach.cost[static_cast<size_t>( at )] )
                 continue;
             const auto [r, c] = cells[static_cast<size_t>( at )];
+            const std::array<bool, 8> extra = zoneFlags( r, c );
             for ( size_t d = 0; d < 8; ++d ) {
                 const int32_t next = cellIndex( r + TerrainTransitionBuilder::directions[d].first, c + TerrainTransitionBuilder::directions[d].second );
-                if ( next < 0 || ( !mover.stack.flying && !reach.standable[static_cast<size_t>( next )] ) )
+                if ( next < 0 || ( !crosses && !reach.standable[static_cast<size_t>( next )] ) )
                     continue;
-                const uint32_t step = ( d & 1 ) != 0 ? 150 : 100;
+                uint32_t step = 100 + ( extra[d] ? static_cast<uint32_t>( std::max( reach.movement, 0 ) >> 2 ) : 0 );
+                if ( ( d & 1 ) != 0 )
+                    step += step >> 1;
                 const uint32_t total = cost + step;
-                if ( total > static_cast<uint32_t>( reach.movement ) || total >= reach.cost[static_cast<size_t>( next )] )
+                if ( total >= reach.cost[static_cast<size_t>( next )] ) // no movement limit: later turns too (FUN_005714A0)
                     continue;
                 reach.cost[static_cast<size_t>( next )] = total;
                 reach.previous[static_cast<size_t>( next )] = at;
@@ -473,8 +592,21 @@ namespace CombatTurns
             const AdvObject::Model * model = group != nullptr ? CombatArmies::poseModel( probe ) : nullptr;
             if ( model == nullptr || model->frameCount() <= 0 )
                 return;
-            _phases.push_back( { action, model->frameCount(), 1000 / std::max( group->fps, 1 ), distance } );
+            // FUN_007DE2A0 / FUN_007DEDD0: 100000 / (fps x the combat speed %) ms a frame.
+            _phases.push_back( { action, model->frameCount(), frameMs( group->fps ), distance } );
         };
+        // C10g, FUN_0087E0C0 / FUN_0087E2F0: a teleporter faces the destination (FUN_0051EE00), plays its prewalk (9) where it
+        // stands, is put on the destination and plays its postwalk (8) there (🟡 the actions' sounds, FUN_005ED520).
+        if ( teleports( walker ) && _path.size() >= 2 ) {
+            _teleport = true;
+            _path = { _path.front(), _path.back() };
+            _facing = CombatMelee::facingOf( CombatMelee::angleOf( _path.back().first - _path.front().first, _path.back().second - _path.front().second ) );
+            phase( "prewalk", 0 );
+            phase( "postwalk", 0 );
+            if ( _phases.empty() )
+                _phases.push_back( { "wait", 1, static_cast<int32_t>( scaled( 300 ) ), 0 } ); // no art: a short pause, then it is there
+            return;
+        }
         phase( "prewalk", pre );
         const int32_t cycles = std::max( 0, ( cycle / 2 - post - pre + _length ) / cycle );
         for ( int32_t i = 0; i < cycles; ++i )
@@ -517,6 +649,17 @@ namespace CombatTurns
             walker.frame = -1;
             _figure = -1;
             return false;
+        }
+        if ( _teleport ) {
+            // The prewalk where it stands, every later phase on the destination.
+            const Cell & at = current == &_phases.front() && _phases.size() > 1 ? _path.front() : _path.back();
+            walker.row = at.first;
+            walker.col = at.second;
+            walker.x16 = walker.y16 = -1;
+            walker.facing = _facing;
+            walker.action = current->action;
+            walker.frame = frame;
+            return true;
         }
         // The path's distance in proportion to the animation's.
         const int32_t along = _animated > 0 ? std::min( _length, covered * _length / _animated ) : _length;

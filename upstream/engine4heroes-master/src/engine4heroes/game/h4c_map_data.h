@@ -197,7 +197,15 @@ namespace H4Map
         // The editor's custom skills (H4HeroParser "has custom skills" + 36 bytes, one per skill id),
         // empty when the map leaves the class's own.
         std::vector<uint8_t> customSkills;
-        // Who the hero is: its table.heroes keyword, settled once at game start (the adventure
+        // H4HeroParser's "start spells" byte and the 24-byte spell mask after it (bit i = spell id i).
+        uint8_t startSpellsFlag{ 0 };
+        std::array<uint8_t, 24> spellMask{};
+        // H1: the class it has at game start (0-47, t_hero +0x638): its base class, or the combined class its skills fit (settleHeroClassAndLevel);
+        // -1 until then. `mainClass` stays the base class (the figure and the portrait).
+        int32_t heroClass{ -1 };
+        // K1: the level of its last level-up that offered the Combat skill (t_hero +0x69C, 0 at game start), carried into its HeroState.
+        int32_t combatOfferLevel{ 0 };
+        // Who the hero is): its table.heroes keyword, settled once at game start (the adventure
         // screen's resolveHeroKeywords) so a random hero stays the same hero wherever it goes.
         // Empty until then.
         std::string keyword;
@@ -369,6 +377,9 @@ namespace H4Map
         // The skills a school offers, rolled on its first visit (heroes4.exe rolls them at game start,
         // vtable +0x70); empty until then.
         std::vector<int32_t> offeredSkills;
+        // K3b (ADVENTURE_MAP.md 63): the players who know what this object holds (a bit per player) - set by a visit, or by a right-click
+        // when a hero of the player with Basic Scouting can see it (heroes4.exe keeps a byte per player in each such object).
+        uint8_t knownBy{ 0 };
         // The spell a shrine teaches (a spell id), rolled on its first visit; -1 until then.
         int32_t taughtSpell{ -1 };
         // A prison's hero (H4Prison: an H4HeroParser record); freed by the first visit.
@@ -526,6 +537,9 @@ namespace H4Map
         // The scenario's spells (the map's spell restrictions, game +0x4C): bit i = spell id i may be
         // used. Empty when the map sets none - every spell.
         std::vector<uint8_t> allowedSpells;
+        // K1: the scenario's skills (H4SkillsParser: 5 bytes, bit i = skill id i may be learned; game +0x44, the bitset FUN_0072AA10 checks).
+        // Empty when the map sets none - every skill.
+        std::vector<uint8_t> allowedSkills;
         std::vector<PlacedObject> objects;
         std::vector<Ship> ships;
         std::vector<ArmyStack> armies; // every placed army stack (wandering monsters and hero escorts)

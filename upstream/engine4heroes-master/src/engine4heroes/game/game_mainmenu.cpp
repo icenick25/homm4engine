@@ -412,6 +412,7 @@ namespace
         std::string name;
         std::string nameWithArticle;
         std::string pickUpText; // "Pick Up Text", shown when a hero picks it up from the map
+        std::string helpText; // "Help Text": what it does (K3b: an artifact's right-click on the map, FUN_004306E0)
         int32_t cost{ 0 }; // "Cost", in gold: what a Blacksmith asks for it (FUN_00548710)
     };
 
@@ -434,7 +435,8 @@ namespace
                 // Keyword, File, Name, Name With Article, Slot, Cost, Level, Help Text, Pick Up Text, ...
                 if ( cells.size() >= 4 && !cells[0].empty() )
                     result[looseKey( cells[0] )]
-                        = { cells[0], cells[2], cells[3], cells.size() >= 9 ? cells[8] : std::string(), cells.size() >= 6 ? std::atoi( cells[5].c_str() ) : 0 };
+                        = { cells[0], cells[2], cells[3], cells.size() >= 9 ? cells[8] : std::string(), cells.size() >= 8 ? cells[7] : std::string(),
+                            cells.size() >= 6 ? std::atoi( cells[5].c_str() ) : 0 };
             }
             return result;
         }();
@@ -1227,7 +1229,7 @@ namespace
     {
         int32_t resolution{ 0 };
         int32_t armySpeed{ 1 };
-        int32_t combatSpeed{ 5 };
+        int32_t combatSpeed{ 1 };
         int32_t enemySpeed{ 5 };
         int32_t musicVolume{ 5 };
         int32_t soundVolume{ 5 };
@@ -1508,7 +1510,7 @@ namespace
             // Quick Combat has nothing to act on yet (no combat): greyed out, like the reserved
             // resolutions, until it does (UI.md 2b). Movement Reminder works since End Turn and
             // movement points (ADVENTURE_MAP.md 49).
-            constexpr std::array<bool, 5> toggleDisabled{ true, false, false, false, false };
+            constexpr std::array<bool, 5> toggleDisabled{ false, false, false, false, false };
             for ( size_t i = 0; i < toggles.size(); ++i ) {
                 drawCheckbox( toggles[i].second && !toggleDisabled[i],
                               !toggleDisabled[i] && eventHandler.isMouseCursorPosInArea( { dialogX + 377, dialogY + toggleY[i], 26, 25 } ), dialogX + 377,
@@ -1534,7 +1536,7 @@ namespace
                 drawSlider( value, minimum, maximum, leftButtonFrame, rightButtonFrame, dialogX + sliderX, dialogY + sliderY, display );
             };
             drawSpeed( 0, "Army Speed", state.armySpeed, -2, 6, 111, 237, 110, 270 );
-            drawSpeed( 1, "Combat Speed", state.combatSpeed, -2, 5, 113, 323, 110, 355 );
+            drawSpeed( 1, "Combat Speed", state.combatSpeed, -2, 6, 113, 323, 110, 355 );
             drawSpeed( 2, "Enemy Speed", state.enemySpeed, -2, 5, 110, 409, 110, 441 );
             drawSpeed( 3, "Music Volume", state.musicVolume, 0, 100, 403, 322, 399, 355 );
             drawSpeed( 4, "Effects Volume", state.soundVolume, 0, 100, 399, 408, 399, 443 );
@@ -1609,6 +1611,7 @@ namespace
                 }
             };
             toggle( { dialogX + 158, dialogY + 187, 166, 29 }, state.fullscreen );
+            toggle( { dialogX + 377, dialogY + 100, 269, 29 }, state.quickCombat ); // C14b: Quick Combat works since C14
             toggle( { dialogX + 377, dialogY + 140, 269, 29 }, state.showCoordinates );
             toggle( { dialogX + 377, dialogY + 177, 269, 29 }, state.movementReminder );
             toggle( { dialogX + 377, dialogY + 214, 269, 29 }, state.showMovementPath );
@@ -1630,7 +1633,7 @@ namespace
                 }
             };
             updateSliderButtons( 0, { dialogX + 110, dialogY + 270, 203, 41 }, state.armySpeed, -2, 6 );
-            updateSliderButtons( 1, { dialogX + 110, dialogY + 355, 203, 41 }, state.combatSpeed, -2, 5 );
+            updateSliderButtons( 1, { dialogX + 110, dialogY + 355, 203, 41 }, state.combatSpeed, -2, 6 );
             updateSliderButtons( 2, { dialogX + 110, dialogY + 441, 203, 41 }, state.enemySpeed, -2, 5 );
             const int32_t previousMusicVolume = state.musicVolume;
             const int32_t previousSoundVolume = state.soundVolume;
@@ -3002,6 +3005,137 @@ namespace Game
         showMaterialsDialog( {}, text, {}, {}, preview, {} );
     }
 
+    int32_t showSpellTargetDialog( const std::string & titleFormat, const std::vector<SpellTarget> & targets )
+    {
+        // heroes4.exe t_dialog_adv_spell_target (ADVENTURE_MAP.md §59b; ctor FUN_00506B10, body FUN_0066AEE0): layers.dialog.healing_target holds one
+        // entry's markers (portrait, name, health, ...) plus the title and the two buttons; the entries fill two columns row by row (next_column / next_line
+        // are the steps) and the buttons drop by the rows below the first. Clicking an entry selects it and puts its name in the title.
+        if ( targets.empty() )
+            return -1;
+        const std::vector<uint8_t> data = Assets::getRawResource( "layers.dialog.healing_target.h4d" );
+        std::vector<std::string> names;
+        const std::vector<engine4heroes::Sprite> markers = data.empty() ? std::vector<engine4heroes::Sprite>{} : File::getImages( "layers.dialog.healing_target.h4d", data, &names );
+        const auto marker = [&]( const char * name ) {
+            for ( size_t i = 0; i < markers.size() && i < names.size(); ++i )
+                if ( names[i] == name )
+                    return engine4heroes::Rect{ markers[i].x(), markers[i].y(), markers[i].width(), markers[i].height() };
+            return engine4heroes::Rect{};
+        };
+        const engine4heroes::Rect portraitArea = marker( "portrait" ), nameArea = marker( "name" ), healthArea = marker( "health" ), titleArea = marker( "title" );
+        const engine4heroes::Rect okArea = marker( "ok_button" ), cancelArea = marker( "cancel_button" );
+        const int32_t rowStep = marker( "next_line" ).y - portraitArea.y;
+        const int32_t columnStep = marker( "next_column" ).x - portraitArea.x;
+        if ( rowStep <= 0 || columnStep <= 0 )
+            return -1;
+
+        auto & display = engine4heroes::Display::instance();
+        auto & eventHandler = LocalEvent::Get();
+        engine4heroes::Image snapshot;
+        engine4heroes::Copy( display, snapshot );
+
+        const int32_t count = static_cast<int32_t>( targets.size() );
+        const int32_t rows = ( count + 1 ) / 2;
+        const int32_t columns = count > 1 ? 2 : 1;
+        constexpr int32_t margin = 10;
+        const int32_t contentWidth = std::max( { titleArea.x + titleArea.width, okArea.x + okArea.width, ( columns - 1 ) * columnStep + nameArea.x + nameArea.width } );
+        const int32_t contentHeight = std::max( okArea.y + okArea.height, cancelArea.y + cancelArea.height ) + ( rows - 1 ) * rowStep;
+        const int32_t dialogWidth = contentWidth + 2 * margin;
+        const int32_t dialogHeight = contentHeight + 2 * margin;
+        const int32_t dialogX = ( display.width() - dialogWidth ) / 2;
+        const int32_t dialogY = ( display.height() - dialogHeight ) / 2;
+        const int32_t originX = dialogX + margin;
+        const int32_t originY = dialogY + margin;
+
+        engine4heroes::Button cancelButton{ ImageId::LAYERS_BUTTON_CANCEL, 3, 2 };
+        engine4heroes::Button okayButton{ ImageId::LAYERS_BUTTON_OK, 3, 2 };
+        const int32_t buttonsY = originY + ( rows - 1 ) * rowStep;
+        cancelButton.setPosition( originX + cancelArea.x + ( cancelArea.width - 76 ) / 2, buttonsY + cancelArea.y );
+        okayButton.setPosition( originX + okArea.x + ( okArea.width - 76 ) / 2, buttonsY + okArea.y );
+
+        int32_t selected = 0;
+        const auto entryOrigin = [&]( const int32_t index ) { return engine4heroes::Point{ originX + ( index % 2 ) * columnStep, originY + ( index / 2 ) * rowStep }; };
+        const auto entryArea = [&]( const int32_t index ) {
+            const engine4heroes::Point at = entryOrigin( index );
+            return engine4heroes::Rect{ at.x + portraitArea.x, at.y + portraitArea.y, nameArea.x + nameArea.width - portraitArea.x, portraitArea.height };
+        };
+        const auto redraw = [&]() {
+            engine4heroes::Copy( snapshot, display );
+            drawGenericDialog( dialogX, dialogY, dialogWidth, dialogHeight, display );
+            std::string titleText = titleFormat;
+            for ( size_t at = titleText.find( "%hero_name" ); at != std::string::npos; at = titleText.find( "%hero_name", at ) )
+                titleText.replace( at, 10, targets[static_cast<size_t>( selected )].name );
+            const engine4heroes::Text title{ titleText, { engine4heroes::FontSize::ADVENTURE_MESSAGE, engine4heroes::FontColor::GRAY } };
+            title.draw( originX + titleArea.x, originY + titleArea.y + 4, titleArea.width, display );
+            for ( int32_t i = 0; i < count; ++i ) {
+                const SpellTarget & target = targets[static_cast<size_t>( i )];
+                const engine4heroes::Point at = entryOrigin( i );
+                const engine4heroes::Rect area = entryArea( i );
+                if ( i == selected && target.ring == nullptr ) {
+                    engine4heroes::Fill( display, area.x - 3, area.y - 3, area.width + 6, 2, 0xFF40B0D8u );
+                    engine4heroes::Fill( display, area.x - 3, area.y + area.height + 1, area.width + 6, 2, 0xFF40B0D8u );
+                    engine4heroes::Fill( display, area.x - 3, area.y - 3, 2, area.height + 6, 0xFF40B0D8u );
+                    engine4heroes::Fill( display, area.x + area.width + 1, area.y - 3, 2, area.height + 6, 0xFF40B0D8u );
+                }
+                if ( target.ring != nullptr ) {
+                    const engine4heroes::Sprite & ring = i == selected && target.ringHighlight != nullptr ? *target.ringHighlight : *target.ring;
+                    const int32_t ringX = at.x + portraitArea.x + ( portraitArea.width - ring.width() ) / 2;
+                    const int32_t ringY = at.y + portraitArea.y + ( portraitArea.height - ring.height() ) / 2;
+                    if ( target.portrait != nullptr && !target.portrait->empty() )
+                        engine4heroes::Blit( *target.portrait, display, ringX + target.portraitInRing.x, ringY + target.portraitInRing.y );
+                    engine4heroes::Blit( ring, display, ringX, ringY );
+                }
+                else                 if ( target.portrait != nullptr && !target.portrait->empty() )
+                    engine4heroes::Blit( *target.portrait, display, at.x + portraitArea.x + ( portraitArea.width - target.portrait->width() ) / 2,
+                                         at.y + portraitArea.y + ( portraitArea.height - target.portrait->height() ) / 2 );
+                const engine4heroes::Text name{ target.name, { engine4heroes::FontSize::ADVENTURE_MESSAGE, engine4heroes::FontColor::GRAY } };
+                name.draw( at.x + nameArea.x, at.y + nameArea.y + 2, display );
+                const engine4heroes::Text health{ target.health, { engine4heroes::FontSize::ADVENTURE_MESSAGE, engine4heroes::FontColor::GRAY } };
+                health.draw( at.x + healthArea.x, at.y + healthArea.y + 2, display );
+            }
+            cancelButton.draw( display );
+            okayButton.draw( display );
+            display.render();
+        };
+        redraw();
+        // Headless: H4_TEST_TARGET_SHOT=<png> saves the dialog and picks the first entry.
+        if ( const char * shot = std::getenv( "H4_TEST_TARGET_SHOT" ) ) {
+            engine4heroes::save( display, shot );
+            return 0;
+        }
+        bool mouseWasDown = false;
+        while ( eventHandler.HandleEvents( true, true ) ) {
+            const bool mouseDown = eventHandler.isMouseLeftButtonPressed();
+            if ( mouseDown && !mouseWasDown ) {
+                if ( eventHandler.isMouseLeftButtonPressedInArea( cancelButton.area() ) || eventHandler.isMouseLeftButtonPressedInArea( okayButton.area() ) )
+                    AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
+                for ( int32_t i = 0; i < count; ++i )
+                    if ( i != selected && eventHandler.isMouseLeftButtonPressedInArea( entryArea( i ) ) ) {
+                        selected = i;
+                        redraw();
+                    }
+            }
+            mouseWasDown = mouseDown;
+            bool hoverChanged = false;
+            for ( auto * button : { &cancelButton, &okayButton } )
+                hoverChanged |= button->setReleaseIndex( eventHandler.isMouseCursorPosInArea( button->area() ) ? 1 : 3 );
+            if ( hoverChanged )
+                redraw();
+            cancelButton.drawOnState( eventHandler.isMouseLeftButtonPressedAndHeldInArea( cancelButton.area() ) );
+            okayButton.drawOnState( eventHandler.isMouseLeftButtonPressedAndHeldInArea( okayButton.area() ) );
+            if ( eventHandler.MouseClickLeft( cancelButton.area() ) || eventHandler.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) ) {
+                engine4heroes::Copy( snapshot, display );
+                display.render();
+                return -1;
+            }
+            if ( eventHandler.MouseClickLeft( okayButton.area() ) || eventHandler.isKeyPressed( engine4heroes::Key::KEY_ENTER ) ) {
+                engine4heroes::Copy( snapshot, display );
+                display.render();
+                return selected;
+            }
+        }
+        return -1;
+    }
+
     bool confirmReturnToMainMenu( const std::function<void()> & updateBackground )
     {
         return showMessageDialog( "Are you sure you want to return to the Main Menu? Your current game will be lost.", true, false, true, updateBackground );
@@ -3034,6 +3168,12 @@ namespace Game
     {
         const ArtifactText * text = findArtifactText( artifact );
         return text != nullptr ? text->pickUpText : std::string();
+    }
+
+    std::string artifactHelpText( const std::string & artifact )
+    {
+        const ArtifactText * text = findArtifactText( artifact );
+        return text != nullptr ? text->helpText : std::string();
     }
 
     std::string artifactKeyword( const std::string & artifact )
@@ -3155,6 +3295,12 @@ namespace Game
 
     void showRightClickHelp( const std::string & text, const int32_t anchorX, const int32_t anchorY, const std::string & previewPath )
     {
+        showRightClickHelp( text, anchorX, anchorY, std::vector<HelpPicture>{}, previewPath );
+    }
+
+    void showRightClickHelp( const std::string & text, const int32_t anchorX, const int32_t anchorY, const std::vector<HelpPicture> & pictures,
+                             const std::string & previewPath )
+    {
         if ( text.empty() )
             return;
         auto & display = engine4heroes::Display::instance();
@@ -3174,20 +3320,42 @@ namespace Game
         const int32_t scrollWidth = scroll.padLeft + textWidth + scroll.padRight;
         const int32_t scrollHeight = scroll.padTop + textHeight + scroll.padBottom;
         const LayerFrame frame = getLayerFrame( ImageId::LAYERS_DIALOG_GENERIC );
+        // K3b: the pictures' row - each picture over its caption, 10 px apart and 10 px under the message (🟡 the spacing is
+        // the message dialogs' own, not traced for the right-click one).
+        const engine4heroes::FontType captionFont{ engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY };
+        int32_t rowWidth = 0, rowHeight = 0;
+        std::vector<int32_t> cellWidths;
+        for ( const HelpPicture & picture : pictures ) {
+            const int32_t captionWidth = picture.caption.empty() ? 0 : engine4heroes::Text( picture.caption, captionFont ).width();
+            const int32_t cell = std::max( picture.sprite.width(), std::min( captionWidth, 140 ) );
+            cellWidths.push_back( cell );
+            rowWidth += cell + ( rowWidth > 0 ? 10 : 0 );
+            rowHeight = std::max( rowHeight, picture.sprite.height() + ( picture.caption.empty() ? 0 : lineHeight + 2 ) );
+        }
+        const int32_t rowSpace = pictures.empty() ? 0 : rowHeight + 10;
         // No title and no button: the frame's padding around the message alone. 🟡 Whether the
         // layout's 10 px gap after the message stays when no row follows it is not traced; left out.
-        const int32_t width = frame.padLeft + scrollWidth + frame.padRight;
-        const int32_t height = frame.padTop + scrollHeight + frame.padBottom;
+        const int32_t width = frame.padLeft + std::max( scrollWidth, rowWidth ) + frame.padRight;
+        const int32_t height = frame.padTop + scrollHeight + rowSpace + frame.padBottom;
         // FUN_005595D0( 0, 0, screen, 1, 0, 0 ) on a parent at the anchor: centred across it, the
         // top at it, then kept on the screen (FUN_008CD890).
         const int32_t x = std::clamp( anchorX - width / 2, 0, std::max( 0, display.width() - width ) );
         const int32_t y = std::clamp( anchorY, 0, std::max( 0, display.height() - height ) );
         drawLayerFrame( frame, { x, y, width, height }, display );
-        const int32_t scrollX = x + frame.padLeft;
+        const int32_t scrollX = x + frame.padLeft + ( width - frame.padLeft - frame.padRight - scrollWidth ) / 2;
         const int32_t scrollY = y + frame.padTop;
         drawLayerFrame( scroll, { scrollX, scrollY, scrollWidth, scrollHeight }, display );
         for ( size_t i = 0; i < lines.size() && static_cast<int32_t>( i ) * lineHeight < textHeight; ++i )
             engine4heroes::Text{ lines[i], font }.draw( scrollX + scroll.padLeft, scrollY + scroll.padTop + static_cast<int32_t>( i ) * lineHeight, textWidth, display );
+        int32_t cellX = x + frame.padLeft + ( width - frame.padLeft - frame.padRight - rowWidth ) / 2;
+        const int32_t rowY = scrollY + scrollHeight + 10;
+        for ( size_t i = 0; i < pictures.size(); ++i ) {
+            const HelpPicture & picture = pictures[i];
+            engine4heroes::Blit( picture.sprite, display, cellX + ( cellWidths[i] - picture.sprite.width() ) / 2, rowY );
+            if ( !picture.caption.empty() )
+                engine4heroes::Text{ picture.caption, captionFont }.draw( cellX, rowY + picture.sprite.height() + 2, cellWidths[i], display );
+            cellX += cellWidths[i] + 10;
+        }
         if ( !previewPath.empty() ) {
             engine4heroes::save( display, previewPath );
             engine4heroes::Copy( snapshot, display );
@@ -3532,7 +3700,7 @@ namespace Game
         };
         const std::array<Slide, 3> slides{ { { "sound_volume", "sound_text", "sound.dialog", &soundVolume, 0, 100 },
                                              { "music_volume", "music_text", "music.dialog", &musicVolume, 0, 100 },
-                                             { "combat_animation_speed", "combat_speed_text", "combat.dialog", &combatSpeed, -2, 5 } } };
+                                             { "combat_animation_speed", "combat_speed_text", "combat.dialog", &combatSpeed, -2, 6 } } };
         std::array<Game::ScrollInput, 3> scrolls;
         const auto sliderAt = [&]( const Slide & slide ) {
             const engine4heroes::Rect r = area( slide.marker );
