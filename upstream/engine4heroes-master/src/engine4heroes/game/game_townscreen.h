@@ -339,6 +339,26 @@ namespace Game
     };
     int32_t showLevelUpDialog( const LevelUpDialog & dialog );
 
+    // K6: Charm and Diplomacy's offer (heroes4.exe FUN_00699960; SKILLS.md 16). layers.dialog.charm_or_diplomacy when only one skill
+    // offers creatures - its title "Charm" or "Diplomacy", its skill's 82 px picture, its creatures in the army-ring widget
+    // (layers.control.creature_select) - and layers.dialog.charm_and_diplomacy when both do, Diplomacy's half on the left. Diplomacy's
+    // half shows the fee by the gold icon and a Buy button, greyed while the player's gold is short; Charm's an OK button. The text is
+    // charm.charmdialog, diplomacy.charmdialog (%material the fee) or charm_and_diplomacy.charmdialog. Returns 0 when refused (the close
+    // button, Escape), 1 when the charmed creatures are taken, 2 when the fee is paid for the bribed ones.
+    struct CharmDialog
+    {
+        std::vector<std::pair<int32_t, int32_t>> bribed; // (creature id, count)
+        std::vector<std::pair<int32_t, int32_t>> charmed;
+        int32_t fee{ 0 };
+        int32_t gold{ 0 };
+        int32_t diplomacyMastery{ -1 };
+        int32_t charmMastery{ -1 };
+        std::string feeText; // "500 gold", for %material
+        std::function<engine4heroes::Sprite( int32_t skill, int32_t mastery, int32_t size )> skillIcon;
+        std::function<const engine4heroes::Sprite *( int32_t creature )> creaturePicture; // 52 px
+    };
+    int32_t showCharmDialog( const CharmDialog & dialog );
+
     // The Mana Vortex's choice (heroes4.exe t_dialog_mana_vortex, FUN_006C1BA0 / FUN_006C1D90;
     // layers.dialog.mana_vortex): `title`, `text`, the heroes who can take the charge in the garrison
     // (`upper`) and, with an army at the gate, its row (`lower`; null: one row), the spell points icon

@@ -6573,6 +6573,176 @@ namespace Game
         return chosen;
     }
 
+    int32_t showCharmDialog( const CharmDialog & dialog )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        Game::WindowLayer windowLayer( false ); // not movable (game_window_layer.h)
+        const bool both = !dialog.charmed.empty() && !dialog.bribed.empty();
+        const bool charmOnly = dialog.bribed.empty();
+        if ( dialog.charmed.empty() && dialog.bribed.empty() )
+            return 0;
+        DialogView view;
+        if ( !prepareDialog( view, "", both ? "charm_and_diplomacy" : "charm_or_diplomacy", display.width(), display.height() ) )
+            return 0;
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        // FUN_00699960 / FUN_0069A9D0 / FUN_0069B400 fill these places themselves; with one skill the other's half is left out.
+        const auto own = [&]( const std::string & name ) {
+            if ( name == "text" || name == "title" || name == "charm" || name == "diplomacy" || name == "charm_creatures" || name == "diplomacy_creatures"
+                 || name == "gold_text" )
+                return true;
+            if ( charmOnly && ( name == "gold" || name == "gold_background" || name == "buy_button" ) )
+                return true;
+            return !both && !charmOnly && name == "ok_button";
+        };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return own( view.layout.pieces[i].name ); } ),
+                               view.layout.art.end() );
+        view.layout.buttons.erase( std::remove_if( view.layout.buttons.begin(), view.layout.buttons.end(), [&]( const Button & b ) { return own( b.name ); } ),
+                                   view.layout.buttons.end() );
+        const auto buttonArea = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Button * b = view.layout.button( name );
+            if ( b == nullptr )
+                return std::nullopt;
+            return engine4heroes::Rect{ b->area.x + view.offsetX, b->area.y + view.offsetY, b->area.width, b->area.height };
+        };
+        const std::optional<engine4heroes::Rect> buy = buttonArea( "buy_button" );
+        const std::optional<engine4heroes::Rect> ok = buttonArea( "ok_button" );
+        const std::optional<engine4heroes::Rect> close = buttonArea( "close_button" );
+        const bool canPay = dialog.gold >= dialog.fee;
+
+        // The texts (FUN_0069A530): charm_and_diplomacy with both, else the one skill's - Diplomacy's %material the fee.
+        const std::string text = replaceToken( Town::stringsText( both ? "charm_and_diplomacy.charmdialog" : charmOnly ? "charm.charmdialog" : "diplomacy.charmdialog" ),
+                                               "%material", dialog.feeText );
+        const std::string title = both ? std::string() : Town::stringsText( charmOnly ? "charm_title.charmdialog" : "diplomacy_title.charmdialog" );
+        const engine4heroes::Sprite charmIcon = dialog.skillIcon && !dialog.charmed.empty() ? dialog.skillIcon( 26, std::max( dialog.charmMastery, 0 ), 82 ) : engine4heroes::Sprite();
+        const engine4heroes::Sprite diplomacyIcon
+            = dialog.skillIcon && !dialog.bribed.empty() ? dialog.skillIcon( 20, std::max( dialog.diplomacyMastery, 0 ), 82 ) : engine4heroes::Sprite();
+
+        // The creatures: the army-ring widget (FUN_0064FE00, layers.control.creature_select) at the list's place - its hero_<n>_of_<count>
+        // markers arrange up to seven rings (one row up to four, then two staggered rows), each the ring art with the creature's 52 px
+        // picture and its count on the inset, all relative to hero_1_of_1.
+        static const std::vector<Piece> ringWidget = loadPieces( "layers.control.creature_select.h4d" );
+        const Piece * single = findPiece( ringWidget, "hero_1_of_1" );
+        const Piece * ringArt = findPiece( ringWidget, "ring_released" );
+        const Piece * iconPlace = findPiece( ringWidget, "hero_icon" );
+        const Piece * inset = findPiece( ringWidget, "inset" );
+        const Piece * insetText = findPiece( ringWidget, "inset_text" );
+        const auto drawCreatures = [&]( const std::vector<std::pair<int32_t, int32_t>> & stacks, const std::optional<engine4heroes::Rect> & area ) {
+            if ( !area || single == nullptr )
+                return;
+            const int32_t count = static_cast<int32_t>( std::min<size_t>( stacks.size(), 7 ) );
+            for ( int32_t i = 0; i < count; ++i ) {
+                const Piece * slot = findPiece( ringWidget, "hero_" + std::to_string( i + 1 ) + "_of_" + std::to_string( count ) );
+                if ( slot == nullptr )
+                    continue;
+                const int32_t dx = area->x + slot->sprite.x() - single->sprite.x(), dy = area->y + slot->sprite.y() - single->sprite.y();
+                const auto & [creature, number] = stacks[static_cast<size_t>( i )];
+                const engine4heroes::Sprite * picture = dialog.creaturePicture ? dialog.creaturePicture( creature ) : nullptr;
+                if ( picture != nullptr && !picture->empty() && iconPlace != nullptr )
+                    engine4heroes::Blit( *picture, display, dx + iconPlace->sprite.x() + ( iconPlace->sprite.width() - picture->width() ) / 2,
+                                         dy + iconPlace->sprite.y() + ( iconPlace->sprite.height() - picture->height() ) / 2 );
+                if ( ringArt != nullptr )
+                    engine4heroes::Blit( ringArt->sprite, display, dx + ringArt->sprite.x(), dy + ringArt->sprite.y() );
+                if ( inset != nullptr ) {
+                    engine4heroes::Blit( inset->sprite, display, dx + inset->sprite.x(), dy + inset->sprite.y() );
+                    if ( insetText != nullptr ) {
+                        const engine4heroes::Text label{ std::to_string( number ), { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } };
+                        label.draw( dx + insetText->sprite.x() + ( insetText->sprite.width() - label.width() ) / 2,
+                                    dy + insetText->sprite.y() + ( insetText->sprite.height() - label.height() ) / 2 - 3, display );
+                    }
+                }
+            }
+        };
+        const auto blitCentred = [&display]( const engine4heroes::Sprite & sprite, const std::optional<engine4heroes::Rect> & area ) {
+            if ( area && !sprite.empty() )
+                engine4heroes::Blit( sprite, display, area->x + ( area->width - sprite.width() ) / 2, area->y + ( area->height - sprite.height() ) / 2 );
+        };
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events, std::string(), canPay ? std::string() : std::string( "buy_button" ) );
+            if ( const auto area = areaOf( "title" ); area && !title.empty() )
+                drawCentred( title, *area, engine4heroes::fontForBoxHeight( area->height ), engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "text" ) )
+                drawCentred( text, *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            if ( !dialog.charmed.empty() ) {
+                blitCentred( charmIcon, areaOf( "charm" ) );
+                drawCreatures( dialog.charmed, areaOf( "charm_creatures" ) );
+            }
+            if ( !dialog.bribed.empty() ) {
+                blitCentred( diplomacyIcon, areaOf( "diplomacy" ) );
+                drawCreatures( dialog.bribed, areaOf( "diplomacy_creatures" ) );
+                if ( const auto area = areaOf( "gold_text" ) )
+                    drawCentred( std::to_string( dialog.fee ), *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            }
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return 0;
+        // The right-click help (FUN_00699430 .. FUN_0069B310): the fee, the buttons.
+        const auto helpAt = [&]( const engine4heroes::Point & point ) -> std::pair<engine4heroes::Rect, std::string> {
+            const auto inside = [&point]( const std::optional<engine4heroes::Rect> & r ) {
+                return r && point.x >= r->x && point.y >= r->y && point.x < r->x + r->width && point.y < r->y + r->height;
+            };
+            if ( buy && inside( buy ) )
+                return { *buy, Town::stringsText( both ? "diplomacy_and_charm_help.misc" : "diplomacy_button_help.misc" ) };
+            if ( ok && inside( ok ) )
+                return { *ok, Town::stringsText( both ? "charm_but_not_diplomacy.misc" : "charm_help.misc" ) };
+            if ( close && inside( close ) )
+                return { *close, Town::stringsText( "close_help.misc" ) };
+            for ( const char * place : { "gold_background", "gold" } )
+                if ( const auto area = areaOf( place ); !charmOnly && inside( area ) )
+                    return { *area, replaceToken( Town::stringsText( "diplomacy_help.misc" ), "%material", dialog.feeText ) };
+            return {};
+        };
+        int32_t answer = 0;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) )
+                break;
+            if ( close && clickSound( events, *close ) )
+                break;
+            if ( ok && clickSound( events, *ok ) ) {
+                answer = 1;
+                break;
+            }
+            if ( buy && canPay && clickSound( events, *buy ) ) {
+                answer = 2;
+                break;
+            }
+            if ( events.isMouseRightButtonPressed() ) {
+                const auto [area, help] = helpAt( events.getMouseCursorPos() );
+                if ( !help.empty() ) {
+                    showRightClickHelp( help, area.x + area.width / 2, area.y + area.height );
+                    redraw();
+                }
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const auto & area : { buy, ok, close } )
+                if ( area && events.isMouseCursorPosInArea( *area ) )
+                    hover = *area;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return answer;
+    }
+
     bool showManaVortexDialog( const std::string & title, const std::string & text, const TownArmy & upper, const TownArmy * lower,
                                const std::function<const engine4heroes::Sprite *( int32_t heroIndex )> & portrait,
                                const std::function<int32_t( const TownArmySlot & )> & gainOf, int32_t & row, int32_t & slot )

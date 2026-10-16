@@ -25,6 +25,7 @@
     <ClCompile Include="src\engine4heroes\audio\audio_manager.cpp" />
     <ClCompile Include="src\engine4heroes\game\engine4heroes.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_assets.cpp" />
+    <ClCompile Include="src\engine4heroes\game\game_charm.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_adventuremap.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_hotkeys.cpp" />
     <ClCompile Include="src\engine4heroes\game\h4c_map_data.cpp" />
@@ -87,6 +88,7 @@
     <ClInclude Include="src\engine\zzlib.h" />
     <ClInclude Include="src\engine4heroes\audio\audio_manager.h" />
     <ClInclude Include="src\engine4heroes\game\game_assets.h" />
+    <ClInclude Include="src\engine4heroes\game\game_charm.h" />
     <ClInclude Include="src\engine4heroes\game\game_adventuremap.h" />
     <ClInclude Include="src\engine4heroes\game\game_hotkeys.h" />
     <ClInclude Include="src\engine4heroes\game\h4c_map_data.h" />

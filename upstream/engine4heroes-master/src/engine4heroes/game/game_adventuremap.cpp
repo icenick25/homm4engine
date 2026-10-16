@@ -27,6 +27,7 @@
 #include "configuration.h"
 #include "cursor.h"
 #include "game_assets.h"
+#include "game_charm.h"
 #include "combat_effects.h"
 #include "game_combat.h"
 #include "game_mainmenu.h"
@@ -9046,6 +9047,136 @@ namespace Game
                     side.slots[slot] = combatCreature( creature, count );
             }
         };
+        // K6 (SKILLS.md 16): before the fight the played army's Charm and Diplomacy may win some of the enemy's creatures over
+        // (heroes4.exe FUN_00521780, called by the army-meets-army handler FUN_00522560 before the battle): the offer, the
+        // dialog, the creatures taken from the enemy into the army. A heroless enemy left with no creatures leaves the map
+        // and there is no battle.
+        // Returns true when a heroless enemy has no creatures left (then there is no battle). Both the battle and the H4_COMBAT_SHOT test call it.
+        const auto charmAndDiplomacy = [&]( const EnemyArmy & enemy, const H4Map::ArmyStack * defender, Game::CombatSetup & battle ) -> bool {
+            bool allJoined = false;
+            if ( H4Map::ArmyStack * record = enemy.army ? &map.armies[*enemy.army] : const_cast<H4Map::ArmyStack *>( defender );
+                 record != nullptr && heroPlayer < kingdom.materials.size() ) {
+                const auto memberOf = []( const Game::CombatArmy::Stack & stack, const int32_t alignment ) {
+                    Game::Charm::Member member;
+                    member.hero = stack.hero;
+                    member.creature = stack.creature;
+                    member.count = stack.count;
+                    member.level = std::max( stack.level, 1 );
+                    member.charm = stack.charm;
+                    member.diplomacy = stack.diplomacy;
+                    member.alive = stack.wounds < 90 + 10 * member.level; // a hero's hit points: 100, +10 % a level
+                    member.alignment = alignment;
+                    return member;
+                };
+                // A hero's alignment is its base class's (as the temples take it).
+                const auto heroAlignment = [&]( const int32_t heroIndex ) {
+                    return heroIndex >= 0 && static_cast<size_t>( heroIndex ) < map.heroes.size()
+                               ? std::min<int32_t>( map.heroes[static_cast<size_t>( heroIndex )].mainClass / 2, 5 )
+                               : -1;
+                };
+                std::vector<Game::Charm::Member> attackers, defenders;
+                for ( size_t i = 0; i < 7; ++i ) {
+                    const Game::CombatArmy::Stack & own = battle.attacker.slots[i];
+                    if ( !own.empty() )
+                        attackers.push_back( memberOf( own, own.hero ? heroAlignment( slotHero( army[i] ) ) : -1 ) );
+                    const Game::CombatArmy::Stack & other = battle.defender.slots[i];
+                    if ( !other.empty() )
+                        defenders.push_back( memberOf( other, other.hero && enemy.hero ? heroAlignment( static_cast<int32_t>( *enemy.hero ) ) : -1 ) );
+                }
+                // H4_TEST_CHARM=<charm>,<diplomacy>,<level> (tests only, masteries 0-4 or -1): the played army's first hero has those.
+                if ( const char * spec = std::getenv( "H4_TEST_CHARM" ) )
+                    for ( Game::Charm::Member & member : attackers )
+                        if ( member.hero ) {
+                            std::sscanf( spec, "%d,%d,%d", &member.charm, &member.diplomacy, &member.level );
+                            break;
+                        }
+                const Game::Charm::Offer offer = Game::Charm::offer( attackers, defenders );
+                if ( !offer.empty() ) {
+                    int32_t & gold = kingdom.materials[heroPlayer][H4Map::MATERIAL_GOLD];
+                    std::cout << "Charm / Diplomacy: worth " << Game::Charm::worth( attackers ) << " against " << Game::Charm::worth( defenders ) << "; charmed";
+                    for ( const auto & [creature, count] : offer.charmed )
+                        std::cout << " " << count << "x#" << creature;
+                    std::cout << "; bribed";
+                    for ( const auto & [creature, count] : offer.bribed )
+                        std::cout << " " << count << "x#" << creature;
+                    std::cout << " for " << offer.fee << " gold" << std::endl;
+                    // H4_CHARM_ANSWER=<0 refuse, 1 charm, 2 pay> answers without the dialog (tests); H4_CHARM_SHOT=<image> saves the dialog.
+                    int32_t answer = 0;
+                    if ( const char * given = std::getenv( "H4_CHARM_ANSWER" ) )
+                        answer = std::atoi( given );
+                    else {
+                        Game::CharmDialog dialog;
+                        dialog.charmed = offer.charmed;
+                        dialog.bribed = offer.bribed;
+                        dialog.fee = offer.fee;
+                        dialog.gold = gold;
+                        dialog.charmMastery = offer.charmMastery;
+                        dialog.diplomacyMastery = offer.diplomacyMastery;
+                        dialog.feeText = materialAmountText( H4Map::MATERIAL_GOLD, offer.fee );
+                        dialog.skillIcon = []( const int32_t skill, const int32_t mastery, const int32_t size ) { return skillIconSprite( skill, mastery, size ); };
+                        dialog.creaturePicture = [&]( const int32_t creature ) { return creatureIcon( creature ); };
+                        if ( const char * shot = std::getenv( "H4_CHARM_SHOT" ) )
+                            Game::setObjectDialogPreview( shot );
+                        answer = Game::showCharmDialog( dialog );
+                    }
+                    Game::Charm::Stacks joining;
+                    if ( answer == 1 )
+                        joining = offer.charmed;
+                    else if ( answer == 2 && gold >= offer.fee ) {
+                        joining = offer.bribed;
+                        gold -= offer.fee;
+                    }
+                    // Into the army as FUN_006410D0 adds: a creature's first stack, else the first empty slot. 🟡 What finds no room
+                    // stays with the enemy (heroes4.exe's full-army dialog, FUN_006B5DC0, is not built).
+                    Game::Charm::Stacks joined;
+                    for ( const auto & [creature, count] : joining ) {
+                        ArmySlotInfo * slot = nullptr;
+                        for ( ArmySlotInfo & member : army )
+                            if ( slot == nullptr && !member.hero && member.creature == creature && member.count > 0 )
+                                slot = &member;
+                        for ( ArmySlotInfo & member : army )
+                            if ( slot == nullptr && member.empty() ) {
+                                member = ArmySlotInfo{};
+                                member.creature = creature;
+                                slot = &member;
+                            }
+                        if ( slot == nullptr )
+                            continue;
+                        slot->count += count;
+                        joined.emplace_back( creature, count );
+                    }
+                    if ( !joined.empty() ) {
+                        // Out of the enemy (FUN_00522470): from its stacks of that creature in slot order.
+                        Game::Charm::Stacks rest( record->creatures.begin(), record->creatures.end() );
+                        Game::Charm::remove( rest, joined );
+                        const bool slotted = record->slots.size() == rest.size();
+                        std::vector<std::pair<uint16_t, uint16_t>> creatures;
+                        std::vector<uint8_t> slots;
+                        for ( size_t i = 0; i < rest.size(); ++i )
+                            if ( rest[i].second > 0 ) {
+                                creatures.emplace_back( static_cast<uint16_t>( rest[i].first ), static_cast<uint16_t>( rest[i].second ) );
+                                if ( slotted )
+                                    slots.push_back( record->slots[i] );
+                            }
+                        record->creatures = std::move( creatures );
+                        record->slots = std::move( slots );
+                        std::cout << "Charm / Diplomacy: " << ( answer == 1 ? "charmed" : "bribed" ) << " creatures joined; the enemy keeps " << record->creatures.size()
+                                  << " stacks" << std::endl;
+                        battle.attacker = playedCombatArmy();
+                        battle.defender.creatures.clear();
+                        battle.defender.slots = {};
+                        for ( const auto & [creature, count] : record->creatures )
+                            battle.defender.creatures.emplace_back( creature, count );
+                        mapCombatArmy( battle.defender, record, enemy.hero ? static_cast<int32_t>( *enemy.hero ) : -1 );
+                        if ( record->creatures.empty() && !enemy.hero ) {
+                            record->level = -1;
+                            allJoined = true;
+                        }
+                    }
+                }
+            }
+            return allJoined;
+        };
         const auto guardBattle = [&]( const std::string & name, const std::vector<std::pair<int32_t, int32_t>> & guards ) {
             Game::CombatSetup battle;
             battle.attacker = playedCombatArmy();
@@ -16097,8 +16228,11 @@ namespace Game
                         battle.row = heroRow;
                         battle.col = heroCol;
                         Game::CombatReport report;
-                        Game::showCombatScreen( battle, &report );
-                        clearBattleBonuses();
+                        // K6: Charm and Diplomacy first, as in the game's own battle below.
+                        if ( !charmAndDiplomacy( *armyToFight, armyToFight->army ? &map.armies[*armyToFight->army] : nullptr, battle ) ) {
+                            Game::showCombatScreen( battle, &report );
+                            clearBattleBonuses();
+                        }
                         // C12b headless: H4_COMBAT_END makes the battle's result apply, and the map's state is reported.
                         bool handOver = false;
                         H4Map::ArmyStack * fought = armyToFight->army ? &map.armies[*armyToFight->army] : nullptr;
@@ -18822,9 +18956,13 @@ namespace Game
                         battle.row = enemyTile.row;
                         battle.col = enemyTile.col;
                     }
+                    // K6: Charm and Diplomacy before the fight (charmAndDiplomacy, SKILLS.md 16).
+                    const bool allJoined = charmAndDiplomacy( enemy, defender, battle );
                     Game::CombatReport report;
-                    Game::showCombatScreen( battle, &report );
-                    clearBattleBonuses();
+                    if ( !allJoined ) {
+                        Game::showCombatScreen( battle, &report );
+                        clearBattleBonuses();
+                    }
                     // C12b: the battle's result on the map (the survivors, the experience, the loser leaving).
                     {
                         bool handOver = false;
