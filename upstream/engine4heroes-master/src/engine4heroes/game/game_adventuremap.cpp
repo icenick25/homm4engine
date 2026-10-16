@@ -28,6 +28,7 @@
 #include "cursor.h"
 #include "game_assets.h"
 #include "game_charm.h"
+#include "game_enemy_runs.h"
 #include "combat_effects.h"
 #include "game_combat.h"
 #include "game_mainmenu.h"
@@ -2012,6 +2013,17 @@ namespace
         std::map<std::string, int64_t> scriptVariables;
         // A3: the armies under Mire (0 a hero, map.heroes index; 1 an army, map.armies index) until the new day.
         std::set<std::pair<int32_t, size_t>> mired;
+        // K5 (SKILLS.md 12): the town each hero belongs to (t_hero +0x6C0; a map.objects index) and its order there (+0x6BC), by
+        // map.heroes index. A town's governor is worked out from them (townGovernor). ❓ Not saved yet.
+        struct Governing
+        {
+            size_t town{ 0 };
+            int32_t order{ 0 };
+        };
+        std::map<size_t, Governing> governing;
+        // The heroes in an open town screen's rows (map.heroes indices): they are in play though the rows are written back only
+        // when the screen closes (a hero moved from the garrison to the gate is in neither until then). Empty with no screen open.
+        std::set<size_t> townScreenHeroes;
         // What the setup screen chose, for the Scenario Information window: the player difficulty
         // (game +0x64C, 0 easy .. 4 impossible) and each colour's team (player +0x2B8; -1 for a colour
         // not in the game, one team per colour without a setup).
@@ -2090,6 +2102,7 @@ namespace
             int32_t formation{ 0 };
             bool sortPotions{ false };
             int32_t dreamTeacherVisits{ 0 }; // +0x7A0: the next Dream Teacher gives (visits + 1) x 500
+            int32_t summoningPoints{ 0 }; // +0x79C: K7, Summoning's experience points not yet spent on creatures
             // The courses taken at a university (map.objects index, skill): "already taken a course
             // in %skill_name here" (heroes4.exe keeps it per hero).
             std::set<std::pair<size_t, int32_t>> studied;
@@ -3151,6 +3164,18 @@ namespace
             learnClassSkills( hero, skills, spells, seed );
             keepSpells();
         }
+        else {
+            // The map's hero record reader (around 0x0072F790 .. 0x0072F8FC): the editor's skills are read into a list in id order, the mask
+            // into +0x780, then the skills are cleared and each is learned again through FUN_00730A30(pair, 0, 0) - so the skills give their
+            // spells after the mask, e.g. Nature Magic (8) then Demonology (28) give the demon summons (SKILLS.md 8c).
+            std::vector<std::pair<int32_t, int32_t>> ordered = skills;
+            std::sort( ordered.begin(), ordered.end() );
+            std::vector<std::pair<int32_t, int32_t>> relearned;
+            int32_t unchangedClass = hero.heroClass;
+            for ( const auto & [skill, mastery] : ordered )
+                learnSkill( relearned, spells, unchangedClass, skill, mastery, seed, false );
+            keepSpells();
+        }
         int32_t level = 1;
         for ( const auto & skill : skills )
             level += skill.second + 1;
@@ -3234,6 +3259,33 @@ namespace
         if ( skills.size() > limit )
             skills.resize( limit );
         return skills;
+    }
+
+    // The army dialog's 5 x 4 skill grid (FUN_00531470 makes the cells row by row at skill_1..4 / skill_row_2..5; FUN_00535C20 fills
+    // them): a row per skill tree, the trees in the order their first skill comes going through the ids (so by primary id), the primary
+    // on the left and the tree's secondaries after it by id; at most 5 trees and 4 skills a tree. Each skill with its cell (row x 4 + column).
+    std::vector<std::pair<size_t, std::pair<int32_t, int32_t>>> skillGridCells( std::vector<std::pair<int32_t, int32_t>> skills )
+    {
+        std::sort( skills.begin(), skills.end() );
+        std::array<int32_t, 9> rowOfTree;
+        rowOfTree.fill( -1 );
+        std::array<size_t, 5> used{};
+        int32_t rows = 0;
+        std::vector<std::pair<size_t, std::pair<int32_t, int32_t>>> cells;
+        for ( const auto & skill : skills ) {
+            const int32_t tree = primarySkillOf( skill.first );
+            if ( tree < 0 || tree >= 9 )
+                continue;
+            if ( rowOfTree[static_cast<size_t>( tree )] < 0 ) {
+                if ( rows == 5 )
+                    continue;
+                rowOfTree[static_cast<size_t>( tree )] = rows++;
+            }
+            const size_t row = static_cast<size_t>( rowOfTree[static_cast<size_t>( tree )] );
+            if ( used[row] < 4 )
+                cells.push_back( { row * 4 + used[row]++, skill } );
+        }
+        return cells;
     }
 
     // A creature type's abilities, in the order the original keeps them (creature record +0xC0).
@@ -4065,6 +4117,151 @@ namespace Game
         return income;
     }
 
+    // K5 (SKILLS.md 12): Nobility's bonus to a town's growth (FUN_00732140 for skill 3: the table at 0x00989248 by mastery, 10 .. 50 %).
+    // 🟡 Not the artifacts' (FUN_007254D0).
+    int32_t nobilityPercent( const int32_t mastery )
+    {
+        static constexpr std::array<int32_t, 5> percent{ 10, 20, 30, 40, 50 };
+        return mastery >= 0 && mastery < 5 ? percent[static_cast<size_t>( mastery )] : 0;
+    }
+
+    // A map hero's state as the kingdom keeps it - the played army's (heroes[player]) for the hero the screen plays, else parked - or
+    // null before it has one (as mapHeroProduction finds it).
+    const Kingdom::HeroState * mapHeroState( const H4Map::MapData & map, const Kingdom & kingdom, const size_t index )
+    {
+        if ( index >= map.heroes.size() )
+            return nullptr;
+        const size_t player = map.heroes[index].player;
+        if ( index == kingdom.activeHero && !kingdom.activeArmy && player < kingdom.heroes.size() && kingdom.heroes[player].started )
+            return &kingdom.heroes[player];
+        return index < kingdom.parked.size() ? &kingdom.parked[index] : nullptr;
+    }
+
+    // A map hero's mastery of a skill (-1: none): what it has learned, else what it starts with.
+    int32_t mapHeroSkillMastery( const H4Map::MapData & map, const Kingdom & kingdom, const size_t index, const int32_t skill )
+    {
+        if ( index >= map.heroes.size() )
+            return -1;
+        const Kingdom::HeroState * state = mapHeroState( map, kingdom, index );
+        if ( state != nullptr && state->skillsSet )
+            return state->skillMastery( skill );
+        for ( const auto & [id, mastery] : startingSkills( map.heroes[index] ) )
+            if ( id == skill )
+                return mastery;
+        return -1;
+    }
+
+    // A town's governor (FUN_00416260): of the heroes that belong to it (wherever they are) and are alive and in play, the one with the
+    // highest Nobility bonus, ties to the higher order. A hero without Nobility can be one (bonus 0).
+    std::optional<size_t> townGovernor( const H4Map::MapData & map, const Kingdom & kingdom, const size_t town )
+    {
+        std::optional<size_t> best;
+        int32_t bestPercent = 0;
+        int32_t bestOrder = std::numeric_limits<int32_t>::min();
+        for ( const auto & [hero, governing] : kingdom.governing ) {
+            // The hero the screen plays is in play wherever it is (its own slot in the played army names no hero, and its map record
+            // may still be the hidden one of the garrison it came out of).
+            if ( governing.town != town || hero >= map.heroes.size() )
+                continue;
+            const bool played = hero == kingdom.activeHero && !kingdom.activeArmy && map.heroes[hero].player < kingdom.heroes.size()
+                                && kingdom.heroes[map.heroes[hero].player].started;
+            if ( !played && kingdom.townScreenHeroes.count( hero ) == 0 && !heroInPlay( map, kingdom, hero ) )
+                continue;
+            const Kingdom::HeroState * state = mapHeroState( map, kingdom, hero );
+            if ( state != nullptr && state->dead )
+                continue;
+            const int32_t percent = nobilityPercent( mapHeroSkillMastery( map, kingdom, hero, 3 ) );
+            if ( percent > bestPercent || ( percent == bestPercent && governing.order > bestOrder ) ) {
+                best = hero;
+                bestPercent = percent;
+                bestOrder = governing.order;
+            }
+        }
+        return best;
+    }
+
+    // A hero joins a town (FUN_00732EE0 / the move in FUN_00732D70): chosen in Choose Governor it goes first among equals (the town's
+    // highest order + 1, FUN_00732F40 / FUN_004164F0), joining by itself last (the lowest - 1, FUN_00416550).
+    void joinTown( Kingdom & kingdom, const size_t hero, const size_t town, const bool chosen )
+    {
+        int32_t order = 0;
+        for ( const auto & [other, governing] : kingdom.governing )
+            if ( other != hero && governing.town == town )
+                order = chosen ? std::max( order, governing.order ) : std::min( order, governing.order );
+        kingdom.governing[hero] = { town, chosen ? order + 1 : order - 1 };
+    }
+
+    // A hero of the town's owner in its garrison or at its gate joins it by itself (FUN_00732D70, from FUN_006420B0): when it belongs
+    // to no town yet; not when it belongs here already, governs its own town, or this town's governor has as much Nobility or more.
+    // 🟡 Not here: the computer's postings (t_hero +0x6C4 .. +0x6D0), which keep a hero where it is.
+    void joinTownByItself( const H4Map::MapData & map, Kingdom & kingdom, const size_t hero, const size_t town )
+    {
+        if ( hero >= map.heroes.size() || town >= map.objects.size() || map.heroes[hero].player != map.objects[town].owner )
+            return;
+        const auto current = kingdom.governing.find( hero );
+        if ( current != kingdom.governing.end() ) {
+            if ( current->second.town == town || townGovernor( map, kingdom, current->second.town ) == hero )
+                return;
+            const std::optional<size_t> governor = townGovernor( map, kingdom, town );
+            if ( governor
+                 && nobilityPercent( mapHeroSkillMastery( map, kingdom, hero, 3 ) ) <= nobilityPercent( mapHeroSkillMastery( map, kingdom, *governor, 3 ) ) )
+                return;
+        }
+        joinTown( kingdom, hero, town, false );
+    }
+
+    // A town taken by another player (FUN_004187F0): its heroes leave it (FUN_00732D20), then those of its garrison join it.
+    void townChangedOwner( const H4Map::MapData & map, Kingdom & kingdom, const size_t town )
+    {
+        for ( auto it = kingdom.governing.begin(); it != kingdom.governing.end(); )
+            it = it->second.town == town ? kingdom.governing.erase( it ) : std::next( it );
+        if ( town < map.objects.size() )
+            for ( const auto & [creature, count] : map.objects[town].townGarrison )
+                if ( creature == H4Map::PlacedObject::TOWN_GARRISON_HERO && count >= 0 )
+                    joinTownByItself( map, kingdom, static_cast<size_t>( count ), town );
+    }
+
+    // A hero's name and pronouns in a text (FUN_00738FD0's tokens), with `tokens` besides.
+    std::string heroText( std::string text, const H4Map::Hero & hero, const uint32_t gameSeed, std::vector<std::pair<std::string, std::string>> tokens = {} )
+    {
+        const bool female = hero.gender == 0; // H4HeroGender: 0 female, 1 male
+        const std::string name = heroDisplayName( hero, gameSeed );
+        for ( const auto & pair : std::vector<std::pair<std::string, std::string>>{ { "%hero_name", name }, { "%Hero_name", name },
+                                                                                   { "%himself", female ? "herself" : "himself" }, { "%him", female ? "her" : "him" },
+                                                                                   { "%His", female ? "Her" : "His" }, { "%his", female ? "her" : "his" },
+                                                                                   { "%He", female ? "She" : "He" }, { "%he", female ? "she" : "he" } } )
+            tokens.push_back( pair );
+        for ( const auto & [token, value] : tokens )
+            for ( size_t at = text.find( token ); at != std::string::npos; at = text.find( token, at + value.size() ) )
+                text.replace( at, token.size(), value );
+        return text;
+    }
+
+    // A town's name (its own from the map, else its faction's town name), as messages show it.
+    std::string townNameOf( const H4Map::MapData & map, const size_t town )
+    {
+        if ( town >= map.objects.size() )
+            return "the town";
+        const H4Map::PlacedObject & object = map.objects[town];
+        return !object.townName.empty() ? object.townName : std::string( "the town" );
+    }
+
+    // The hero's Nobility help adds where it leads (FUN_00535C20): nobility_string_no_town / _ruling / _overruled.
+    std::string nobilityStatus( const H4Map::MapData & map, const Kingdom & kingdom, const size_t hero )
+    {
+        if ( hero >= map.heroes.size() )
+            return {};
+        const auto current = kingdom.governing.find( hero );
+        if ( current == kingdom.governing.end() )
+            return heroText( Game::Town::stringsText( "nobility_string_no_town.misc" ), map.heroes[hero], map.gameSeed );
+        const std::string town = townNameOf( map, current->second.town );
+        const std::optional<size_t> governor = townGovernor( map, kingdom, current->second.town );
+        if ( !governor || *governor == hero )
+            return heroText( Game::Town::stringsText( "nobility_string_ruling.misc" ), map.heroes[hero], map.gameSeed, { { "%town_name", town } } );
+        return heroText( Game::Town::stringsText( "nobility_string_overruled.misc" ), map.heroes[hero], map.gameSeed,
+                         { { "%town_name", town }, { "%other_hero", heroDisplayName( map.heroes[*governor], map.gameSeed ) } } );
+    }
+
     // K1 (SKILLS.md 8), FUN_0072BCA0: a hero whose experience has reached a level above its own goes up one level at a time. Each level offers
     // the skills of levelUpChoices; the player's hero picks one in the level-up dialog (FUN_0084E780), any other takes automaticSkillChoice;
     // the skill is learned (FUN_00730A30) - the player's hero then takes the combined class its skills fit better (FUN_0072B670) - and its
@@ -4250,6 +4447,149 @@ namespace Game
         }
     }
 
+    // Fills an army's slots from its map record once: a hero's army (the hero at `hero`, its record the one with a hero on its tile) or an
+    // army without a hero (`record`). The escort keeps its slots, the hero is in its own; without a record the hero is alone in slot 0.
+    void fillArmyFromRecord( const H4Map::MapData & map, Kingdom::HeroState & state, const H4Map::Hero * hero, const H4Map::ArmyStack * record )
+    {
+        if ( state.armyFilled )
+            return;
+        state.armyFilled = true;
+        state.army = {};
+        // K3d: the day the army had without its members, and what its land pool holds of it.
+        const int32_t dayBefore = state.dailyLand();
+        const int32_t poolBefore = state.aboard() ? state.restMovement : state.movement;
+        if ( hero != nullptr )
+            for ( const H4Map::ArmyStack & stack : map.armies )
+                if ( stack.hasHero && stack.level == hero->level && stack.row == hero->row && stack.col == hero->col )
+                    record = &stack;
+        // An army without a hero has no hero slot.
+        if ( hero != nullptr ) {
+            const int32_t heroSlot = record != nullptr && record->heroSlot >= 0 && record->heroSlot < 7 ? record->heroSlot : 0;
+            state.army[static_cast<size_t>( heroSlot )].hero = true;
+            state.army[static_cast<size_t>( heroSlot )].heroIndex = static_cast<int32_t>( hero - map.heroes.data() );
+        }
+        if ( record != nullptr ) {
+            for ( size_t i = 0; i < record->creatures.size(); ++i ) {
+                size_t slot = i < record->slots.size() ? record->slots[i] : 7;
+                if ( slot >= 7 || !state.army[slot].empty() ) // no place of its own: the first free one
+                    for ( slot = 0; slot < 7 && !state.army[slot].empty(); ++slot ) {
+                    }
+                if ( slot < 7 && record->creatures[i].second > 0 )
+                    state.army[slot] = { false, record->creatures[i].first, record->creatures[i].second };
+            }
+        }
+        // K3d: each member has that share of its own day (a whole one for an army not played yet).
+        const float share = poolBefore < 0 || dayBefore <= 0 ? 1.0f : std::clamp( static_cast<float>( poolBefore ) / static_cast<float>( dayBefore ), 0.0f, 1.0f );
+        for ( Kingdom::HeroState::ArmySlot & slot : state.army )
+            slot.landShare = share;
+        state.refreshLand();
+    }
+
+    // K7, Summoning (FUN_0072D870, SKILLS.md 13): the hero's new day (FUN_0072DA20) gets the creature array the hero is in - its army's
+    // or a garrison's (FUN_00640220) - and the hero banks 10 / 20 / 30 / 40 / 50 experience points by mastery (0x00989218 + 10 for each
+    // of its artifacts' Summoning, 🟡 not in) at t_hero +0x79C. It then draws one creature of its mastery's group (mastery / 2, the lists
+    // at 0x00A6E330: leprechaun, sprite, wolf / elf, satyr, white tiger / the four elementals) that the array has room for (a stack of it
+    // or an empty slot, FUN_0063FC50; a hero's slot never), falling back to the lower groups, and buys as many as the bank pays for at the
+    // creature's experience value (+0x74), the rest staying banked; with no room nothing is drawn and the points keep banking. The
+    // creatures join a stack of theirs, else the first empty slot (FUN_0063FAA0). No message.
+    void summonDaily( H4Map::MapData & map, Kingdom & kingdom, const size_t index )
+    {
+        const H4Map::Hero & hero = map.heroes[index];
+        if ( hero.player >= kingdom.heroes.size() || !heroInPlay( map, kingdom, index ) )
+            return;
+        const bool active = index == kingdom.activeHero && !kingdom.activeArmy && kingdom.heroes[hero.player].started;
+        if ( !active && kingdom.parked.size() < map.heroes.size() )
+            kingdom.parked.resize( map.heroes.size() );
+        Kingdom::HeroState & state = active ? kingdom.heroes[hero.player] : kingdom.parked[index];
+        if ( state.dead )
+            return;
+        const int32_t mastery = masteryOf( state.started && state.skillsSet ? state.skills : startingSkills( hero ), 35 );
+        if ( mastery < 0 || mastery > 4 )
+            return;
+        state.summoningPoints += 10 * ( mastery + 1 );
+        // The creature array the hero is in: the army it leads, the army it rides in, or a town's garrison.
+        Kingdom::HeroState * army = nullptr;
+        std::array<std::pair<int32_t, int32_t>, 7> * garrison = nullptr;
+        const auto rides = [index]( const Kingdom::HeroState & other ) {
+            return other.armyFilled && std::any_of( other.army.begin(), other.army.end(), [index]( const Kingdom::HeroState::ArmySlot & slot ) {
+                       return slot.hero && slot.heroIndex == static_cast<int32_t>( index );
+                   } );
+        };
+        if ( active || hero.level >= 0 ) {
+            fillArmyFromRecord( map, state, &hero, nullptr );
+            army = &state;
+        }
+        for ( size_t player = 0; army == nullptr && player < kingdom.heroes.size(); ++player )
+            if ( kingdom.heroes[player].started && rides( kingdom.heroes[player] ) )
+                army = &kingdom.heroes[player];
+        for ( size_t leader = 0; army == nullptr && leader < kingdom.parked.size() && leader < map.heroes.size(); ++leader )
+            if ( map.heroes[leader].level >= 0 && !( leader == kingdom.activeHero && !kingdom.activeArmy ) && rides( kingdom.parked[leader] ) )
+                army = &kingdom.parked[leader];
+        for ( auto & [armyIndex, other] : kingdom.parkedArmies )
+            if ( army == nullptr && armyIndex < map.armies.size() && map.armies[armyIndex].level >= 0 && rides( other ) )
+                army = &other;
+        for ( H4Map::PlacedObject & object : map.objects )
+            if ( army == nullptr && garrison == nullptr && object.level >= 0 && object.townReady )
+                for ( const auto & [creature, count] : object.townGarrison )
+                    if ( creature == H4Map::PlacedObject::TOWN_GARRISON_HERO && count == static_cast<int32_t>( index ) )
+                        garrison = &object.townGarrison;
+        if ( army == nullptr && garrison == nullptr )
+            return;
+        const auto garrisonFree = []( const std::pair<int32_t, int32_t> & slot ) {
+            return slot.first != H4Map::PlacedObject::TOWN_GARRISON_HERO && ( slot.first < 0 || slot.second <= 0 );
+        };
+        const auto room = [&]( const int32_t creature ) {
+            if ( army != nullptr )
+                return std::any_of( army->army.begin(), army->army.end(), [creature]( const Kingdom::HeroState::ArmySlot & slot ) {
+                    return slot.empty() || ( !slot.hero && slot.creature == creature );
+                } );
+            return std::any_of( garrison->begin(), garrison->end(),
+                                [&]( const std::pair<int32_t, int32_t> & slot ) { return garrisonFree( slot ) || slot.first == creature; } );
+        };
+        static const std::array<std::vector<int32_t>, 3> groups{ { { 34, 55, 64 }, { 20, 51, 63 }, { 0, 18, 22, 62 } } };
+        int32_t creature = -1;
+        for ( int32_t group = mastery / 2; group >= 0 && creature < 0; --group ) {
+            std::vector<int32_t> fits;
+            for ( const int32_t candidate : groups[static_cast<size_t>( group )] )
+                if ( room( candidate ) )
+                    fits.push_back( candidate );
+            if ( !fits.empty() )
+                creature = fits[skillDraw( skillSeedOf( map, kingdom ), static_cast<uint32_t>( fits.size() ) )];
+        }
+        const Game::Town::CreatureInfo * info = creature >= 0 ? Game::Town::creatureInfoById( creature ) : nullptr;
+        if ( info == nullptr || info->experience <= 0 )
+            return;
+        const int32_t count = state.summoningPoints / info->experience;
+        if ( count <= 0 )
+            return;
+        state.summoningPoints -= count * info->experience;
+        if ( army != nullptr ) {
+            auto slot = std::find_if( army->army.begin(), army->army.end(), [creature]( const Kingdom::HeroState::ArmySlot & s ) {
+                return !s.hero && s.count > 0 && s.creature == creature;
+            } );
+            if ( slot != army->army.end() )
+                slot->count += count;
+            else {
+                slot = std::find_if( army->army.begin(), army->army.end(), []( const Kingdom::HeroState::ArmySlot & s ) { return s.empty(); } );
+                *slot = {};
+                slot->creature = creature;
+                slot->count = count;
+                // A new member: the army's day is its slowest member's, and the new day has just begun.
+                if ( !army->aboard() )
+                    army->movement = army->dailyLand();
+            }
+        }
+        else {
+            auto slot = std::find_if( garrison->begin(), garrison->end(), [creature]( const std::pair<int32_t, int32_t> & s ) { return s.second > 0 && s.first == creature; } );
+            if ( slot != garrison->end() )
+                slot->second += count;
+            else
+                *std::find_if( garrison->begin(), garrison->end(), garrisonFree ) = { creature, count };
+        }
+        std::cout << "Summoning: " << heroDisplayName( hero, map.gameSeed ) << " summons " << count << " " << ( count == 1 ? info->name : info->plural ) << " ("
+                  << state.summoningPoints << " points left)" << std::endl;
+    }
+
     // Returns true when an army left a Sanctuary (the screen has to show it again).
     bool startNewDay( H4Map::MapData & map, Kingdom & kingdom, const std::optional<std::array<int32_t, 3>> & played = std::nullopt )
     {
@@ -4293,6 +4633,7 @@ namespace Game
             const std::array<int32_t, H4Map::MATERIAL_COUNT> produced = mapHeroProduction( map, kingdom, index, kingdom.day );
             for ( size_t m = 0; m < produced.size(); ++m )
                 kingdom.materials[owner][m] += produced[m];
+            summonDaily( map, kingdom, index ); // K7: then the creatures Summoning brings, into the array the hero is in
         }
         // Caravans on the road come a day closer; the screen settles those that have arrived (daysLeft 0)
         // once the day has begun (settleCaravans: it needs the towns' gates).
@@ -4641,6 +4982,23 @@ namespace Game
         }
     }
 
+    // K5's leaving test (H4_TEST_GOVERNOR_LEAVE): set when the town screen is left, read when the map comes back.
+    bool testGovernorsAgain = false;
+    int32_t testLeftHero = -1;
+    void printGovernorsAndExit( const H4Map::MapData & map, const Kingdom & kingdom )
+    {
+        for ( size_t i = 0; i < map.objects.size(); ++i )
+            if ( map.objects[i].townReady && map.objects[i].owner < 6 ) {
+                const Game::Town::Governor governor = Game::Town::governorOf( map.objects[i] );
+                std::cout << "After leaving, " << townNameOf( map, i ) << "'s governor: " << ( governor.hero >= 0 ? governor.name : std::string( "none" ) ) << " ("
+                          << governor.skill << ", mastery " << governor.mastery << ")" << std::endl;
+            }
+        for ( const auto & [hero, governing] : kingdom.governing )
+            std::cout << "  " << heroDisplayName( map.heroes[hero], map.gameSeed ) << " belongs to " << townNameOf( map, governing.town ) << ", in play "
+                      << heroInPlay( map, kingdom, hero ) << ", map level " << map.heroes[hero].level << std::endl;
+        std::_Exit( EXIT_SUCCESS );
+    }
+
     int32_t showAdventureMapLevel( H4Map::MapData & map, Kingdom & kingdom, const std::filesystem::path & h4cPath, const int32_t viewLevel, int32_t & heroRow,
                                    int32_t & heroCol, int32_t & heroFacing, std::optional<engine4heroes::Point> & savedViewCenter )
     {
@@ -4892,6 +5250,17 @@ namespace Game
             std::vector<TileCoord> cells; // its blocked cells (TileGrid)
         };
         std::vector<Town> towns;
+        // K8 (SKILLS.md 15): the power percent a player's grail adds to a school's spells (FUN_00410040 over t_player vtable +4,
+        // FUN_007E1A30: one of its towns of that type - town +0x118 - with the grail built, +0xA4 bit 0x800).
+        const auto ownerSpellBonus = [&]( const uint8_t player, const int32_t school ) {
+            for ( const Town & town : towns ) {
+                const H4Map::PlacedObject & place = map.objects[town.object];
+                if ( place.owner == player && place.level >= 0 && Game::Town::factionIndex( town.faction ) == school
+                     && ( place.townBuilt & Game::Town::bit( Game::Town::GRAIL ) ) != 0 )
+                    return Game::Spells::grailBonus( school );
+            }
+            return 0;
+        };
         std::vector<Visitable> visitables;
         std::unordered_map<TileCoord, size_t, TileCoordHash> visitableAt;
         {
@@ -5169,6 +5538,9 @@ namespace Game
             dayScrollState = 1;
             dayScrollNextStep = std::chrono::steady_clock::now();
         };
+        // Draws the scroll and whatever lies over it (the army's bottom rings reach into its box),
+        // then shows it; set once the army info is defined. Without it, the scroll alone.
+        std::function<void()> redrawDayScroll;
         // One step of the roll when it is due; true while it is still going.
         const auto stepDayScroll = [&]() {
             if ( dayScrollState == 0 )
@@ -5194,8 +5566,12 @@ namespace Game
                     }
                 }
             }
-            if ( changed )
-                drawDate( true );
+            if ( changed ) {
+                if ( redrawDayScroll )
+                    redrawDayScroll();
+                else
+                    drawDate( true );
+            }
             return dayScrollState != 0;
         };
         // The End Turn button ("end_turn" marker). layers.button.end_turn has three layers, named
@@ -5520,7 +5896,8 @@ namespace Game
             // (ADVENTURE_MAP.md 58f): walk to a land tile beside the ship, then the step onto it (not
             // walked - the two armies meet across the shore).
             const auto routeTo = [&]( const TileCoord & goal ) -> std::vector<TileCoord> {
-                if ( !seaMode && toFriend && goal == target && seaWater( map, heroLevel, goal.row, goal.col ) ) {
+                // An enemy army on the water is attacked across the shore the same way (FUN_00522560 has no ship test before the battle).
+                if ( !seaMode && ( toFriend || toEnemy ) && goal == target && seaWater( map, heroLevel, goal.row, goal.col ) ) {
                     const int32_t size = map.levels[static_cast<size_t>( heroLevel )].size();
                     std::vector<TileCoord> best;
                     int64_t bestCost = std::numeric_limits<int64_t>::max();
@@ -5723,41 +6100,9 @@ namespace Game
         using ArmySlotInfo = Kingdom::HeroState::ArmySlot;
         static std::array<ArmySlotInfo, 7> noArmy{};
         std::array<ArmySlotInfo, 7> & army = heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].army : noArmy;
-        // Fills an army's slots from its map record once: a hero's army (the hero at
-        // `hero`, its record the one with a hero on its tile) or an army without a hero (`record`).
+        // Fills an army's slots from its map record once (fillArmyFromRecord).
         const auto fillArmy = [&]( Kingdom::HeroState & state, const H4Map::Hero * hero, const H4Map::ArmyStack * record ) {
-            if ( state.armyFilled )
-                return;
-            state.armyFilled = true;
-            state.army = {};
-            // K3d: the day the army had without its members, and what its land pool holds of it.
-            const int32_t dayBefore = state.dailyLand();
-            const int32_t poolBefore = state.aboard() ? state.restMovement : state.movement;
-            if ( hero != nullptr )
-                for ( const H4Map::ArmyStack & stack : map.armies )
-                    if ( stack.hasHero && stack.level == hero->level && stack.row == hero->row && stack.col == hero->col )
-                        record = &stack;
-            // An army without a hero has no hero slot.
-            if ( hero != nullptr ) {
-                const int32_t heroSlot = record != nullptr && record->heroSlot >= 0 && record->heroSlot < 7 ? record->heroSlot : 0;
-                state.army[static_cast<size_t>( heroSlot )].hero = true;
-                state.army[static_cast<size_t>( heroSlot )].heroIndex = static_cast<int32_t>( hero - map.heroes.data() );
-            }
-            if ( record != nullptr ) {
-                for ( size_t i = 0; i < record->creatures.size(); ++i ) {
-                    size_t slot = i < record->slots.size() ? record->slots[i] : 7;
-                    if ( slot >= 7 || !state.army[slot].empty() ) // no place of its own: the first free one
-                        for ( slot = 0; slot < 7 && !state.army[slot].empty(); ++slot ) {
-                        }
-                    if ( slot < 7 && record->creatures[i].second > 0 )
-                        state.army[slot] = { false, record->creatures[i].first, record->creatures[i].second };
-                }
-            }
-            // K3d: each member has that share of its own day (a whole one for an army not played yet).
-            const float share = poolBefore < 0 || dayBefore <= 0 ? 1.0f : std::clamp( static_cast<float>( poolBefore ) / static_cast<float>( dayBefore ), 0.0f, 1.0f );
-            for ( ArmySlotInfo & slot : state.army )
-                slot.landShare = share;
-            state.refreshLand();
+            fillArmyFromRecord( map, state, hero, record );
         };
         // K3d: what an army without a hero has left today: its state's land pool, else (never played) its members' whole day.
         const auto armyMovementLeft = [&]( const size_t index ) -> int32_t {
@@ -6791,6 +7136,12 @@ namespace Game
         // The slot whose stack is being dragged away whole: drawn empty meanwhile.
         int32_t liftedArmySlot = -1;
         std::tuple<int32_t, int32_t, int32_t> shownArmyInfo{ -1, -1, -1 };
+        // Whether a rectangle reaches into the date scroll's box (the art is 193 + the Right roll wide).
+        const auto overlapsDayScroll = [&]( const engine4heroes::Rect & r ) {
+            const engine4heroes::Rect & marker = adventureFrame.dayScroll;
+            const engine4heroes::Rect box{ marker.x, marker.y, std::max( marker.width, 200 ), std::max( marker.height, dayScrollArt.background.height() ) };
+            return marker.width > 0 && r.width > 0 && r.x < box.x + box.width && box.x < r.x + r.width && r.y < box.y + box.height && box.y < r.y + r.height;
+        };
         const auto drawArmyInfo = [&]( const bool present ) {
             const engine4heroes::Rect & area = armyInfoArea;
             if ( area.width <= 0 )
@@ -6803,6 +7154,10 @@ namespace Game
                 if ( left < right && top < bottom )
                     engine4heroes::Blit( piece, left - piece.x(), top - piece.y(), display, left, top, right - left, bottom - top );
             }
+            // The date scroll lies under the bottom rings: put it back first, as its own backdrop
+            // restore covers its whole box and cut the rings off when drawn after them (user, 2026-10-17).
+            if ( overlapsDayScroll( area ) )
+                drawDate( false );
             const std::vector<ArmySlotInfo> slots = armySlots();
             // No army played (the screen runs without one, Kingdom::noArmy): the frame as heroes4.exe
             // shows it then - the four stat icons without values, the empty holders and the seven
@@ -6940,13 +7295,11 @@ namespace Game
                     engine4heroes::Blit( ring, display, originX + ring.x(), originY + ring.y() );
                 }
             }
-            // The rings reach under the End Turn hourglass and the date scroll, and the backdrop put
-            // back above covered them: draw them again on top.
+            // The rings reach under the End Turn hourglass, and the backdrop put back above covered
+            // it: draw it again on top.
             const auto overlaps = [&area]( const engine4heroes::Rect & r ) {
                 return r.width > 0 && r.x < area.x + area.width && area.x < r.x + r.width && r.y < area.y + area.height && area.y < r.y + r.height;
             };
-            if ( overlaps( { adventureFrame.dayScroll.x, adventureFrame.dayScroll.y, 200, 48 } ) )
-                drawDate( false );
             if ( overlaps( { adventureFrame.endTurn.x - 8, adventureFrame.endTurn.y - 8, adventureFrame.endTurn.width + 16, adventureFrame.endTurn.height + 16 } ) )
                 drawEndTurnButton( false );
             // The counts last, on top of everything: a top-row count's banner hangs over the ring
@@ -6973,6 +7326,20 @@ namespace Game
             }
             if ( present )
                 display.render( area );
+        };
+        // The new-day roll steps redraw the army info too where its rings reach into the scroll's box.
+        redrawDayScroll = [&]() {
+            if ( !overlapsDayScroll( armyInfoArea ) ) {
+                drawDate( true );
+                return;
+            }
+            drawArmyInfo( false );
+            const engine4heroes::Rect & a = armyInfoArea;
+            const engine4heroes::Rect & d = adventureFrame.dayScroll;
+            const int32_t left = std::min( a.x, d.x ), top = std::min( a.y, d.y );
+            const int32_t right = std::max( a.x + a.width, d.x + std::max( d.width, 200 ) );
+            const int32_t bottom = std::max( a.y + a.height, d.y + std::max( d.height, dayScrollArt.background.height() ) );
+            display.render( { left, top, right - left, bottom - top } );
         };
         // A click while the hero is walking: it stops at the end of the step it is on, and the
         // rest of the path stays on screen as the shown path, so clicking its destination again
@@ -8014,6 +8381,25 @@ namespace Game
                 std::cout << "test army " << index << " at " << tile.row << "," << tile.col << ( seaWater( map, heroLevel, tile.row, tile.col ) ? " (water)" : " (land)" ) << std::endl;
             }
         }
+        // H4_TEST_FOE=<row>,<col>,<creature>,<count>[,ship]: for tests only - wandering creatures stand on that tile (on water too).
+        if ( const char * spec = std::getenv( "H4_TEST_FOE" ); spec != nullptr && !idle && heroPlayer < kingdom.heroes.size() && !kingdom.heroes[heroPlayer].started ) {
+            int32_t values[4]{ -1, -1, 0, 10 };
+            std::sscanf( spec, "%d,%d,%d,%d", &values[0], &values[1], &values[2], &values[3] );
+            H4Map::ArmyStack foe;
+            foe.row = values[0];
+            foe.col = values[1];
+            foe.level = heroLevel;
+            foe.player = 6;
+            foe.creatures.emplace_back( static_cast<uint16_t>( values[2] ), static_cast<uint16_t>( values[3] ) );
+            foe.slots.push_back( 0 );
+            map.armies.push_back( foe );
+            // ",ship": aboard a crewed generic ship of nobody's (as a map's neutral boat with sea monsters).
+            if ( std::strstr( spec, "ship" ) != nullptr )
+                map.ships.push_back( { foe.row, foe.col, heroLevel, 6, 6, true } );
+            occupied.insert( TileCoord{ foe.row, foe.col } );
+            updateHiddenArmies();
+            std::cout << "test foe at " << foe.row << "," << foe.col << ( seaWater( map, heroLevel, foe.row, foe.col ) ? " (water)" : " (land)" ) << std::endl;
+        }
         std::string heroActor = landActor;
         if ( !idle && heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].aboard() )
             heroActor = AdvActor::shipResource( kingdom.heroes[heroPlayer].ship );
@@ -8664,6 +9050,8 @@ namespace Game
                         stack.defense = mastery;
                     else if ( skill == 11 )
                         stack.leadership = mastery;
+                    else if ( skill == 16 )
+                        stack.seamanship = mastery; // K9
                 }
                 // C11a: the map's bonuses (a hero without a played state has the map record's), Archery to shoot, the speed bonus.
                 stack.damageBonus = state != nullptr ? state->damage : hero.attackBonus;
@@ -8673,12 +9061,14 @@ namespace Game
                 if ( state != nullptr ) {
                     stack.maxSpellPoints = state->maxSpellPoints();
                     stack.spellPoints = std::min( state->currentSpellPoints(), stack.maxSpellPoints );
-                    // S1: the combat spells it knows, each with its power for the hero (FUN_00865200: its level, the school's power skill and Sorcery).
+                    // S1: the combat spells it knows, each with its power for the hero (FUN_00865200: its level, the school's power skill and Sorcery;
+                    // K8: only those its school's magic skill lets it cast, the owner's grail added).
                     for ( const int32_t spell : state->spells ) {
                         const Game::Spells::Info & info = Game::Spells::info( spell );
-                        if ( info.level <= 0 || !info.combat )
+                        if ( info.level <= 0 || !info.combat || !Game::Spells::masteryAllows( spell, masteryOf( state->skills, 4 + info.school ) ) )
                             continue;
-                        const int32_t percent = Game::Spells::powerPercent( spell, masteryOf( state->skills, Game::Spells::powerSkill( info.school ) ), masteryOf( state->skills, 32 ) );
+                        const int32_t percent = Game::Spells::powerPercent( spell, masteryOf( state->skills, Game::Spells::powerSkill( info.school ) ), masteryOf( state->skills, 32 ),
+                                                                            ownerSpellBonus( hero.player, info.school ) );
                         stack.spells.emplace_back( spell, Game::Spells::power( spell, std::max( stack.level, 1 ), percent ) );
                     }
                 }
@@ -8805,7 +9195,8 @@ namespace Game
         const auto healArmy = [&]( const int32_t spell, const int32_t casterLevel, const Kingdom::HeroState & caster, const bool ask ) {
             const Game::Spells::Info & info = Game::Spells::info( spell );
             const int32_t power = Game::Spells::power( spell, casterLevel,
-                                                       Game::Spells::powerPercent( spell, masteryOf( caster.skills, Game::Spells::powerSkill( info.school ) ), masteryOf( caster.skills, 32 ) ) );
+                                                       Game::Spells::powerPercent( spell, masteryOf( caster.skills, Game::Spells::powerSkill( info.school ) ), masteryOf( caster.skills, 32 ),
+                                                                                   ownerSpellBonus( heroPlayer, info.school ) ) );
             std::vector<size_t> wounded;
             for ( size_t member = 0; member < army.size(); ++member ) {
                 const ArmySlotInfo & slot = army[member];
@@ -9177,6 +9568,50 @@ namespace Game
             }
             return allJoined;
         };
+        // C17 (COMBAT.md 29): after Charm and Diplomacy heroes4.exe's FUN_00522560 asks "The enemy turns to flee at your approach" when
+        // the attacked army is wandering creatures, Quick Combat is off and the played army's strength is at least five times theirs
+        // (FUN_00642160; an army Charm and Diplomacy emptied counts 0 and is still asked). "Use Quick Combat" makes this battle quick.
+        // True for "Let Them Run": no battle, the creatures leave the map, nothing lost and no experience (FUN_0080A080's no-fight path).
+        const auto enemyRuns = [&]( const EnemyArmy & enemy, Game::CombatSetup & battle ) -> bool {
+            if ( enemy.hero || !enemy.army || map.armies[*enemy.army].player < 6 || Configuration::instance().isQuickCombatEnabled() )
+                return false;
+            // A hero's alignment is its base class's (as Charm and Diplomacy take it).
+            std::array<int32_t, 7> heroAlignment{ -1, -1, -1, -1, -1, -1, -1 };
+            for ( size_t i = 0; i < 7 && i < army.size(); ++i )
+                if ( const int32_t hero = battle.attacker.slots[i].hero ? slotHero( army[i] ) : -1; hero >= 0 && static_cast<size_t>( hero ) < map.heroes.size() )
+                    heroAlignment[i] = std::min<int32_t>( map.heroes[static_cast<size_t>( hero )].mainClass / 2, 5 );
+            const float attacker = Game::EnemyRuns::strength( battle.attacker, heroAlignment );
+            const float defender = Game::EnemyRuns::strength( battle.defender, { -1, -1, -1, -1, -1, -1, -1 } );
+            std::cout << "Enemy runs: strength " << attacker << " against " << defender;
+            if ( !Game::EnemyRuns::outmatched( attacker, defender ) ) {
+                std::cout << " - no question" << std::endl;
+                return false;
+            }
+            // H4_ENEMY_RUNS=<0 fight, 1 run, 2 quick> answers without the dialog (tests); H4_ENEMY_RUNS_SHOT=<image> saves the dialog.
+            int32_t answer = 0;
+            if ( const char * given = std::getenv( "H4_ENEMY_RUNS" ) )
+                answer = std::atoi( given );
+            else {
+                if ( const char * shot = std::getenv( "H4_ENEMY_RUNS_SHOT" ) )
+                    Game::setObjectDialogPreview( shot );
+                answer = Game::showEnemyRunsDialog();
+            }
+            std::cout << " - " << ( answer == 1 ? "let them run" : answer == 2 ? "quick combat" : "fight" ) << std::endl;
+            if ( answer == static_cast<int32_t>( Game::EnemyRuns::Answer::QUICK ) )
+                battle.quick = true;
+            return answer == static_cast<int32_t>( Game::EnemyRuns::Answer::RUN );
+        };
+        // K9 (SKILLS.md 14), FUN_0062B250 / FUN_0062BF60: a ship battle when either army has a ship alignment - the played army aboard,
+        // or the attacked army on a crewed ship (its tile `foe`; none for guards) - and the alignments pick the ship decks.
+        const auto setBattleShips = [&]( Game::CombatSetup & battle, const std::optional<TileCoord> & foe ) {
+            battle.attackerShip = heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].aboard() ? kingdom.heroes[heroPlayer].ship : -1;
+            battle.defenderShip = -1;
+            if ( foe )
+                for ( const H4Map::Ship & ship : map.ships )
+                    if ( ship.heroOnBoard && ship.level == heroLevel && ship.row == foe->row && ship.col == foe->col )
+                        battle.defenderShip = ship.alignment < 0 ? 6 : ship.alignment;
+            battle.atSea = battle.attackerShip >= 0 || battle.defenderShip >= 0;
+        };
         const auto guardBattle = [&]( const std::string & name, const std::vector<std::pair<int32_t, int32_t>> & guards ) {
             Game::CombatSetup battle;
             battle.attacker = playedCombatArmy();
@@ -9194,6 +9629,8 @@ namespace Game
                 battle.level = heroLevel;
                 battle.row = heroRow;
                 battle.col = heroCol;
+                // K9: a ship battle when the played army is aboard (the guards stand on no ship).
+                setBattleShips( battle, std::nullopt );
             }
             return battle;
         };
@@ -9659,6 +10096,8 @@ namespace Game
         }
         if ( startedAboard )
             kingdom.heroes[heroPlayer].movement = kingdom.heroes[heroPlayer].dailySea();
+        if ( testGovernorsAgain )
+            printGovernorsAndExit( map, kingdom );
         // K3 headless: H4_TEST_SKILL=<skill>,<mastery> gives the played hero that skill when the screen opens (its day's land movement
         // worked out again).
         if ( const char * given = std::getenv( "H4_TEST_SKILL" ); given != nullptr && heroPlayer < kingdom.heroes.size() && !playingArmy ) {
@@ -12299,6 +12738,8 @@ namespace Game
             }
             const uint8_t previous = object.owner;
             object.owner = heroPlayer;
+            // K5: its heroes leave it, its garrison's join it (FUN_004187F0).
+            townChangedOwner( map, kingdom, visitables[visitableIndex].object );
             // The town list gains it (it keeps the town that was selected, if any).
             if ( townIndex >= 0 ) {
                 const int32_t selected = selectedTown >= 0 && static_cast<size_t>( selectedTown ) < townSelectionChoices.size()
@@ -13596,6 +14037,10 @@ namespace Game
                     const auto row = table.find( key );
                     if ( row == table.end() || row->second.size() < 2 )
                         return { pieceRect( *holder ), {}, {} };
+                    // K5: a hero's Nobility adds where it leads (FUN_00535C20).
+                    const int32_t heroIndex = slotHero( slots[static_cast<size_t>( selectedArmySlot )] );
+                    if ( id >= 0 && keyword == "nobility" && heroIndex >= 0 )
+                        return { pieceRect( *holder ), row->second[0], row->second[1] + "\n\n" + nobilityStatus( map, kingdom, static_cast<size_t>( heroIndex ) ) };
                     return { pieceRect( *holder ), row->second[0], row->second[1] };
                 }
             }
@@ -13697,17 +14142,21 @@ namespace Game
             book.title = []( const std::string & item ) { return interfaceHelp( "spellbook", item ).first; };
             for ( const int32_t spell : caster.spells ) {
                 const Game::Spells::Info & info = Game::Spells::info( spell );
-                if ( info.level <= 0 )
+                // K8: the book lists only the spells the hero's school mastery lets it cast (FUN_00868980 asks vtable +0x6C, FUN_0072DC10).
+                if ( info.level <= 0 || !Game::Spells::masteryAllows( spell, masteryOf( caster.skills, 4 + info.school ) ) )
                     continue;
-                const int32_t percent = Game::Spells::powerPercent( spell, masteryOf( caster.skills, Game::Spells::powerSkill( info.school ) ), masteryOf( caster.skills, 32 ) );
+                const int32_t percent = Game::Spells::powerPercent( spell, masteryOf( caster.skills, Game::Spells::powerSkill( info.school ) ), masteryOf( caster.skills, 32 ),
+                                                                    ownerSpellBonus( casterHero.player, info.school ) );
                 const int32_t power = Game::Spells::power( spell, casterLevel, percent );
                 Game::SpellBookSpell entry;
                 entry.spell = spell;
                 entry.cost = info.cost;
-                entry.line = fillText( info.spellBookText, { { "Spell_Name", info.name },
+                // FUN_00739CB0: %creatures - a summon's count and creature; "%capitalize_<token>" is the token's text capitalised.
+                entry.line = fillText( info.spellBookText, { { "capitalize_spell_name", info.name },
+                                                             { "Spell_Name", info.name },
                                                              { "Spell_name", info.name },
                                                              { "spell_name", info.name },
-                                                             { "creatures", std::to_string( power ) + ( power == 1 ? " creature" : " creatures" ) },
+                                                             { "creatures", Game::Town::summonedCreaturesText( spell, power ) },
                                                              { "power", std::to_string( power ) } } );
                 entry.castable = canCast && info.adventure && dispatched.count( spell ) != 0 && info.cost <= book.spellPoints;
                 book.spells.push_back( std::move( entry ) );
@@ -14045,11 +14494,10 @@ namespace Game
                     if ( !view.portrait82.empty() ) {
                         engine4heroes::Blit( view.portrait82, display, view.portraitX, view.portraitY );
                     }
-                    // Skills: the panel's order, four to a row (skill_1..4, then skill_row_2..5).
+                    // Skills: a row per tree, its primary first (skillGridCells; columns skill_1..4, rows skill_1 / skill_row_2..5).
                     const std::vector<std::pair<int32_t, int32_t>> all = state != nullptr && state->skillsSet ? state->skills : startingSkills( *view.hero );
-                    const std::vector<std::pair<int32_t, int32_t>> ordered = panelSkillOrder( all, 20 );
-                    for ( size_t i = 0; i < ordered.size() && i < 20; ++i ) {
-                        const auto & [skill, mastery] = ordered[i];
+                    for ( const auto & [i, entry] : skillGridCells( all ) ) {
+                        const auto & [skill, mastery] = entry;
                         const std::map<std::string, engine4heroes::Sprite> & icons = skillIcons[static_cast<size_t>( primarySkillOf( skill ) )];
                         const auto icon = icons.find( skillKeywords[static_cast<size_t>( skill )] );
                         if ( icon == icons.end() )
@@ -14176,8 +14624,9 @@ namespace Game
                         values["Speed_Text"] = ( *row )[13];
                         values["Shots_Text"] = ( *row )[14];
                         values["Spell_Points_Text"] = ( *row )[15] + "/" + ( *row )[15];
+                        // heroes4.exe makes the window with FUN_00875BC0(20) (0x00533489): prose_antique.20.
                         if ( row->size() > 27 )
-                            writeBlock( area( "creature_text" ), ( *row )[27], { engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY } );
+                            writeBlock( area( "creature_text" ), ( *row )[27], { engine4heroes::fontForBoxHeight( 20 ), engine4heroes::FontColor::GRAY } );
                     }
                 }
                 blitPart( "Portrait_Border" );
@@ -15711,6 +16160,19 @@ namespace Game
             }
             // The loser leaves the map.
             if ( playedWon || report.outcome == Game::CombatOutcome::BOTH_DIED ) {
+                // A crewed ship is its army (heroes4.exe has no ship object of its own, ADVENTURE_MAP.md 58f): it goes with the beaten army.
+                const auto sinkShipAt = [&]( const int32_t level, const int32_t row, const int32_t col ) {
+                    map.ships.erase( std::remove_if( map.ships.begin(), map.ships.end(),
+                                                     [&]( const H4Map::Ship & ship ) {
+                                                         return ship.heroOnBoard && ship.level == level && ship.row == row && ship.col == col;
+                                                     } ),
+                                     map.ships.end() );
+                };
+                if ( defenderHero >= 0 && static_cast<size_t>( defenderHero ) < map.heroes.size() )
+                    sinkShipAt( map.heroes[static_cast<size_t>( defenderHero )].level, map.heroes[static_cast<size_t>( defenderHero )].row,
+                                map.heroes[static_cast<size_t>( defenderHero )].col );
+                if ( defender != nullptr && defender->level >= 0 )
+                    sinkShipAt( defender->level, defender->row, defender->col );
                 if ( defenderHero >= 0 && static_cast<size_t>( defenderHero ) < map.heroes.size() )
                     hideHero( static_cast<size_t>( defenderHero ) );
                 if ( defender != nullptr ) {
@@ -16227,9 +16689,19 @@ namespace Game
                         battle.level = heroLevel;
                         battle.row = heroRow;
                         battle.col = heroCol;
+                        // K9: a ship battle when either army is aboard a ship, as in the game's own battle below.
+                        {
+                            const TileCoord foe = armyToFight->army ? TileCoord{ map.armies[*armyToFight->army].row, map.armies[*armyToFight->army].col }
+                                                                    : TileCoord{ map.heroes[*armyToFight->hero].row, map.heroes[*armyToFight->hero].col };
+                            setBattleShips( battle, foe );
+                        }
                         Game::CombatReport report;
                         // K6: Charm and Diplomacy first, as in the game's own battle below.
-                        if ( !charmAndDiplomacy( *armyToFight, armyToFight->army ? &map.armies[*armyToFight->army] : nullptr, battle ) ) {
+                        // C17: then the enemy may turn to flee, as in the game's own battle below.
+                        const bool allJoined = charmAndDiplomacy( *armyToFight, armyToFight->army ? &map.armies[*armyToFight->army] : nullptr, battle );
+                        if ( enemyRuns( *armyToFight, battle ) )
+                            report.outcome = Game::CombatOutcome::WON;
+                        else if ( !allJoined ) {
                             Game::showCombatScreen( battle, &report );
                             clearBattleBonuses();
                         }
@@ -16790,6 +17262,76 @@ namespace Game
                     if ( id == skill )
                         return mastery;
                 return -1;
+            };
+            // K5 (SKILLS.md 12): governors. The rows' heroes join the town by themselves (FUN_006420B0 over both rows).
+            // The rows' heroes are kept as the screen's (kingdom.townScreenHeroes) so they stay in play while they change rows.
+            context.attachGovernors = [&]( const Game::TownArmy & garrison, const Game::TownArmy * gate ) {
+                kingdom.townScreenHeroes.clear();
+                for ( const Game::TownArmy * row : { &garrison, gate } )
+                    if ( row != nullptr )
+                        for ( const Game::TownArmySlot & slot : *row )
+                            if ( slot.hero && slot.heroIndex >= 0 )
+                                kingdom.townScreenHeroes.insert( static_cast<size_t>( slot.heroIndex ) );
+                for ( const size_t hero : kingdom.townScreenHeroes )
+                    joinTownByItself( map, kingdom, hero, town.object );
+            };
+            // Choose Governor's heroes (FUN_008BBC60): Nobility above 0 and alive, from the garrison and the owner's army at the gate;
+            // sorted as FUN_0069EC20 - the higher bonus, then those already the town's, then the higher order.
+            context.governorCandidates = [&]( const Game::TownArmy & garrison, const Game::TownArmy * gate ) {
+                std::vector<size_t> heroes;
+                for ( const Game::TownArmy * row : { &garrison, gate } )
+                    if ( row != nullptr )
+                        for ( const Game::TownArmySlot & slot : *row ) {
+                            if ( !slot.hero || slot.heroIndex < 0 || static_cast<size_t>( slot.heroIndex ) >= map.heroes.size() )
+                                continue;
+                            const size_t hero = static_cast<size_t>( slot.heroIndex );
+                            const Kingdom::HeroState * state = mapHeroState( map, kingdom, hero );
+                            if ( nobilityPercent( mapHeroSkillMastery( map, kingdom, hero, 3 ) ) > 0 && ( state == nullptr || !state->dead ) )
+                                heroes.push_back( hero );
+                        }
+                const auto rank = [&]( const size_t hero ) {
+                    const auto found = kingdom.governing.find( hero );
+                    const bool here = found != kingdom.governing.end() && found->second.town == town.object;
+                    return std::make_tuple( nobilityPercent( mapHeroSkillMastery( map, kingdom, hero, 3 ) ), here ? 1 : 0,
+                                            found != kingdom.governing.end() ? found->second.order : 0 );
+                };
+                std::stable_sort( heroes.begin(), heroes.end(), [&]( const size_t a, const size_t b ) { return rank( a ) > rank( b ); } );
+                std::vector<Game::GovernorCandidate> candidates;
+                for ( const size_t hero : heroes ) {
+                    Game::GovernorCandidate candidate;
+                    candidate.hero = static_cast<int32_t>( hero );
+                    candidate.name = heroDisplayName( map.heroes[hero], map.gameSeed );
+                    candidate.skill = skillDisplayName( 3, mapHeroSkillMastery( map, kingdom, hero, 3 ) );
+                    const auto found = kingdom.governing.find( hero );
+                    if ( found != kingdom.governing.end() )
+                        candidate.town = townNameOf( map, found->second.town );
+                    candidates.push_back( std::move( candidate ) );
+                }
+                return candidates;
+            };
+            // OK in choose_lord (FUN_0069DEE0): the hero joins the town ahead of its equals; then, the governor worked out again,
+            // lord_selection_suceeded.text when it is the hero, else lord_selection_failed.text with the one who keeps the town.
+            context.appointGovernor = [&]( const int32_t index ) -> std::string {
+                if ( index < 0 || static_cast<size_t>( index ) >= map.heroes.size() )
+                    return {};
+                const size_t hero = static_cast<size_t>( index );
+                joinTown( kingdom, hero, town.object, true );
+                const std::optional<size_t> governor = townGovernor( map, kingdom, town.object );
+                const std::string townName = townNameOf( map, town.object );
+                std::cout << heroDisplayName( map.heroes[hero], map.gameSeed ) << " is offered " << townName << "; its governor is "
+                          << ( governor ? heroDisplayName( map.heroes[*governor], map.gameSeed ) : std::string( "nobody" ) ) << std::endl;
+                if ( !governor || *governor == hero )
+                    return heroText( Game::Town::stringsText( "lord_selection_suceeded.text" ), map.heroes[hero], map.gameSeed, { { "%town_name", townName } } );
+                return heroText( Game::Town::stringsText( "lord_selection_failed.text" ), map.heroes[hero], map.gameSeed,
+                                 { { "%town_name", townName }, { "%governer", heroDisplayName( map.heroes[*governor], map.gameSeed ) } } );
+            };
+            // The lord ring's help (FUN_008BB740): town_lord_portrait_help_balloon.misc "%Hero_name runs %town_name with %his %skill.".
+            context.governorRingHelp = [&]( const int32_t index ) -> std::string {
+                if ( index < 0 || static_cast<size_t>( index ) >= map.heroes.size() )
+                    return {};
+                return heroText( Game::Town::stringsText( "town_lord_portrait_help_balloon.misc" ), map.heroes[static_cast<size_t>( index )], map.gameSeed,
+                                 { { "%town_name", townNameOf( map, town.object ) },
+                                   { "%skill", skillDisplayName( 3, mapHeroSkillMastery( map, kingdom, static_cast<size_t>( index ), 3 ) ) } } );
             };
             // The equipment shop's large portrait and its purchases (into the hero's pack, as the map's).
             std::map<int32_t, engine4heroes::Sprite> largePortraits;
@@ -17385,7 +17927,101 @@ namespace Game
                 std::cout << "Test town visit: again" << std::endl;
                 visitTownBuildings();
                 report();
-                std::_Exit( EXIT_SUCCESS );
+                // H4_TEST_GOVERNOR=<gate>,<garrison> (tests only, with H4_TEST_TOWN_VISIT; masteries 0-4, -1 none): K5 - the gate's hero
+                // and the garrison's get Nobility at those masteries; the heroes joining by themselves, the growth, Choose Governor's list
+                // (H4_CHOOSE_LORD_SHOT=<file> saves the dialog), appointing each and the heroes' Nobility lines are printed.
+                if ( const char * spec = std::getenv( "H4_TEST_GOVERNOR" ) ) {
+                    int32_t masteries[2]{ -1, -1 };
+                    std::sscanf( spec, "%d,%d", &masteries[0], &masteries[1] );
+                    Game::TownArmy garrison{};
+                    for ( const auto & [creature, count] : map.objects[town.object].townGarrison )
+                        if ( creature == H4Map::PlacedObject::TOWN_GARRISON_HERO && count >= 0 ) {
+                            garrison[0].hero = true;
+                            garrison[0].heroIndex = count;
+                            break;
+                        }
+                    std::vector<int32_t> heroes;
+                    const std::array<const Game::TownArmy *, 2> rows{ context.visitors, &garrison };
+                    for ( const Game::TownArmy * row : rows )
+                        if ( row != nullptr ) {
+                            int32_t found = -1;
+                            for ( const Game::TownArmySlot & slot : *row )
+                                if ( slot.hero && slot.heroIndex >= 0 && found < 0 )
+                                    found = slot.heroIndex;
+                            heroes.push_back( found );
+                        }
+                    for ( size_t i = 0; i < heroes.size() && i < 2; ++i )
+                        if ( Kingdom::HeroState * state = heroes[i] >= 0 ? heroStateOf( heroes[i] ) : nullptr ) {
+                            if ( !state->skillsSet ) {
+                                state->skills = startingSkills( map.heroes[static_cast<size_t>( heroes[i] )] );
+                                state->skillsSet = true;
+                            }
+                            state->skills.erase( std::remove_if( state->skills.begin(), state->skills.end(), []( const auto & s ) { return s.first == 3; } ),
+                                                 state->skills.end() );
+                            if ( masteries[i] >= 0 )
+                                setSkillMastery( state->skills, 3, masteries[i] );
+                        }
+                    const auto governorLine = [&]( const char * when ) {
+                        const Game::Town::Governor governor = Game::Town::governorOf( map.objects[town.object] );
+                        std::cout << "Governor " << when << ": " << ( governor.hero >= 0 ? governor.name : std::string( "none" ) ) << " (" << governor.skill << ", +"
+                                  << governor.percent << "%); first dwelling: ";
+                        for ( const int32_t building : Game::Town::builtDwellings( map.objects[town.object] ) ) {
+                            std::cout << Game::Town::dwellingWeeklyGrowth( map.objects[town.object], building ) << " creatures a week";
+                            break;
+                        }
+                        std::cout << std::endl;
+                    };
+                    governorLine( "before" );
+                    context.attachGovernors( garrison, context.visitors );
+                    governorLine( "after the heroes join by themselves" );
+                    const std::vector<Game::GovernorCandidate> candidates = context.governorCandidates( garrison, context.visitors );
+                    for ( const Game::GovernorCandidate & candidate : candidates )
+                        std::cout << "  candidate " << candidate.name << ", " << candidate.skill << ", town '" << candidate.town << "'" << std::endl;
+                    if ( const char * shot = std::getenv( "H4_CHOOSE_LORD_SHOT" ); shot != nullptr && !candidates.empty() )
+                        Game::showChooseLordDialog( town.faction, townNameOf( map, town.object ), candidates, context.heroPortrait );
+                    for ( auto it = candidates.rbegin(); it != candidates.rend(); ++it ) {
+                        std::cout << "  appoint " << it->name << ": " << context.appointGovernor( it->hero ) << std::endl;
+                        governorLine( "now" );
+                    }
+                    for ( const int32_t hero : heroes )
+                        if ( hero >= 0 )
+                            std::cout << "  " << nobilityStatus( map, kingdom, static_cast<size_t>( hero ) ) << std::endl;
+                    if ( !candidates.empty() )
+                        std::cout << "  ring help: " << context.governorRingHelp( candidates.front().hero ) << std::endl;
+                }
+                // H4_TEST_GOVERNOR_LEAVE (with H4_TOWN_SCREEN_SHOT and H4_TOWN_SCREEN_LEAVE): the garrison's hero joins the army at the gate,
+                // the screen is left at once and the governors are printed again when the map comes back (testGovernorsAgain).
+                if ( std::getenv( "H4_TEST_GOVERNOR_LEAVE" ) != nullptr && context.visitors != nullptr ) {
+                    for ( auto & entry : map.objects[town.object].townGarrison )
+                        if ( entry.first == H4Map::PlacedObject::TOWN_GARRISON_HERO && entry.second >= 0 ) {
+                            for ( Game::TownArmySlot & slot : *context.visitors )
+                                if ( slot.empty() ) {
+                                    slot = Game::TownArmySlot{};
+                                    slot.hero = true;
+                                    slot.heroIndex = entry.second;
+                                    break;
+                                }
+                            std::cout << "  " << heroDisplayName( map.heroes[static_cast<size_t>( entry.second )], map.gameSeed ) << " leaves with the army at the gate" << std::endl;
+                            testLeftHero = entry.second;
+                            entry = { -1, 0 };
+                            // =2: the played hero stays in, so the town's hero leads the army out (and is played next).
+                            if ( std::string( std::getenv( "H4_TEST_GOVERNOR_LEAVE" ) ) == "2" )
+                                for ( Game::TownArmySlot & slot : *context.visitors )
+                                    if ( slot.hero && slot.heroIndex == playedHero ) {
+                                        entry = { H4Map::PlacedObject::TOWN_GARRISON_HERO, playedHero };
+                                        slot = Game::TownArmySlot{};
+                                        std::cout << "  the played hero goes into the garrison" << std::endl;
+                                    }
+                            break;
+                        }
+                    testGovernorsAgain = true;
+                }
+                // H4_TEST_GOVERNOR_NOGATE: the screen opens with nobody at the gate (one row, as from the town list).
+                if ( std::getenv( "H4_TEST_GOVERNOR_NOGATE" ) != nullptr )
+                    context.visitors = nullptr;
+                // H4_TOWN_SCREEN_SHOT=<file>: the town screen opens next and is saved there (the lord ring, K5).
+                if ( std::getenv( "H4_TOWN_SCREEN_SHOT" ) == nullptr )
+                    std::_Exit( EXIT_SUCCESS );
             }
             // The spell page's hero list (FUN_00764270): each hero here who knows the spell, with the
             // spell's Mage Guild Hero Text filled in by FUN_00739CB0.
@@ -17395,12 +18031,13 @@ namespace Game
                 const Game::Spells::Info & info = Game::Spells::info( spell );
                 for ( const int32_t index : townHeroes() ) {
                     const Kingdom::HeroState * state = casterState( index );
-                    if ( state == nullptr || state->spells.count( spell ) == 0 )
+                    // K8: vtable +0x6C (FUN_0072DC10) - known and within the school mastery.
+                    if ( state == nullptr || state->spells.count( spell ) == 0 || !Game::Spells::masteryAllows( spell, masteryOf( state->skills, 4 + info.school ) ) )
                         continue;
                     const H4Map::Hero & hero = map.heroes[static_cast<size_t>( index )];
                     const int32_t level = levelOfExperience( std::max( state->experience, experienceForLevel( hero.startLevel ) ) );
-                    const int32_t percent
-                        = Game::Spells::powerPercent( spell, masteryOf( state->skills, Game::Spells::powerSkill( info.school ) ), masteryOf( state->skills, 32 ) );
+                    const int32_t percent = Game::Spells::powerPercent( spell, masteryOf( state->skills, Game::Spells::powerSkill( info.school ) ), masteryOf( state->skills, 32 ),
+                                                                        ownerSpellBonus( hero.player, info.school ) );
                     const int32_t power = Game::Spells::power( spell, level, percent );
                     // A summoning spell's power buys its creature at its experience value, at least one
                     // (FUN_00865200); otherwise %creatures and %lives are the power counted in them.
@@ -17715,6 +18352,7 @@ namespace Game
             }
             const std::string modelBefore = map.objects[town.object].name;
             const int32_t picked = Game::showTownScreen( town.faction, town.terrain, town.name, context );
+            kingdom.townScreenHeroes.clear(); // K5: the rows are written back below, where the heroes are found again
             learnGuildSpells(); // who came out or went in, and what was built, as the original does on each change
             takePendingLevelUps(); // K1: a Battle Academy's experience
             if ( shipLaunched )
@@ -18273,6 +18911,44 @@ namespace Game
                 }
                 std::_Exit( EXIT_SUCCESS );
             }
+            // H4_TEST_MAGIC=<school magic mastery>,<grail> (tests only, with --play-map, mastery 0-4 or -1): K8 - the played hero knows every
+            // spell, has that mastery of all five magic schools and Basic of their power skills; with <grail> 1 its player's first town gets the
+            // grail. Its adventure book's spells and its combat spells with their power are printed.
+            if ( const char * spec = std::getenv( "H4_TEST_MAGIC" ); spec != nullptr && heroPlayed && heroPlayer < kingdom.heroes.size() ) {
+                std::setvbuf( stdout, nullptr, _IONBF, 0 );
+                int32_t mastery = 0, grail = 0;
+                std::sscanf( spec, "%d,%d", &mastery, &grail );
+                Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+                state.skills.clear();
+                state.skillsSet = true;
+                for ( int32_t school = 0; school < 5; ++school ) {
+                    if ( mastery >= 0 )
+                        state.skills.emplace_back( 4 + school, mastery );
+                    state.skills.emplace_back( Game::Spells::powerSkill( school ), 0 );
+                }
+                for ( int32_t spell = 0; spell < Game::Spells::COUNT; ++spell )
+                    if ( Game::Spells::info( spell ).level > 0 )
+                        state.spells.insert( spell );
+                if ( grail != 0 )
+                    for ( const Town & town : towns )
+                        if ( map.objects[town.object].owner == heroPlayer ) {
+                            map.objects[town.object].townBuilt |= Game::Town::bit( Game::Town::GRAIL );
+                            std::cout << "Magic test: grail in a " << town.faction << " town" << std::endl;
+                            break;
+                        }
+                const H4Map::Hero & hero = map.heroes[kingdom.activeHero];
+                std::array<int32_t, 6> perLevel{};
+                for ( const Game::SpellBookSpell & entry : adventureBook( state, hero, true, 4 ).spells )
+                    ++perLevel[static_cast<size_t>( std::clamp( Game::Spells::info( entry.spell ).level, 0, 5 ) )];
+                std::cout << "Magic test: book of " << state.spells.size() << " known: level 1-5 " << perLevel[1] << " " << perLevel[2] << " " << perLevel[3] << " "
+                          << perLevel[4] << " " << perLevel[5] << std::endl;
+                const Game::CombatArmy::Stack stack = combatHero( static_cast<int32_t>( kingdom.activeHero ), state.skills );
+                for ( const auto & [spell, power] : stack.spells )
+                    if ( spell == 71 || spell == 39 || spell == 63 || spell == 69 || spell == 56 || spell == 13 || spell == 141 )
+                        std::cout << "Magic test: combat " << Game::Spells::info( spell ).name << " (school " << Game::Spells::info( spell ).school << ") power " << power
+                                  << std::endl;
+                std::_Exit( EXIT_SUCCESS );
+            }
             // H4_TEST_INCOME=<estates>,<mining>,<level> (tests only, with --play-map, masteries 0-4 or -1): K4 - the played hero gets those
             // masteries and level; its production on days 1..10, the kingdom's daily income and the materials after a new day are printed.
             if ( const char * spec = std::getenv( "H4_TEST_INCOME" ); spec != nullptr && heroPlayed && heroPlayer < kingdom.heroes.size() ) {
@@ -18308,6 +18984,36 @@ namespace Game
                 printMaterials( "materials before", kingdom.materials[heroPlayer] );
                 startNewDay( map, kingdom );
                 printMaterials( "materials after a new day", kingdom.materials[heroPlayer] );
+                std::_Exit( EXIT_SUCCESS );
+            }
+            // H4_TEST_SUMMON=<mastery>,<days>[,<fill>] (tests only, with --play-map, mastery 0-4): K7 - the played hero gets that Summoning
+            // mastery; with <fill> 1 the army's empty slots get one peasant each first (no room); the army and the banked points are printed
+            // after each of <days> new days.
+            if ( const char * spec = std::getenv( "H4_TEST_SUMMON" ); spec != nullptr && heroPlayed && heroPlayer < kingdom.heroes.size() ) {
+                std::setvbuf( stdout, nullptr, _IONBF, 0 );
+                int32_t mastery = 0, days = 5, fill = 0;
+                std::sscanf( spec, "%d,%d,%d", &mastery, &days, &fill );
+                Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+                if ( !state.skillsSet ) {
+                    state.skills = startingSkills( startingHero );
+                    state.skillsSet = true;
+                }
+                state.skills.erase( std::remove_if( state.skills.begin(), state.skills.end(), []( const auto & skill ) { return skill.first == 35; } ), state.skills.end() );
+                state.skills.emplace_back( 35, mastery );
+                if ( fill != 0 )
+                    for ( ArmySlotInfo & slot : state.army )
+                        if ( slot.empty() ) {
+                            slot.creature = 0x2F; // peasant
+                            slot.count = 1;
+                        }
+                for ( int32_t day = 1; day <= days; ++day ) {
+                    startNewDay( map, kingdom );
+                    Kingdom::HeroState & now = kingdom.heroes[heroPlayer];
+                    std::cout << "Summon test: day " << day << ", " << now.summoningPoints << " points banked, movement " << now.movement << ":";
+                    for ( const ArmySlotInfo & slot : now.army )
+                        std::cout << " [" << ( slot.hero ? std::string( "hero" ) : slot.empty() ? std::string( "-" ) : AdvActor::creatureKeyword( slot.creature ) + " x" + std::to_string( slot.count ) ) << "]";
+                    std::cout << std::endl;
+                }
                 std::_Exit( EXIT_SUCCESS );
             }
             // H4_TEST_MOVE=<creature>,<count>[;...] (tests only, with --play-map): K3d - the played army's creature slots become those
@@ -18418,6 +19124,34 @@ namespace Game
             // H4_TEST_TOWN_VISIT=<hex building mask> (tests only, with H4_AUTO_YES): the player's first town gets those
             // buildings and another hero of the map in its garrison, and opens; the visit buildings' work is printed
             // (twice: the second time gives nothing new) and the game ends.
+            if ( testGovernorsAgain ) {
+                static int32_t tracedHero = -2;
+                if ( tracedHero != static_cast<int32_t>( kingdom.activeHero ) ) {
+                    tracedHero = static_cast<int32_t>( kingdom.activeHero );
+                    std::cout << "Test loop: played " << heroPlayed << ", active hero " << kingdom.activeHero << ", left " << testLeftHero << std::endl;
+                }
+            }
+            if ( testGovernorsAgain && ( std::string( std::getenv( "H4_TEST_GOVERNOR_LEAVE" ) ) != "2" || ( heroPlayed && static_cast<int32_t>( kingdom.activeHero ) == testLeftHero ) ) ) {
+                // K5's leaving test, the screen not rebuilt (=2 waits for the switch to the new hero). H4_TEST_GOVERNOR_REOPEN=<file>: the
+                // town is opened again from afar first and saved there.
+                if ( const char * again = std::getenv( "H4_TEST_GOVERNOR_REOPEN" ); again != nullptr && *again != '\0' ) {
+                    testGovernorsAgain = false;
+                    _putenv_s( "H4_TOWN_SCREEN_SHOT", again );
+                    _putenv_s( "H4_TOWN_SCREEN_LEAVE", "" );
+                    _putenv_s( "H4_TEST_GOVERNOR_REOPEN", "" );
+                    std::optional<size_t> place;
+                    for ( const auto & [hero, governing] : kingdom.governing )
+                        place = governing.town;
+                    std::cout << "Reopening the town from afar" << std::endl;
+                    _putenv_s( "H4_TEST_TOWN_VISIT", "" ); // a plain visit this time
+                    _putenv_s( "H4_TEST_GOVERNOR", "" );
+                    for ( const Town & town : towns )
+                        if ( place && town.object == *place )
+                            showTown( town );
+                    std::_Exit( EXIT_SUCCESS );
+                }
+                printGovernorsAndExit( map, kingdom );
+            }
             if ( const char * mask = std::getenv( "H4_TEST_TOWN_VISIT" ); mask != nullptr && !idle && heroPlayer < 6 ) {
                 static bool started = false;
                 if ( !started ) {
@@ -18955,11 +19689,17 @@ namespace Game
                         battle.level = heroLevel;
                         battle.row = enemyTile.row;
                         battle.col = enemyTile.col;
+                        // K9: a ship battle when either army is aboard a ship.
+                        setBattleShips( battle, enemyTile );
                     }
                     // K6: Charm and Diplomacy before the fight (charmAndDiplomacy, SKILLS.md 16).
                     const bool allJoined = charmAndDiplomacy( enemy, defender, battle );
+                    // C17: the enemy may turn to flee (enemyRuns); letting it run is a won battle with nothing lost.
+                    const bool ran = enemyRuns( enemy, battle );
                     Game::CombatReport report;
-                    if ( !allJoined ) {
+                    if ( ran )
+                        report.outcome = Game::CombatOutcome::WON;
+                    else if ( !allJoined ) {
                         Game::showCombatScreen( battle, &report );
                         clearBattleBonuses();
                     }
@@ -20228,6 +20968,50 @@ namespace Game
             // (startingMaterials). A map opened without the setup screen is played at normal, by
             // whoever owns the first hero.
             Kingdom kingdom;
+            // K5 (SKILLS.md 12): the towns' governors for the town code (their growth, the lord ring, the growth popup), until the
+            // game ends.
+            Game::Town::setGovernorLookup( [&map, &kingdom]( const H4Map::PlacedObject & town ) {
+                Game::Town::Governor result;
+                const std::less<const H4Map::PlacedObject *> before;
+                if ( map.objects.empty() || before( &town, map.objects.data() ) || !before( &town, map.objects.data() + map.objects.size() ) )
+                    return result;
+                const size_t townIndex = static_cast<size_t>( &town - map.objects.data() );
+                const std::optional<size_t> hero = townGovernor( map, kingdom, townIndex );
+                if ( !hero ) {
+                    // K5 diagnosis (user report 2026-10-17, the ring gone while its lord is away): why each of the town's heroes was
+                    // passed over, once per change, in governor-debug.log next to the game.
+                    static std::string lastNote;
+                    std::string note;
+                    for ( const auto & [index, governing] : kingdom.governing )
+                        if ( governing.town == townIndex && index < map.heroes.size() ) {
+                            const Kingdom::HeroState * state = mapHeroState( map, kingdom, index );
+                            note += heroDisplayName( map.heroes[index], map.gameSeed ) + ": in play " + std::to_string( heroInPlay( map, kingdom, index ) ) + ", map level "
+                                    + std::to_string( map.heroes[index].level ) + ", active " + std::to_string( index == kingdom.activeHero ) + ", army played "
+                                    + std::to_string( kingdom.activeArmy.has_value() ) + ", state " + ( state == nullptr ? "none" : state->started ? "started" : "not started" )
+                                    + ", dead " + std::to_string( state != nullptr && state->dead ) + ", nobility "
+                                    + std::to_string( mapHeroSkillMastery( map, kingdom, index, 3 ) ) + "; ";
+                        }
+                    if ( !note.empty() && note != lastNote ) {
+                        lastNote = note;
+                        std::ofstream log( "governor-debug.log", std::ios::app );
+                        log << "Day " << kingdom.day << ", " << townNameOf( map, townIndex ) << " has no governor - " << note << std::endl;
+                    }
+                    return result;
+                }
+                result.hero = static_cast<int32_t>( *hero );
+                result.mastery = mapHeroSkillMastery( map, kingdom, *hero, 3 );
+                result.percent = nobilityPercent( result.mastery );
+                result.name = heroDisplayName( map.heroes[*hero], map.gameSeed );
+                result.skill = result.mastery >= 0 ? skillDisplayName( 3, result.mastery ) : std::string();
+                return result;
+            } );
+            struct GovernorLookupEnd
+            {
+                ~GovernorLookupEnd()
+                {
+                    Game::Town::setGovernorLookup( {} );
+                }
+            } governorLookupEnd;
             const int32_t difficulty = std::clamp( setup != nullptr ? setup->difficulty : 1, 0, 4 );
             for ( const H4Map::PlayerInfo & player : map.players ) {
                 if ( player.color >= kingdom.materials.size() )

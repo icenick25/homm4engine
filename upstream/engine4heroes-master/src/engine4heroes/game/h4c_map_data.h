@@ -240,7 +240,7 @@ namespace H4Map
         int32_t level{};
         uint8_t player{}; // 6 = nobody's
         int8_t alignment{ -1 }; // 0 life, 1 order, 2 death, 3 chaos, 4 nature, 5 might, 6 generic (a bought ship, hero class unknown)
-        bool heroOnBoard{ false };
+        bool heroOnBoard{ false }; // crewed: a hero or creatures on board (an army stands on its tile); false = empty, free to board
     };
 
     // A placed non-army object (decoration, building, wall piece, ...), as saved in the map. Rock

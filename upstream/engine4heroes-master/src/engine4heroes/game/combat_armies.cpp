@@ -43,7 +43,7 @@ namespace
     using Slots = std::array<Stack, 7>;
 
     // FUN_006246F0, DAT_00AAE8B8: {row, col} of each army slot, per formation and side (COMBAT.md 10a).
-    // 0 loose, 1 tight, 2 square; 3 and 4 the defender in a siege, 5 a sea battle.
+    // 0 loose, 1 tight, 2 square; 3 and 4 the defender in a siege, 5 a bridge battle.
     using Place = std::pair<int32_t, int32_t>;
     constexpr std::array<std::array<std::array<Place, 7>, 2>, 6> formationSlots{ {
         { { { { { 76, 51 }, { 85, 55 }, { 76, 60 }, { 85, 64 }, { 76, 69 }, { 85, 73 }, { 76, 78 } } },
@@ -357,6 +357,7 @@ namespace CombatArmies
             Game::CombatArmy & army = result.sides[static_cast<size_t>( side )];
             if ( army.computer )
                 arrange( army.slots, result.sides[static_cast<size_t>( 1 - side )].slots );
+            // FUN_0062D930: formation 5 is the bridge battle's (the site on a bridge deck, battle +0x20), not a ship battle's (K9).
             const int32_t formation = std::clamp( army.formation, 0, 2 );
             const auto & places = formationSlots[static_cast<size_t>( formation )][static_cast<size_t>( side )];
             for ( size_t slot = 0; slot < army.slots.size(); ++slot ) {

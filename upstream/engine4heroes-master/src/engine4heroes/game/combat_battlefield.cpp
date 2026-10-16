@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iostream>
 #include <list>
 #include <map>
 #include <numeric>
@@ -30,6 +31,8 @@
 #include <utility>
 #include <vector>
 
+#include "game_assets.h"
+#include "h4d_file.h"
 #include "terrain_renderer.h"
 #include "terrain_transition_builder.h"
 
@@ -458,6 +461,37 @@ namespace Battlefield
         return rows;
     }
 
+    // K9, t_battlefield_preset_map (FUN_00584930 / FUN_00584400 / FUN_0058E2E0): six ints (1, 1, 102 grid rows, 16, 1180, 1024), one
+    // mask byte per combat-grid cell stored from the last row to the first, then a layers object whose "backdrop" image is the painted
+    // field. Each mask is applied in turn (FUN_00562C80): 0 leaves a cell as it is.
+    void loadPresets( const std::vector<std::string> & names, Field & field )
+    {
+        const std::vector<std::pair<int32_t, int32_t>> grid = gridRows( fieldWidth, fieldHeight, 16, 102 ); // the combat grid (COMBAT.md 9a)
+        std::vector<int32_t> start;
+        int32_t cells = 0;
+        for ( const auto & [first, last] : grid ) {
+            start.push_back( cells );
+            cells += last - first;
+        }
+        field.presetCells.assign( static_cast<size_t>( cells ), 0 );
+        for ( const std::string & name : names ) {
+            const std::vector<uint8_t> data = Assets::getRawResource( name );
+            const size_t maskEnd = 24 + static_cast<size_t>( cells );
+            if ( data.size() < maskEnd || data[8] != grid.size() ) {
+                std::cerr << "Battlefield preset " << name << " not found or not a 102-row grid" << std::endl;
+                continue;
+            }
+            size_t at = 24;
+            for ( int32_t r = static_cast<int32_t>( grid.size() ) - 1; r >= 0; --r )
+                for ( int32_t c = grid[static_cast<size_t>( r )].first; c < grid[static_cast<size_t>( r )].second; ++c, ++at )
+                    if ( data[at] != 0 )
+                        field.presetCells[static_cast<size_t>( start[static_cast<size_t>( r )] + c - grid[static_cast<size_t>( r )].first )] = data[at];
+            const std::vector<uint8_t> images( data.begin() + static_cast<std::ptrdiff_t>( maskEnd ), data.end() );
+            for ( engine4heroes::Sprite & image : File::getImages( "layers." + name, images ) )
+                field.backdrops.push_back( std::move( image ) );
+        }
+    }
+
     Field generate( const Site & site, const uint32_t seed )
     {
         Field field;
@@ -475,7 +509,17 @@ namespace Battlefield
         b.heights.assign( static_cast<size_t>( n + 1 ) * ( n + 1 ), 0 );
 
         BattleRandom random( seed );
-        if ( site.map != nullptr ) {
+        // K9 (SKILLS.md 14), FUN_0062BF60: a ship battle (either army's ship alignment is not -1) generates no ground at all; the presets
+        // FUN_0062AF00 loads are the field - painted ship decks (their "backdrop") with a combat-grid mask each. FUN_00561BC0 levels the
+        // ground under the images at the base height (30) and FUN_00561C60 makes the rows between two ships river water; here the whole
+        // ground is that flat water, showing only where no deck is painted.
+        field.sea = !site.presets.empty();
+        if ( field.sea ) {
+            b.fill( 0, 0, n, n, 9, 0 );
+            std::fill( b.heights.begin(), b.heights.end(), 30 );
+            loadPresets( site.presets, field );
+        }
+        else if ( site.map != nullptr ) {
             const World world{ *site.map, site.level };
             // FUN_0062BF60: the field covers 0.625 of an adventure tile around the battle tile's top
             // corner (128 units a tile, 80 per cell row): every 2x2 block of cells takes the terrain
@@ -604,6 +648,25 @@ namespace Battlefield
         camera.originY = fieldHeight;
         camera.viewTop = -field.viewRaise;
         TerrainRenderer::render( surface, field.map, field.patches, 0, camera );
+        // K9: a ship battle's painted decks over the water, at their place on the 1180x1024 field (4-bit alpha as the game's blend).
+        for ( const engine4heroes::Sprite & backdrop : field.backdrops ) {
+            const uint32_t * pixels = backdrop.image();
+            for ( int32_t y = 0; y < backdrop.height(); ++y ) {
+                const int32_t sy = backdrop.y() + y;
+                if ( sy < 0 || sy >= surface.height )
+                    continue;
+                for ( int32_t x = 0; x < backdrop.width(); ++x ) {
+                    const int32_t sx = backdrop.x() + x;
+                    const uint32_t pixel = pixels[static_cast<size_t>( y ) * backdrop.width() + x];
+                    const uint32_t alpha = pixel >> 24;
+                    if ( sx < 0 || sx >= surface.width || alpha == 0 )
+                        continue;
+                    uint16_t & target = surface.pixels[static_cast<size_t>( sy ) * surface.width + sx];
+                    const uint16_t colour = TerrainRaster::toRgb565( static_cast<uint8_t>( pixel ), static_cast<uint8_t>( pixel >> 8 ), static_cast<uint8_t>( pixel >> 16 ) );
+                    target = alpha >= 0xF0 ? colour : TerrainRaster::blendAlpha4( target, colour, alpha >> 4 );
+                }
+            }
+        }
         return surface;
     }
 

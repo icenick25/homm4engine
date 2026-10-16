@@ -161,6 +161,16 @@ namespace Game
         bool own{ true };
     };
 
+    // A row of the choose_lord dialog (K5, FUN_0069E290): the hero (MapData::heroes index), its name, its Nobility as the
+    // mastery's skill name ("Advanced Nobility") and the town it belongs to (empty: none).
+    struct GovernorCandidate
+    {
+        int32_t hero{ -1 };
+        std::string name;
+        std::string skill;
+        std::string town;
+    };
+
     struct TownContext
     {
         H4Map::PlacedObject * town{ nullptr };
@@ -204,6 +214,15 @@ namespace Game
         // A hero's mastery of a skill (by MapData::heroes index and skill id; -1: does not have it).
         // Choose Governor looks for Nobility with it. Empty: no hero has any skill.
         std::function<int32_t( int32_t heroIndex, int32_t skill )> heroSkillMastery;
+        // K5 (SKILLS.md 12): governors. `attachGovernors` lets the heroes of the town's rows join the town by themselves
+        // (FUN_006420B0 -> FUN_00732D70; the screen calls it as the rows change). `governorCandidates`: Choose Governor's list
+        // (FUN_008BBC60 / FUN_0069EC20) - the rows' heroes with Nobility, best first. `appointGovernor` (FUN_0069DEE0): the
+        // chosen hero joins the town, and the message that follows. `governorRingHelp`: the lord ring's help text. Empty: no
+        // governors (the sandbox town).
+        std::function<void( const TownArmy & garrison, const TownArmy * visitors )> attachGovernors;
+        std::function<std::vector<GovernorCandidate>( const TownArmy & garrison, const TownArmy * visitors )> governorCandidates;
+        std::function<std::string( int32_t heroIndex )> appointGovernor;
+        std::function<std::string( int32_t heroIndex )> governorRingHelp;
         // A hero ring's right-click help (FUN_0072B5D0): its class description with its name and
         // pronouns filled in. Empty: heroes have none.
         std::function<std::string( int32_t heroIndex )> heroHelp;
@@ -373,6 +392,10 @@ namespace Game
     // under it (strings.text sanctuary_entry.misc) - drawn disabled when `canEnter` is false - and
     // Close. True for Enter.
     bool showSanctuaryDialog( const std::string & title, const std::string & text, bool canEnter );
+
+    // C17: "The enemy turns to flee at your approach." (heroes4.exe FUN_006AE440, layers.dialog.enemy_runs; COMBAT.md 29c): the
+    // question and three buttons. Returns 0 Fight, 1 Let Them Run, 2 Use Quick Combat (Game::EnemyRuns::Answer).
+    int32_t showEnemyRunsDialog();
 
     // Diagnostic: the next teleporter or teacher dialog saves the screen to `path` once drawn and
     // returns -1 at once (--preview-object-dialogs).
@@ -600,6 +623,10 @@ namespace Game
     // (context.visitors) or from an origin town's garrison, sendTroops; and a dwelling's creatures bought
     // with sendCaravan, paid from its materials.
     void showCaravanCreate( const std::string & faction, const std::string & townName, const TownContext & context );
+    // K5: the choose_lord dialog (FUN_0069BE40) over `candidates` (best first, the first selected); the hero chosen, or -1 for
+    // Cancel. H4_CHOOSE_LORD_SHOT=<file> saves it and chooses the first (tests).
+    int32_t showChooseLordDialog( const std::string & faction, const std::string & townName, const std::vector<GovernorCandidate> & candidates,
+                                  const std::function<const engine4heroes::Sprite *( int32_t )> & heroPortrait );
     // View Caravans (heroes4.exe t_dialog_caravan_view, FUN_00695FA0 / FUN_006962A0): `title` over the list,
     // three at a time with a scrollbar. With none it shows `emptyText` in the message box instead.
     // `heroPortrait`: a hero's 52 px portrait (by MapData::heroes index) for heroes riding along (B11e); empty: none drawn.

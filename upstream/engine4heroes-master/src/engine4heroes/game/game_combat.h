@@ -93,6 +93,8 @@ namespace Game
             int32_t offense{ -1 };
             int32_t defense{ -1 };
             int32_t leadership{ -1 };
+            // K9 (SKILLS.md 14): its Seamanship (16) mastery - at sea it stands in for Tactics, Offense and Defense when higher.
+            int32_t seamanship{ -1 };
             int32_t attackPercent{ 0 };
             int32_t defensePercent{ 0 };
             int32_t spellPoints{ 0 };
@@ -135,6 +137,15 @@ namespace Game
         int32_t level{ 0 };
         int32_t row{ 0 };
         int32_t col{ 0 };
+        // K9 (SKILLS.md 14): a ship battle (battle +0x36C) - either army aboard a ship: the ship decks as the field, Seamanship in the
+        // heroes' bonuses, sea_bonus creatures stronger, obstacles scored as on water.
+        bool atSea{ false };
+        // C17 (COMBAT.md 29d): this battle is fought as Quick Combat whatever the setting says - "Use Quick Combat" when the enemy
+        // turns to flee (FUN_0080A080's third argument).
+        bool quick{ false };
+        // K9: each side's ship alignment (Ship::alignment, -1 not aboard), which picks the ship decks (battlefield_preset_map).
+        int32_t attackerShip{ -1 };
+        int32_t defenderShip{ -1 };
     };
 
     enum class CombatOutcome

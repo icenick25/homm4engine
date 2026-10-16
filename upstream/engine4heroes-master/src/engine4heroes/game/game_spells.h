@@ -87,12 +87,22 @@ namespace Game::Spells
 
     // The power percentage of a hero (FUN_0072DB90) from its skills' masteries (-1 none, 0 Basic ..
     // 4 Grandmaster): 100 + 20 per mastery of the school's power skill (Spirit, Mind, Demonology,
-    // Pyromancy, Meditation) + for a damage spell 20 per mastery of Sorcery. 🟡 Not here: the artifacts'
-    // bonus (FUN_00725430) and FUN_00410040(school).
-    int32_t powerPercent( int32_t spell, int32_t schoolPowerMastery, int32_t sorceryMastery );
+    // Pyromancy, Meditation) + for a damage spell 20 per mastery of Sorcery + `ownerBonus`, the owner's
+    // grailBonus for the spell's school (FUN_00410040). 🟡 Not here: the artifacts' bonus (FUN_00725430).
+    int32_t powerPercent( int32_t spell, int32_t schoolPowerMastery, int32_t sorceryMastery, int32_t ownerBonus = 0 );
 
     // The skill whose mastery raises a school's power (0x00989014): 22, 25, 28, 31, 34.
     int32_t powerSkill( int32_t school );
+
+    // K8 (SKILLS.md 15): what a player's Grail building adds to its casters' power in percent for a school
+    // (FUN_00410040: 0x009708EC[school] when t_player vtable +4 FUN_007E1A30(school) finds one of its towns of
+    // that type with the grail built) - 50 for Life, Order, Death and Chaos, 25 for Nature. 0 for other ids.
+    int32_t grailBonus( int32_t school );
+
+    // K8: whether a hero may cast a spell it knows (t_hero +8 vtable +0x6C, FUN_0072DC10): its level at most the
+    // mastery of the school's magic skill (4 + school; -1 none) + 1 - Basic Life Magic casts level 1 Life spells ..
+    // Grandmaster level 5. The spell book and the guild's hero list show only these.
+    bool masteryAllows( int32_t spell, int32_t schoolMagicMastery );
 
     // The icon layers of a school's spells, named by spell name: size 52 or 180 (82 for order only).
     std::string iconResource( int32_t school, int32_t size );

@@ -743,7 +743,7 @@ namespace
         army.giveStartingTroops = in.get() != 0;
         // File coordinates are zero-based game coordinates; TileGrid is one-based.
         if ( shipAlignment >= 0 )
-            ships.push_back( { props.row + 1, props.col + 1, props.level, player, shipAlignment, hasHero } );
+            ships.push_back( { props.row + 1, props.col + 1, props.level, player, shipAlignment, hasHero || !army.creatures.empty() } ); // crewed by a hero or creatures
         if ( hasHero ) {
             hero.row = props.row + 1;
             hero.col = props.col + 1;

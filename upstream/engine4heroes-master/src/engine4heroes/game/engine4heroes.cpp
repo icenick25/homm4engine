@@ -1885,6 +1885,63 @@ int main( int argc, char ** argv )
             }
             return EXIT_SUCCESS;
         }
+        if ( ( argc == 3 || argc == 4 ) && std::string( argv[1] ) == "--preset-info" ) {
+            // K9 (SKILLS.md 14): a battlefield_preset_map - its header (6 ints), the 4838-byte combat-grid mask's value counts, and its
+            // images (a "layers." sprite after the mask; with a third argument each saved as <dir>/<index>.png).
+            if ( !Assets::initializeResources() ) {
+                std::cerr << "Unable to initialize game resources." << std::endl;
+                return EXIT_FAILURE;
+            }
+            const std::vector<uint8_t> data = Assets::getRawResource( argv[2] );
+            constexpr size_t maskSize = 4838;
+            if ( data.size() < 24 + maskSize ) {
+                std::cerr << "Resource not found or too short: " << argv[2] << std::endl;
+                return EXIT_FAILURE;
+            }
+            const auto int32At = [&data]( const size_t at ) {
+                return static_cast<int32_t>( data[at] | data[at + 1] << 8 | data[at + 2] << 16 | static_cast<uint32_t>( data[at + 3] ) << 24 );
+            };
+            std::cout << argv[2] << ": header";
+            for ( size_t i = 0; i < 6; ++i )
+                std::cout << " " << int32At( i * 4 );
+            std::map<int32_t, int32_t> counts;
+            for ( size_t i = 0; i < maskSize; ++i )
+                ++counts[data[24 + i]];
+            std::cout << std::endl << "  mask:";
+            for ( const auto & [value, count] : counts )
+                std::cout << " " << value << "x" << count;
+            std::cout << std::endl;
+            const std::vector<uint8_t> sprite( data.begin() + 24 + maskSize, data.end() );
+            std::vector<std::string> names;
+            const std::vector<engine4heroes::Sprite> images = File::getImages( std::string( "layers." ) + argv[2], sprite, &names ); // the image block is a layers object
+            std::cout << "  " << images.size() << " images" << std::endl;
+            for ( size_t i = 0; i < images.size(); ++i ) {
+                std::cout << "  " << i << ": " << images[i].width() << "x" << images[i].height() << " at " << images[i].x() << "," << images[i].y() << "  \""
+                          << ( i < names.size() ? names[i] : "" ) << "\"" << std::endl;
+                if ( argc == 4 && !images[i].empty() )
+                    engine4heroes::save( images[i], std::string( argv[3] ) + "/" + std::to_string( i ) + ".png" );
+            }
+            // The mask over the first image (<dir>/mask.png): a dot per combat-grid cell at its centre - red 0xFF, yellow 2, green 1, blue 0.
+            // The rows are stored from the last to the first (FUN_00584400); cell (r, c) has its top corner at ((c - r) * 32 + 1180) / 2,
+            // ((r - 102 + c) * 16 + 1024) / 2.
+            if ( argc == 4 && !images.empty() ) {
+                engine4heroes::Sprite overlay = images[0];
+                const std::vector<std::pair<int32_t, int32_t>> grid = Battlefield::gridRows( Battlefield::fieldWidth, Battlefield::fieldHeight, 16, 102 );
+                size_t at = 24;
+                for ( int32_t r = static_cast<int32_t>( grid.size() ) - 1; r >= 0; --r )
+                    for ( int32_t c = grid[static_cast<size_t>( r )].first; c < grid[static_cast<size_t>( r )].second; ++c, ++at ) {
+                        const uint8_t value = data[at];
+                        const uint32_t colour = value == 0xFF ? 0xFF0000FFu : value == 2 ? 0xFF00FFFFu : value == 1 ? 0xFF00C000u : 0xFFFF0000u;
+                        const int32_t cx = ( ( c - r ) * 32 + 1180 ) / 2 - overlay.x(), cy = ( ( r - 102 + c ) * 16 + 1024 ) / 2 + 8 - overlay.y();
+                        for ( int32_t dy = -1; dy <= 1; ++dy )
+                            for ( int32_t dx = -2; dx <= 2; ++dx )
+                                if ( cx + dx >= 0 && cy + dy >= 0 && cx + dx < overlay.width() && cy + dy < overlay.height() )
+                                    overlay.image()[static_cast<size_t>( cy + dy ) * overlay.width() + cx + dx] = colour;
+                    }
+                engine4heroes::save( overlay, std::string( argv[3] ) + "/mask.png" );
+            }
+            return EXIT_SUCCESS;
+        }
         if ( argc == 4 && std::string( argv[1] ) == "--dump-cells" ) {
             // <map.h4c> <out.txt>: one line per existing tile of every level, for comparing with a
             // live capture of heroes4.exe's tile array (read_tiles.ps1, ADVENTURE_MAP.md 43n):

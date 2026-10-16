@@ -278,6 +278,13 @@ namespace
         }
     };
 
+    // K9: the current battle's deck mask (Battlefield::Field::presetCells; empty off ships), set by CombatObstacles::place.
+    std::vector<uint8_t> & presetCellsNow()
+    {
+        static std::vector<uint8_t> cells;
+        return cells;
+    }
+
     // The armies' formation slots (FUN_006246F0, DAT_00AAE8B8): seven {row, column} a side, then each
     // side's hero.
     constexpr std::array<std::array<std::pair<int32_t, int32_t>, 7>, 2> formationSlots{ {
@@ -310,18 +317,33 @@ namespace
                     _edge[_grid.index( r, c )] = c == first || c == last - 1 || r + c < 55;
                 }
             }
+            // K9, FUN_00562C80 (before FUN_00562E90): a ship battle's deck masks - 1 a deck cell on the battle area (terrain 1,
+            // FUN_00583AA0), 2 the same off the area, 0xFF blocked and off the area; 0 leaves the river water under it.
+            _sea = field.sea;
+            _offArea.assign( count, false );
+            if ( field.presetCells.size() == count )
+                for ( size_t at = 0; at < count; ++at ) {
+                    const uint8_t mask = field.presetCells[at];
+                    if ( mask == 1 || mask == 2 )
+                        _terrain[at] = 1;
+                    _offArea[at] = mask == 2 || mask == 0xFF;
+                    if ( mask == 0xFF )
+                        _edge[at] = true;
+                }
         }
 
         CombatObstacles::Placement run()
         {
             CombatObstacles::Placement result;
             keepArmiesFree();
-            // FUN_00609B20 (not a sea battle): two corridors 4 cells wide and one 7 wide.
-            for ( const int32_t width : { 4, 4, 7 } )
-                corridor( width );
+            // FUN_00609B20 (not a ship battle): two corridors 4 cells wide and one 7 wide.
+            if ( !_sea )
+                for ( const int32_t width : { 4, 4, 7 } )
+                    corridor( width );
             spread();
             result.placed = static_cast<int32_t>( _placed.size() );
-            result.passages = clearPassages();
+            // K9: no passability pass in a ship battle (COMBAT.md 9d step 4).
+            result.passages = _sea ? 0 : clearPassages();
             for ( size_t i = 0; i < _placed.size(); ++i ) {
                 if ( _removed[i] )
                     ++result.clearedForPassage;
@@ -482,9 +504,10 @@ namespace
                     const Cell & here = _cells[at];
                     if ( entry.header.blocking && !here.allowed )
                         return 0;
-                    if ( _terrain[at] == 9 )
+                    if ( _terrain[at] == 9 || _offArea[at] )
                         return 0;
-                    const int32_t weight = record.terrain[static_cast<size_t>( familyOf[static_cast<size_t>( std::clamp( _terrain[at], 0, 18 ) )] )];
+                    // K9, FUN_00609D10: in a ship battle (battle +0x36C) every cell scores as water (family 0).
+                    const int32_t weight = record.terrain[static_cast<size_t>( _sea ? 0 : familyOf[static_cast<size_t>( std::clamp( _terrain[at], 0, 18 ) )] )];
                     if ( weight < 1 )
                         return 0;
                     lowest = std::min( lowest, weight );
@@ -853,6 +876,8 @@ namespace
         Grid _grid;
         std::vector<int32_t> _terrain;
         std::vector<bool> _edge;
+        std::vector<bool> _offArea; // K9: off the battle area (no 0x10) - a ship deck mask of 2 or 0xFF
+        bool _sea{ false };
         std::vector<Cell> _cells;
         std::deque<std::pair<int32_t, int32_t>> _queue;
         std::vector<CombatObstacles::Obstacle> _placed;
@@ -904,6 +929,8 @@ namespace CombatObstacles
 {
     Placement place( const Battlefield::Field & field, const uint32_t seed )
     {
+        // K9: the battle's deck mask, for every later question about blocked cells (edgeCell).
+        presetCellsNow() = field.presetCells;
         if ( field.map.levels.empty() || catalog().empty() )
             return {};
         Placer placer( field, seed );
@@ -927,7 +954,13 @@ namespace CombatObstacles
         if ( !insideGrid( row, col ) )
             return false;
         const auto [first, last] = gridRows()[static_cast<size_t>( row )];
-        return col == first || col == last - 1 || row + col < 55;
+        if ( col == first || col == last - 1 || row + col < 55 )
+            return true;
+        // K9: a ship battle's deck mask - 0xFF blocked (2 is off the battle area but walkable: the boarding planks and the deck by the rail).
+        static const Grid grid;
+        const std::vector<uint8_t> & preset = presetCellsNow();
+        const size_t at = grid.index( row, col );
+        return at < preset.size() && preset[at] == 0xFF;
     }
 
     std::vector<uint8_t> footprint( const int32_t size )

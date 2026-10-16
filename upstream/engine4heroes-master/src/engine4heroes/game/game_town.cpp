@@ -337,15 +337,22 @@ namespace
         return info != nullptr ? info->growth : 0;
     }
 
+    // K5: the adventure map's governor lookup (Game::Town::setGovernorLookup).
+    std::function<Game::Town::Governor( const H4Map::PlacedObject & )> & governorLookup()
+    {
+        static std::function<Game::Town::Governor( const H4Map::PlacedObject & )> lookup;
+        return lookup;
+    }
+
     // A dwelling's weekly growth in 1/700ths of a creature (FUN_00898310): the creature's Weekly
-    // Growth, +50% with the breeding pens. ❓ Not yet: the governor's Nobility and the Might grail
-    // (+100% here, +25% in its owner's other Strongholds) - no governors or grails in play yet.
+    // Growth, + the governor's Nobility bonus (FUN_00416240, K5), +50% with the breeding pens.
+    // ❓ Not yet: the Might grail (+100% here, +25% in its owner's other Strongholds) - no grails in play yet.
     int32_t weeklyGrowthUnits( const H4Map::PlacedObject & town, const int32_t faction, const int32_t building )
     {
         const char * creature = dwellingCreature( faction, building );
         if ( creature == nullptr || *creature == '\0' )
             return 0;
-        int32_t percent = 0;
+        int32_t percent = governorLookup() ? governorLookup()( town ).percent : 0;
         if ( ( town.townBuilt & bit( BREEDING_PIT ) ) != 0 )
             percent += 50;
         return ( 100 + percent ) * weeklyGrowth( creature ) * 700 / 100;
@@ -1130,10 +1137,41 @@ namespace Game::Town
         return id >= 0 ? creatureInfo( AdvActor::creatureKeyword( id ) ) : nullptr;
     }
 
+    const CreatureInfo * summonedCreature( const int32_t spell )
+    {
+        const Spells::Info & info = Spells::info( spell );
+        return info.summoning && !info.summonedCreature.empty() ? creatureInfo( info.summonedCreature ) : nullptr;
+    }
+
+    int32_t summonCount( const int32_t spell, const int32_t power )
+    {
+        const CreatureInfo * creature = summonedCreature( spell );
+        return creature == nullptr ? 0 : creature->experience > 0 ? std::max( 1, power / creature->experience ) : std::max( 1, power );
+    }
+
+    std::string summonedCreaturesText( const int32_t spell, const int32_t power )
+    {
+        const CreatureInfo * creature = summonedCreature( spell );
+        const int32_t count = summonCount( spell, power );
+        if ( creature == nullptr )
+            return std::to_string( power ) + ( power == 1 ? " creature" : " creatures" );
+        return std::to_string( count ) + " " + ( count == 1 ? creature->name : creature->plural );
+    }
+
     const CreatureInfo * dwellingCreatureInfo( const int32_t faction, const int32_t building )
     {
         const char * keyword = dwellingCreature( faction, building );
         return keyword != nullptr && *keyword != '\0' ? creatureInfo( keyword ) : nullptr;
+    }
+
+    void setGovernorLookup( std::function<Governor( const H4Map::PlacedObject & town )> lookup )
+    {
+        governorLookup() = std::move( lookup );
+    }
+
+    Governor governorOf( const H4Map::PlacedObject & town )
+    {
+        return governorLookup() ? governorLookup()( town ) : Governor{};
     }
 
     int32_t dwellingWeeklyGrowth( const H4Map::PlacedObject & town, const int32_t building )

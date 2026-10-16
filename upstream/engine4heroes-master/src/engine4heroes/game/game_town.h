@@ -22,6 +22,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -237,6 +238,21 @@ namespace Game::Town
     // at least 1; TOWN_SCREEN.md 4g).
     int32_t dwellingWeeklyGrowth( const H4Map::PlacedObject & town, int32_t building );
 
+    // K5 (SKILLS.md 12): a town's governor (FUN_00416260) - its hero (MapData::heroes index, -1 none), the hero's Nobility mastery
+    // (-1 without the skill), the bonus to the town's growth in percent (FUN_00416240), the hero's name and its Nobility as the
+    // mastery's skill name ("Advanced Nobility"). The adventure map keeps
+    // which heroes belong to which town and installs the lookup; without one no town has a governor.
+    struct Governor
+    {
+        int32_t hero{ -1 };
+        int32_t mastery{ -1 };
+        int32_t percent{ 0 };
+        std::string name;
+        std::string skill;
+    };
+    void setGovernorLookup( std::function<Governor( const H4Map::PlacedObject & town )> lookup );
+    Governor governorOf( const H4Map::PlacedObject & town );
+
     // A creature's row of table.creatures.h4d, found by keyword (case-insensitive); null if none.
     struct CreatureInfo
     {
@@ -266,6 +282,13 @@ namespace Game::Town
     // A row of strings.text.h4d by its key ("description_knight"); empty when there is none.
     const std::string & stringsText( const std::string & key );
     const CreatureInfo * creatureInfoById( int32_t id );
+
+    // A summoning spell's creature (table.spells Summoned Creature) and how many a power brings (FUN_00865200 for a spell with the Summoning
+    // flag: the power / the creature's experience value, at least 1); null / 0 for any other spell.
+    const CreatureInfo * summonedCreature( int32_t spell );
+    int32_t summonCount( int32_t spell, int32_t power );
+    // Its "%creatures" (FUN_00739CB0 -> FUN_00656890): the count and the creature's name or plural ("12 waspworts").
+    std::string summonedCreaturesText( int32_t spell, int32_t power );
 
     // The creature a dwelling generates, as its table row; null for anything else.
     const CreatureInfo * dwellingCreatureInfo( int32_t faction, int32_t building );

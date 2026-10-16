@@ -1640,8 +1640,8 @@ namespace
     // FUN_0055CB80) captioned "+%growth %capitalize_Creatures Per Week" (town_icon_label.misc, the
     // singular name up to 1). Growth is counted in 1/700ths of a creature: every amount is shown
     // "%.1lf" when a bonus under 5 creatures has a fraction (35..665 / 700), else "%.0lf".
-    // â“ Not yet: the governor's line (town_nobility_growth.misc, +Nobility %) and the Might grail's
-    // (+100% in its town, +25% in its owner's other Strongholds) - no governors or grails in play.
+    // The governor's line (town_nobility_growth.misc, K5) comes before the pens'. ❓ Not yet: the Might grail's
+    // (+100% in its town, +25% in its owner's other Strongholds) - no grails in play.
     // A creature as an adventure message shows it (FUN_0055CA90 -> FUN_0055CB80): its 52 px portrait
     // at layers.creature_rings' "portrait" marker, the "drag_border" ring over it at its own offset
     // (52x52 at 15,15 and 62x62 at 10,10): a 62 px cell with the portrait 5 px in, over `caption`.
@@ -1671,16 +1671,26 @@ namespace
         // The creature portal: 490000 / the creature's experience value, no bonus lines.
         const bool portal = building == Game::Town::CREATURE_PORTAL;
         const int32_t base = portal ? Game::Town::portalWeeklyGrowthUnits( town ) : creature->growth * 700;
+        // K5: the governor's share, (100 + Nobility %) x base / 100 - base (FUN_00898930), its line only when it is not 0.
+        const Game::Town::Governor governor = portal ? Game::Town::Governor{} : Game::Town::governorOf( town );
+        const int32_t nobility = governor.hero >= 0 ? ( governor.percent + 100 ) * base / 100 - base : 0;
         const int32_t breeding = !portal && ( town.townBuilt & Game::Town::bit( Game::Town::BREEDING_PIT ) ) != 0 ? base / 2 : 0;
-        const int32_t total = base + breeding;
+        const int32_t total = base + nobility + breeding;
         const auto fractional = []( const int32_t units ) { return units != 0 && units < 3501 && units % 700 > 34 && units % 700 < 666; };
-        const bool decimals = fractional( breeding );
+        const bool decimals = fractional( nobility ) || fractional( breeding );
         const auto amount = [decimals]( const int32_t units ) {
             char text[32];
             std::snprintf( text, sizeof( text ), decimals ? "%.1f" : "%.0f", units / 700.0 );
             return std::string( text );
         };
         std::string text = "+" + amount( base ) + " Base Growth";
+        if ( nobility != 0 ) {
+            // town_nobility_growth.misc "+%growth %capitalize_Skill_name From %Hero_name".
+            std::string line = Game::Town::stringsText( "town_nobility_growth.misc" );
+            if ( line.empty() )
+                line = "+%growth %capitalize_Skill_name From %Hero_name";
+            text += "\n" + replaceToken( replaceToken( replaceToken( line, "%growth", amount( nobility ) ), "%capitalize_Skill_name", governor.skill ), "%Hero_name", governor.name );
+        }
         if ( breeding != 0 )
             if ( const Game::Town::BuildingInfo * pens = Game::Town::buildingInfo( factionIndex, Game::Town::BREEDING_PIT ) )
                 text += "\n+" + amount( breeding ) + " " + pens->name;
@@ -4208,6 +4218,199 @@ namespace Game
     // "Arrived" when camped), the creatures on Rings_Background with their counts on Number_background, and
     // on location_scroll caravan_view.location_self "From %origin To %destination" for the viewer's own,
     // else location_other "To %destination". The scrollbar (vertical_scroll) and Close.
+    // K5 (SKILLS.md 12), the choose_lord dialog (FUN_0069BE40, layers.dialog.choose_lord): the title "Choose Lord", the question
+    // choose_lord.text with the town's name, four rows at Hero_1..4 (Hero_1's pieces moved): on its Text_Background the hero's 52 px
+    // portrait in a portrait toggle (FUN_0088CEB0 -> FUN_0063C620: layers.control.creature_select's Ring_Released / Ring_Pressed with
+    // the portrait at Hero_Icon, centred on the 76x77 Hero_Portrait marker - pressed for the selected hero), its name, its Nobility
+    // ("Advanced Nobility") and its town (none: blank). The scrollbar with more than four, one row a step. The first is selected
+    // (+0xD4 = 0); a click on a row's portrait selects it (FUN_0069DE90). OK (Enter) returns the selected hero, Cancel (Escape) -1.
+    int32_t showChooseLordDialog( const std::string & faction, const std::string & townName, const std::vector<GovernorCandidate> & candidates,
+                                  const std::function<const engine4heroes::Sprite *( int32_t )> & heroPortrait )
+    {
+        if ( candidates.empty() )
+            return -1;
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        Game::WindowLayer windowLayer( false ); // not movable (game_window_layer.h)
+        DialogView view;
+        if ( !prepareDialog( view, faction, "choose_lord", display.width(), display.height() ) )
+            return -1;
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        // The background and the buttons stay; the rest is drawn per row or is a marker.
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(),
+                                               [&]( const size_t i ) {
+                                                   const std::string & name = view.layout.pieces[i].name;
+                                                   return name != "background" && name.find( "button" ) == std::string::npos;
+                                               } ),
+                               view.layout.art.end() );
+        const Piece * first = findPiece( view.layout.pieces, "hero_1" );
+        std::vector<engine4heroes::Point> rowOffsets;
+        for ( int32_t i = 1; i <= 4 && first != nullptr; ++i )
+            if ( const Piece * place = findPiece( view.layout.pieces, "hero_" + std::to_string( i ) ) )
+                rowOffsets.push_back( { place->sprite.x() - first->sprite.x(), place->sprite.y() - first->sprite.y() } );
+        if ( rowOffsets.empty() )
+            rowOffsets.push_back( { 0, 0 } );
+        const int32_t visible = static_cast<int32_t>( rowOffsets.size() );
+        const auto movedArea = [&]( const std::string & name, const engine4heroes::Point & at ) -> std::optional<engine4heroes::Rect> {
+            auto area = areaOf( name );
+            if ( area ) {
+                area->x += at.x;
+                area->y += at.y;
+            }
+            return area;
+        };
+        static const std::vector<Piece> ringArt = loadPieces( "layers.control.creature_select.h4d" );
+        const Piece * ringReleased = findPiece( ringArt, "ring_released" );
+        const Piece * ringPressed = findPiece( ringArt, "ring_pressed" );
+        const Piece * heroIcon = findPiece( ringArt, "hero_icon" );
+        const Piece * textBackground = findPiece( view.layout.pieces, "text_background" );
+        // A row's portrait button: the ring centred on the Hero_Portrait marker.
+        const auto portraitArea = [&]( const engine4heroes::Point & at ) -> std::optional<engine4heroes::Rect> {
+            const auto marker = movedArea( "hero_portrait", at );
+            if ( !marker || ringReleased == nullptr )
+                return marker;
+            const int32_t w = ringReleased->sprite.width(), h = ringReleased->sprite.height();
+            return engine4heroes::Rect{ marker->x + ( marker->width - w ) / 2, marker->y + ( marker->height - h ) / 2, w, h };
+        };
+        // The scrollbar (as the caravans' views): Up / Down Pressed while held, the track, the thumb.
+        static const std::vector<Piece> scrollArt = loadPieces( "layers.control.vertical_scroll.h4d" );
+        const Piece * upReleased = findPiece( scrollArt, "up_released" );
+        const Piece * upPressed = findPiece( scrollArt, "up_pressed" );
+        const Piece * downReleased = findPiece( scrollArt, "down_released" );
+        const Piece * downPressed = findPiece( scrollArt, "down_pressed" );
+        const Piece * track = findPiece( scrollArt, "background" );
+        const Piece * thumb = findPiece( scrollArt, "thumb" );
+        const std::optional<engine4heroes::Rect> scrollBox = areaOf( "scrollbar" );
+        const bool scrollable = scrollBox && upReleased != nullptr && downReleased != nullptr && track != nullptr && thumb != nullptr;
+        const int32_t scrollX = scrollable ? scrollBox->x + ( scrollBox->width - upReleased->sprite.width() ) / 2 : 0;
+        const engine4heroes::Rect upArea = scrollable ? engine4heroes::Rect{ scrollX, scrollBox->y, upReleased->sprite.width(), upReleased->sprite.height() } : engine4heroes::Rect{ -1, -1, 0, 0 };
+        const engine4heroes::Rect downArea = scrollable ? engine4heroes::Rect{ scrollX, scrollBox->y + scrollBox->height - downReleased->sprite.height(), downReleased->sprite.width(),
+                                                                                downReleased->sprite.height() }
+                                                        : engine4heroes::Rect{ -1, -1, 0, 0 };
+        const int32_t trackTop = upArea.y + upArea.height;
+        const int32_t trackBottom = downArea.y;
+        const int32_t thumbTravel = scrollable ? std::max( 0, trackBottom - trackTop - thumb->sprite.height() ) : 0;
+        int32_t offset = 0;
+        int32_t selected = 0;
+        Game::ScrollInput scrollInput; // heroes4.exe t_scrollbar (FUN_0083AC10, the candidates - 4 steps)
+        const int32_t maximumOffset = std::max( 0, static_cast<int32_t>( candidates.size() ) - visible );
+        const auto thumbY = [&]() { return trackTop + ( maximumOffset > 0 ? offset * thumbTravel / maximumOffset : 0 ); };
+        const std::string title = Town::stringsText( "choose_lord.title" ).empty() ? std::string( "Choose Lord" ) : Town::stringsText( "choose_lord.title" );
+        const std::string question = replaceToken( Town::stringsText( "choose_lord.text" ), "%town_name", townName );
+        const Button * ok = view.layout.button( "ok_button" );
+        const Button * cancel = view.layout.button( "cancel_button" );
+        const auto buttonArea = [&view]( const Button * b ) {
+            return b != nullptr ? engine4heroes::Rect{ b->area.x + view.offsetX, b->area.y + view.offsetY, b->area.width, b->area.height } : engine4heroes::Rect{ -1, -1, 0, 0 };
+        };
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            if ( const auto area = areaOf( "title" ) )
+                drawCentred( title, *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "text" ) )
+                drawCentred( question, *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            for ( int32_t i = 0; i < visible; ++i ) {
+                const int32_t index = offset + i;
+                if ( index >= static_cast<int32_t>( candidates.size() ) )
+                    break;
+                const GovernorCandidate & candidate = candidates[static_cast<size_t>( index )];
+                const engine4heroes::Point & at = rowOffsets[static_cast<size_t>( i )];
+                if ( textBackground != nullptr )
+                    engine4heroes::Blit( textBackground->sprite, display, textBackground->sprite.x() + view.offsetX + at.x, textBackground->sprite.y() + view.offsetY + at.y );
+                if ( const auto area = portraitArea( at ) ) {
+                    const Piece * ring = index == selected && ringPressed != nullptr ? ringPressed : ringReleased;
+                    if ( ring != nullptr )
+                        engine4heroes::Blit( ring->sprite, display, area->x, area->y );
+                    if ( const engine4heroes::Sprite * face = heroPortrait ? heroPortrait( candidate.hero ) : nullptr ) {
+                        const engine4heroes::Point faceAt = ring != nullptr && heroIcon != nullptr
+                                                                ? engine4heroes::Point{ area->x + heroIcon->sprite.x() - ring->sprite.x(), area->y + heroIcon->sprite.y() - ring->sprite.y() }
+                                                                : engine4heroes::Point{ area->x + ( area->width - face->width() ) / 2, area->y + ( area->height - face->height() ) / 2 };
+                        engine4heroes::Blit( *face, display, faceAt.x, faceAt.y );
+                    }
+                }
+                if ( const auto area = movedArea( "hero_name", at ) )
+                    drawCentred( candidate.name, *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                if ( const auto area = movedArea( "nobility_skill", at ) )
+                    drawCentred( candidate.skill, *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                if ( const auto area = movedArea( "town_name", at ); area && !candidate.town.empty() )
+                    drawCentred( candidate.town, *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            }
+            if ( scrollable && maximumOffset > 0 ) { // shown only with more than four heroes (FUN_0071F490(count > 4))
+                for ( int32_t y = trackTop; y < trackBottom; y += track->sprite.height() )
+                    engine4heroes::Blit( track->sprite, 0, 0, display, scrollX, y, track->sprite.width(), std::min( track->sprite.height(), trackBottom - y ) );
+                const bool upHeld = events.isMouseLeftButtonPressedAndHeldInArea( upArea ) && offset > 0;
+                const bool downHeld = events.isMouseLeftButtonPressedAndHeldInArea( downArea ) && offset < maximumOffset;
+                engine4heroes::Blit( ( upHeld && upPressed != nullptr ? upPressed : upReleased )->sprite, display, upArea.x, upArea.y );
+                engine4heroes::Blit( ( downHeld && downPressed != nullptr ? downPressed : downReleased )->sprite, display, downArea.x, downArea.y );
+                engine4heroes::Blit( thumb->sprite, display, scrollX + thumb->sprite.x(), thumbY() );
+            }
+            display.render();
+        };
+        redraw();
+        if ( const char * shot = std::getenv( "H4_CHOOSE_LORD_SHOT" ) ) {
+            // Headless (tests): the dialog saved to that file, the first hero chosen.
+            engine4heroes::save( display, shot );
+            engine4heroes::Copy( under, display );
+            return candidates.front().hero;
+        }
+        int32_t result = -1;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || ( cancel != nullptr && clickSound( events, buttonArea( cancel ) ) ) )
+                break;
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) || ( ok != nullptr && clickSound( events, buttonArea( ok ) ) ) ) {
+                result = candidates[static_cast<size_t>( selected )].hero;
+                break;
+            }
+            bool changed = false;
+            for ( int32_t i = 0; i < visible; ++i ) {
+                const int32_t index = offset + i;
+                const auto area = portraitArea( rowOffsets[static_cast<size_t>( i )] );
+                if ( index < static_cast<int32_t>( candidates.size() ) && area && clickSound( events, *area ) && index != selected ) {
+                    selected = index;
+                    changed = true;
+                }
+            }
+            const int32_t before = offset;
+            if ( events.isMouseWheelUp() && offset > 0 )
+                --offset;
+            else if ( events.isMouseWheelDown() && offset < maximumOffset )
+                ++offset;
+            if ( scrollable && maximumOffset > 0 ) {
+                scrollInput.setGeometry( upArea, downArea, { scrollX, trackTop, upArea.width, trackBottom - trackTop }, thumb->sprite.height(), true );
+                scrollInput.setRange( 0, maximumOffset );
+                scrollInput.setPage( visible );
+                scrollInput.setValue( offset );
+                if ( scrollInput.handle( events, &changed ) )
+                    offset = scrollInput.value();
+            }
+            changed = changed || offset != before;
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const engine4heroes::Rect & area : { buttonArea( ok ), buttonArea( cancel ), upArea, downArea } )
+                if ( events.isMouseCursorPosInArea( area ) )
+                    hover = area;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return result;
+    }
+
     void showCaravanView( const std::string & title, const std::string & emptyText, const std::vector<CaravanEntry> & caravans,
                           const std::function<const engine4heroes::Sprite *( int32_t )> & heroPortrait )
     {
@@ -4898,8 +5101,8 @@ namespace Game
         auto & events = LocalEvent::Get();
         Game::WindowBackdropPause stillBackdrop; // the town covers the adventure map: its windows lie on it still
         // The one-row panel's border (single_border) is only there without an army at the gate
-        // (FUN_008B0210 creates it then). The governor's ring (lord_border, lord_portrait: Choose Governor)
-        // is left out for now - deliberately, until governors are in (user decision, 2026-09-27).
+        // (FUN_008B0210 creates it then). The governor's ring (lord_border, lord_portrait: Choose Governor) is drawn
+        // apart, only while the town has a governor with Nobility (FUN_008BB740, K5).
         const Layout panel = [&]() {
             Layout loaded = loadTownLayout( display.width() );
             loaded.art.erase( std::remove_if( loaded.art.begin(), loaded.art.end(),
@@ -5014,12 +5217,45 @@ namespace Game
         const auto elapsed = [&]() { return static_cast<int64_t>( std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - screenOpened ).count() ); };
         int64_t shownTick = 0;
 
+        // K5: the governor shown in the lord ring (FUN_008BB740, after every change of the rows: the rows' heroes join the town
+        // first, FUN_006420B0) - a governor with the Nobility skill, else none and the ring is not there.
+        const Piece * lordBorder = findPiece( panel.pieces, "lord_border" );
+        const Piece * lordPortrait = findPiece( panel.pieces, "lord_portrait" );
+        const auto ringGovernor = [&]() {
+            if ( context.attachGovernors && context.town != nullptr )
+                context.attachGovernors( garrisonArmy( *purchase.town ), visitors );
+            const Town::Governor governor = Town::governorOf( *purchase.town );
+            return governor.mastery >= 0 ? governor.hero : -1;
+        };
+        const auto lordArea = [&]() {
+            return lordBorder != nullptr ? lordBorder->rect() : lordPortrait != nullptr ? lordPortrait->rect() : engine4heroes::Rect{ -1, -1, 0, 0 };
+        };
+        const auto drawLordRing = [&]() {
+            const int32_t governor = ringGovernor();
+            if ( governor < 0 )
+                return;
+            // The ring (layer 16), then the portrait over it (layer 17).
+            if ( lordBorder != nullptr )
+                engine4heroes::Blit( lordBorder->sprite, display, lordBorder->sprite.x(), lordBorder->sprite.y() );
+            // The 52 px portrait (vtable +0x48, 0x34) is the Lord_Portrait window's bitmap: at its top left, clipped to it - which puts it
+            // on the ring's hole (1280: the hole 49x48 from the window's 1,1; 1024: 47x48 from 3,3).
+            if ( const engine4heroes::Sprite * face = lordPortrait != nullptr && context.heroPortrait ? context.heroPortrait( governor ) : nullptr ) {
+                const engine4heroes::Rect window = lordPortrait->rect();
+                const int32_t x = window.x;
+                const int32_t y = window.y;
+                const int32_t left = std::max( x, window.x ), top = std::max( y, window.y );
+                const int32_t right = std::min( x + face->width(), window.x + window.width ), bottom = std::min( y + face->height(), window.y + window.height );
+                if ( left < right && top < bottom )
+                    engine4heroes::Blit( *face, left - x, top - y, display, left, top, right - left, bottom - top );
+            }
+        };
         // The whole screen with these buildings shown.
         const auto drawScene = [&]( const Mask shown, const bool live ) {
             const int64_t now = elapsed();
             shownTick = frameMs > 0 ? now / frameMs : 0;
             drawTownScreen( display, panel, faction, terrain, name, &events, &art, shown, purchase.town, ArmyRows{ visitors, &context.heroPortrait, dragRow, dragSlot, selectedRow, selectedSlot, splitMode, &context.armyInfo, statsView },
                             TownListView{ &context, townListOffset }, purchase.materials, live ? hoveredBuilding : -1, now );
+            drawLordRing();
         };
         const auto redraw = [&]() {
             drawScene( visible(), true );
@@ -5198,27 +5434,26 @@ namespace Game
                 return;
             }
             if ( std::string( actionId ) == "choose_governor" ) {
-                // FUN_008BBC60: only the owner picks a governor (town.choose_lord_not_owner); the
-                // candidates are the heroes in the garrison and in the army at the gate (when it is the
-                // owner's) with Nobility (skill 3) who are alive. None: town.no_lords; else the
-                // choose_lord dialog (FUN_0069BE40), still a shell. â“ Not here: dead heroes (the engine
-                // keeps none in an army).
-                const auto hasNobility = [&]( const TownArmySlot & slot ) {
-                    return slot.hero && context.heroSkillMastery && context.heroSkillMastery( slot.heroIndex, 3 ) >= 0;
-                };
-                bool candidate = false;
-                if ( purchase.town != nullptr )
-                    for ( const TownArmySlot & slot : garrisonArmy( *purchase.town ) )
-                        candidate = candidate || hasNobility( slot );
-                if ( visitors != nullptr && context.visitorsOwned )
-                    for ( const TownArmySlot & slot : *visitors )
-                        candidate = candidate || hasNobility( slot );
+                // FUN_008BBC60 (K5, SKILLS.md 12): only the owner picks a governor (town.choose_lord_not_owner); the
+                // candidates are the living heroes with Nobility in the garrison and in the army at the gate (when it is
+                // the owner's), best first (context.governorCandidates). None: town.no_lords. Else the choose_lord dialog
+                // (FUN_0069BE40); OK appoints the hero (FUN_0069DEE0) and shows whether the town took it, and the lord
+                // ring is refreshed (FUN_008BB740).
+                const std::vector<GovernorCandidate> candidates
+                    = context.governorCandidates && purchase.town != nullptr ? context.governorCandidates( garrisonArmy( *purchase.town ), context.visitorsOwned ? visitors : nullptr )
+                                                                             : std::vector<GovernorCandidate>{};
                 if ( !purchase.viewerOwns )
-                    Game::showInformationMessage( "Only the owner of a town can select its governor." );
-                else if ( !candidate )
-                    Game::showInformationMessage( "There are no candidates for governor in town right now." );
-                else
-                    runDialog( faction, "choose_lord" );
+                    Game::showInformationMessage( Town::stringsText( "town.choose_lord_not_owner" ) );
+                else if ( candidates.empty() )
+                    Game::showInformationMessage( Town::stringsText( "town.no_lords" ) );
+                else {
+                    const int32_t chosen = showChooseLordDialog( faction, name.empty() ? std::string( "the town" ) : name, candidates, context.heroPortrait );
+                    if ( chosen >= 0 && context.appointGovernor ) {
+                        const std::string message = context.appointGovernor( chosen );
+                        if ( !message.empty() )
+                            Game::showInformationMessage( message );
+                    }
+                }
                 redraw();
                 return;
             }
@@ -5564,6 +5799,13 @@ namespace Game
         };
 
         redraw();
+        if ( const char * shot = std::getenv( "H4_TOWN_SCREEN_SHOT" ) ) {
+            // Tests: the screen as it opens saved to that file, and the game ends.
+            engine4heroes::save( display, shot );
+            if ( std::getenv( "H4_TOWN_SCREEN_LEAVE" ) != nullptr )
+                return -1; // ... or the screen is left at once, the game going on (K5's leaving test)
+            std::_Exit( EXIT_SUCCESS );
+        }
         engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
         bool lastHeld = false;
         while ( events.HandleEvents( true, true ) ) {
@@ -5853,6 +6095,23 @@ namespace Game
             if ( panel.button( "menu_button" ) != nullptr && clickSound( events, panel.button( "menu_button" )->area ) ) {
                 townMenu();
                 continue;
+            }
+            // K5: the lord ring, while it is there - a click opens Choose Governor (FUN_008B0210 binds lord_portrait to FUN_008BBC60);
+            // a right click shows its help, town_lord_portrait_help_balloon.misc (🟡 heroes4.exe shows it as the balloon help).
+            if ( events.isMouseCursorPosInArea( lordArea() ) && ( events.MouseClickLeft( lordArea() ) || events.isMouseRightButtonPressedInArea( lordArea() ) ) ) {
+                const int32_t governor = ringGovernor();
+                if ( governor >= 0 ) {
+                    if ( events.isMouseRightButtonPressedInArea( lordArea() ) ) {
+                        if ( context.governorRingHelp )
+                            Game::showInformationMessage( context.governorRingHelp( governor ) );
+                        redraw();
+                    }
+                    else {
+                        AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
+                        open( "choose_governor" );
+                    }
+                    continue;
+                }
             }
             bool opened = false;
             for ( const auto & [ring, building] : dwellingRings( panel, *purchase.town ) ) {
@@ -6961,6 +7220,83 @@ namespace Game
         engine4heroes::Copy( under, display );
         display.render();
         return entered;
+    }
+
+    int32_t showEnemyRunsDialog()
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        Game::WindowLayer windowLayer( false ); // not movable (game_window_layer.h)
+        DialogView view;
+        if ( !prepareDialog( view, "", "enemy_runs", display.width(), display.height() ) )
+            return 0;
+        // FUN_006AE440 writes the question and the three captions itself; their layers only mark the places.
+        static const std::array<std::pair<const char *, const char *>, 4> texts{ { { "text", "enemy_runs_question.misc" },
+                                                                                  { "run_text", "enemy_runs_run.misc" },
+                                                                                  { "fight_text", "enemy_runs_fight.misc" },
+                                                                                  { "quick_combat_text", "enemy_runs_quick_combat.misc" } } };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(),
+                                               [&]( const size_t i ) {
+                                                   return std::any_of( texts.begin(), texts.end(),
+                                                                       [&]( const auto & text ) { return view.layout.pieces[i].name == text.first; } );
+                                               } ),
+                               view.layout.art.end() );
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        const auto buttonArea = [&view]( const Button & b ) {
+            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        };
+        // The answers (the handlers 0x006AEDE0 / 0x006AEE00 / 0x006AEE20 set +0xCC run, +0xCD quick).
+        static const std::array<std::pair<const char *, int32_t>, 3> answers{ { { "run", 1 }, { "fight", 0 }, { "quick_combat", 2 } } };
+
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            // 🟡 The question centred (its text widget's +0xC4 / +0xD4 set), the captions centred on their scrolls in the font for their
+            // height (FUN_00875BC0), a smaller one when that does not fit on one line ("Use Quick Combat" in its 140 px).
+            for ( const auto & [place, key] : texts )
+                if ( const auto area = areaOf( place ) ) {
+                    const std::string text = Town::stringsText( key );
+                    engine4heroes::FontSize size = std::string( place ) == "text" ? engine4heroes::FontSize::NORMAL : engine4heroes::fontForBoxHeight( area->height );
+                    for ( const engine4heroes::FontSize smaller : { engine4heroes::FontSize::ADVENTURE_MESSAGE, engine4heroes::FontSize::SMALL } )
+                        if ( std::string( place ) != "text" && engine4heroes::Text{ text, { size, engine4heroes::FontColor::GRAY } }.width() > area->width )
+                            size = smaller;
+                    drawCentred( text, *area, size, engine4heroes::FontColor::GRAY, display );
+                }
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return 0;
+        // No close button: only an answer closes it (🟡 Escape not traced).
+        int32_t answer = -1;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( answer < 0 && events.HandleEvents( true, true ) ) {
+            for ( const auto & [name, value] : answers )
+                if ( const Button * b = view.layout.button( name ); b != nullptr && clickSound( events, buttonArea( *b ) ) )
+                    answer = value;
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const Button & b : view.layout.buttons )
+                if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
+                    hover = buttonArea( b );
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return std::max( answer, 0 );
     }
 
     void showMarketplaceDialog( const std::string & title, const std::string & text, std::array<int32_t, H4Map::MATERIAL_COUNT> & owned, const int32_t factor )
@@ -8172,7 +8508,8 @@ namespace Game
                 if ( const auto at = inSlot( "cost", *origin ) )
                     drawCentred( Game::Town::stringsText( "cost.mage_guild" ) + " " + std::to_string( spell.cost ), *at, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
                 if ( const auto at = inSlot( "name", *origin ) )
-                    drawCentred( spell.line.empty() || spell.line == info.name ? info.name : info.name + "\n" + spell.line, *at, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                    // The line names the spell itself ("%Spell_Name", a summon's "%capitalize_spell_name\n%creatures"): drawn alone.
+                    drawCentred( spell.line.empty() ? info.name : spell.line.rfind( info.name, 0 ) == 0 ? spell.line : info.name + "\n" + spell.line, *at, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
             }
         };
         // A spell's page (FUN_00870BA0): the page frame, the name on its title, the 180 px icon faded under the

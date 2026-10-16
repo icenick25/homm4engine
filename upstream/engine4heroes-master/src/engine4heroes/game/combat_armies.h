@@ -76,6 +76,8 @@ namespace CombatArmies
         int32_t pending{ 0 };
         bool retaliated{ false };
         int32_t retaliationMark{ 0 };
+        // K9: a sea_bonus creature (pirates) in a sea battle - its attack and defense x 1.5 (FUN_005EE170 / FUN_005F1ED0).
+        bool seaBonus{ false };
         // Shooting (C7, COMBAT.md 13): the shots left (+0xBC).
         int32_t shots{ 0 };
         // C8d: the action the player prefers for it (+0xB6C, the mode menu, COMBAT.md 16c): 0 ranged, 1 strike and return,

@@ -243,8 +243,8 @@ namespace CombatEffects
 
     double attackFactor( const Figure & figure, const bool ranged )
     {
-        // FUN_005EE170, in its order (sea_bonus, the artifacts and heroes: C11 / C16).
-        double factor = 1.0;
+        // FUN_005EE170, in its order (the artifacts and heroes: C11 / C16); K9: sea_bonus at sea x 1.5 (0x00975EAC).
+        double factor = figure.seaBonus ? 1.5 : 1.0;
         if ( figure.hasEffect( ranged ? PRECISION : BLOODLUST ) )
             factor *= 1.25;
         for ( const auto & [spell, by] : { std::pair<int32_t, double>{ PRAYER, 1.25 }, { BIND, 0.5 }, { AGING, 0.75 }, { WEAKNESS, 0.75 }, { UNHOLY_SONG, 0.8 },
@@ -256,8 +256,8 @@ namespace CombatEffects
 
     double defenseFactor( const Figure & figure, const bool ranged )
     {
-        // FUN_005F1ED0 (defending x 1.25, insubstantial and skeletal are CombatMelee::factor's).
-        double factor = 1.0;
+        // FUN_005F1ED0 (defending x 1.25, insubstantial and skeletal are CombatMelee::factor's); K9: sea_bonus at sea x 1.5.
+        double factor = figure.seaBonus ? 1.5 : 1.0;
         if ( ranged && figure.hasEffect( BLUR ) )
             factor *= 1.5;
         for ( const auto & [spell, by] : { std::pair<int32_t, double>{ DEFENDER, 1.5 }, { SPIRITUAL_ARMOR, 1.25 }, { STONE_SKIN, 1.25 }, { ACID, 0.8 }, { AGING, 0.8 },

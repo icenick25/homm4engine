@@ -24,11 +24,13 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "h4c_map_data.h"
+#include "image.h"
 #include "terrain_patches.h"
 #include "terrain_raster.h"
 
@@ -63,6 +65,12 @@ namespace Battlefield
             : _seed( seed )
             , _objects( std::max<uint32_t>( objects, 1 ) )
         {}
+
+        // A new object on the field (a summoned stack): the counter +0x438 goes up, and the modulus with it.
+        void addObject()
+        {
+            ++_objects;
+        }
 
         int32_t operator()( const int32_t row, const int32_t column, const int32_t purpose )
         {
@@ -102,6 +110,9 @@ namespace Battlefield
         int32_t level{ 0 };
         int32_t x{ 0 };
         int32_t y{ 0 };
+        // K9 (SKILLS.md 14): a ship battle's preset fields (FUN_0062AF00): battlefield_preset_map resources, applied and drawn in
+        // order. When any is given the ground is not generated: flat water under the presets' painted decks.
+        std::vector<std::string> presets;
     };
 
     struct Field
@@ -118,6 +129,12 @@ namespace Battlefield
 
         // What the generation decided, for the log and the checks.
         bool river{ false };
+        // K9: a ship battle (battle +0x36C) - the presets' images ("backdrop", 1180x1024 field pixels) and their combat-grid
+        // mask merged in order (FUN_00562C80): per grid cell, row by row and column by column, 0 untouched, 1 on the battle area,
+        // 2 off it, 0xFF blocked.
+        bool sea{ false };
+        std::vector<engine4heroes::Sprite> backdrops;
+        std::vector<uint8_t> presetCells;
         int32_t shiftX{ 0 }; // FUN_0062CC00's offset towards a terrain border, in 1/80 tile
         int32_t shiftY{ 0 };
         std::array<int32_t, 19> cells{}; // cells per terrain family

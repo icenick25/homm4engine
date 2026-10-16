@@ -147,12 +147,24 @@ namespace Game::Spells
         return school >= 0 && school < 5 ? 22 + school * 3 : -1;
     }
 
-    int32_t powerPercent( const int32_t spell, const int32_t schoolPowerMastery, const int32_t sorceryMastery )
+    int32_t powerPercent( const int32_t spell, const int32_t schoolPowerMastery, const int32_t sorceryMastery, const int32_t ownerBonus )
     {
-        int32_t percent = 100 + ( std::clamp( schoolPowerMastery, -1, 4 ) + 1 ) * 20;
+        int32_t percent = 100 + ( std::clamp( schoolPowerMastery, -1, 4 ) + 1 ) * 20 + ownerBonus;
         if ( info( spell ).damage )
             percent += ( std::clamp( sorceryMastery, -1, 4 ) + 1 ) * 20; // 0x00989110: 0, 20 .. 100
         return percent;
+    }
+
+    int32_t grailBonus( const int32_t school )
+    {
+        static constexpr std::array<int32_t, 5> bonus{ 50, 50, 50, 50, 25 }; // 0x009708EC
+        return school >= 0 && school < 5 ? bonus[static_cast<size_t>( school )] : 0;
+    }
+
+    bool masteryAllows( const int32_t spell, const int32_t schoolMagicMastery )
+    {
+        const int32_t level = info( spell ).level;
+        return level > 0 && level <= schoolMagicMastery + 1;
     }
 
     std::string iconResource( const int32_t school, const int32_t size )
