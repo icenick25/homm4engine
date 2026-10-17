@@ -32,6 +32,7 @@
 #include "adv_object_model.h"
 #include "combat_effects.h"
 #include "combat_melee.h"
+#include "combat_siege.h"
 #include "configuration.h"
 #include "game_assets.h"
 #include "terrain_transition_builder.h"
@@ -377,6 +378,19 @@ namespace CombatTurns
         return result;
     }
 
+    std::vector<bool> quicksandCells;
+
+    void setQuicksand( const std::vector<bool> & cells )
+    {
+        quicksandCells = cells;
+    }
+
+    bool quicksandAt( const int32_t row, const int32_t col )
+    {
+        const int32_t at = cellIndex( row, col );
+        return at >= 0 && static_cast<size_t>( at ) < quicksandCells.size() && quicksandCells[static_cast<size_t>( at )];
+    }
+
     Reach search( const CombatArmies::Armies & armies, const size_t figureIndex, const std::vector<CombatObstacles::Obstacle> & obstacles )
     {
         Reach reach;
@@ -406,15 +420,33 @@ namespace CombatTurns
                     }
         };
         // C16b (COMBAT.md 30h), FUN_0060CC00: the closed gate (type 34) stops only the attackers - a defender's walk opens it (a broken
-        // gate blocks nobody: its art is not blocking).
+        // gate blocks nobody: its art is not blocking). An open gate - held by a defender standing in it - lets everyone through.
         for ( const CombatObstacles::Obstacle & obstacle : obstacles )
-            if ( obstacle.blocking && !obstacle.flat && !( obstacle.type == 34 && armies.figures[figureIndex].side == 1 ) )
+            if ( obstacle.blocking && !obstacle.flat
+                 && !( obstacle.type == 34 && ( armies.figures[figureIndex].side == 1 || !CombatSiege::gateClosed() ) ) )
                 for ( const auto & [r, c] : CombatObstacles::cellsOf( obstacle ) )
                     taken[static_cast<size_t>( cellIndex( r, c ) )] = true;
         for ( size_t i = 0; i < armies.figures.size(); ++i )
-            if ( i != figureIndex && alive( armies.figures[i] ) )
+            if ( i != figureIndex && alive( armies.figures[i] ) ) {
+                // C16d, FUN_0060E4A0: a stack on a tower holds the whole tower.
+                if ( armies.figures[i].raised ) {
+                    const int32_t tower = CombatSiege::towerAt( armies.figures[i].row, armies.figures[i].col, armies.figures[i].size );
+                    for ( const auto & [r, c] : CombatSiege::towerCells( tower ) )
+                        if ( const int32_t at = cellIndex( r, c ); at >= 0 )
+                            taken[static_cast<size_t>( at )] = true;
+                }
                 takeFootprint( armies.figures[i].row, armies.figures[i].col, armies.figures[i].size );
+            }
 
+        // C16d: the places where the mover would stand on an archer tower (FUN_0060E4A0's flag 0x20 for a free tower).
+        std::vector<bool> onTower;
+        for ( int32_t r = 0; r < static_cast<int32_t>( rows.size() ); ++r )
+            for ( int32_t c = rows[static_cast<size_t>( r )].first; c < rows[static_cast<size_t>( r )].second; ++c )
+                if ( CombatSiege::towerAt( r, c, mover.size ) >= 0 ) {
+                    if ( onTower.empty() )
+                        onTower.assign( count, false );
+                    onTower[static_cast<size_t>( cellIndex( r, c ) )] = true;
+                }
         // Where the mover's disk fits.
         const std::vector<uint8_t> mask = CombatObstacles::footprint( mover.size );
         for ( int32_t r = 0; r < static_cast<int32_t>( rows.size() ); ++r )
@@ -495,10 +527,28 @@ namespace CombatTurns
                 const int32_t next = cellIndex( r + TerrainTransitionBuilder::directions[d].first, c + TerrainTransitionBuilder::directions[d].second );
                 if ( next < 0 || ( !crosses && !reach.standable[static_cast<size_t>( next )] ) )
                     continue;
-                uint32_t step = 100 + ( extra[d] ? static_cast<uint32_t>( std::max( reach.movement, 0 ) >> 2 ) : 0 );
+                // C16d (COMBAT.md 30j), FUN_0060D610 with the tower flag 0x20: within a tower free; off it 400 when the move starts there,
+                // else the whole movement (no way across a tower).
+                uint32_t base = 100;
+                if ( !onTower.empty() && onTower[static_cast<size_t>( at )] )
+                    base = onTower[static_cast<size_t>( next )] ? 0 : cost == 0 ? 400 : static_cast<uint32_t>( std::max( reach.movement, 0 ) );
+                uint32_t step = base + ( extra[d] ? static_cast<uint32_t>( std::max( reach.movement, 0 ) >> 2 ) : 0 );
                 if ( ( d & 1 ) != 0 )
                     step += step >> 1;
-                const uint32_t total = cost + step;
+                uint32_t total = cost + step;
+                // S4e (COMBAT.md 28k): a walker whose footprint comes onto Quicksand there spends the rest of the turn's movement (its help: "a full
+                // turn to move through"; 🟡 the original's own cost not traced).
+                if ( !crosses && !quicksandCells.empty() && reach.movement > 0 ) {
+                    bool sinks = false;
+                    const auto [nr, nc] = cells[static_cast<size_t>( next )];
+                    for ( int32_t i = 0; i < mover.size && !sinks; ++i )
+                        for ( int32_t j = 0; j < mover.size && !sinks; ++j )
+                            sinks = mask[static_cast<size_t>( i * mover.size + j )] && quicksandAt( nr + i, nc + j );
+                    if ( sinks ) {
+                        const uint32_t turn = static_cast<uint32_t>( reach.movement );
+                        total = std::max( total, ( cost / turn + 1 ) * turn );
+                    }
+                }
                 if ( total >= reach.cost[static_cast<size_t>( next )] ) // no movement limit: later turns too (FUN_005714A0)
                     continue;
                 reach.cost[static_cast<size_t>( next )] = total;
@@ -628,6 +678,9 @@ namespace CombatTurns
         if ( _figure < 0 )
             return false;
         CombatArmies::Figure & walker = armies.figures[static_cast<size_t>( _figure )];
+        // C16d: FUN_005F6C50 - a stack leaving a tower comes down as it starts; FUN_007DD8D0 -> FUN_005F6C00 raises it where it arrives.
+        walker.raised = false;
+        walker.raise = 0;
         int32_t elapsed = static_cast<int32_t>( timeMs - _start );
         int32_t covered = 0;
         const Phase * current = nullptr;
@@ -650,6 +703,7 @@ namespace CombatTurns
             walker.x16 = walker.y16 = -1;
             walker.action = "wait";
             walker.frame = -1;
+            CombatSiege::settle( walker );
             _figure = -1;
             return false;
         }

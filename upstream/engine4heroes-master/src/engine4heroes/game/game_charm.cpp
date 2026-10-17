@@ -31,17 +31,17 @@
 namespace
 {
     // FUN_00732140: Charm's value (skill 0x1A) is the table at 0x009891E8 by mastery (none 0, then 15 / 20 / 25 / 30 / 35),
-    // Diplomacy's (0x14) twice that. 🟡 Both add the hero's artifacts (FUN_007254D0), not in the engine yet.
+    // Diplomacy's (0x14) twice that; both + the hero's artifacts (FUN_007254D0, I4).
     constexpr std::array<int32_t, 6> charmValues{ 0, 15, 20, 25, 30, 35 };
 
     int32_t charmValue( const Game::Charm::Member & hero )
     {
-        return charmValues[static_cast<size_t>( std::clamp( hero.charm, -1, 4 ) + 1 )];
+        return charmValues[static_cast<size_t>( std::clamp( hero.charm, -1, 4 ) + 1 )] + hero.charmBonus;
     }
 
     int32_t diplomacyValue( const Game::Charm::Member & hero )
     {
-        return charmValues[static_cast<size_t>( std::clamp( hero.diplomacy, -1, 4 ) + 1 )] * 2;
+        return charmValues[static_cast<size_t>( std::clamp( hero.diplomacy, -1, 4 ) + 1 )] * 2 + hero.diplomacyBonus;
     }
 
     // FUN_00641BD0: the army's living hero with the highest value (the first of equal ones; none when every value is 0).

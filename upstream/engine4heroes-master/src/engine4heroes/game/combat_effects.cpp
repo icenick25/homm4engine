@@ -26,6 +26,7 @@
 #include "adv_actor_model.h"
 #include "combat_melee.h"
 #include "combat_turns.h"
+#include "game_artifact_effects.h"
 #include "game_spells.h"
 #include "game_town.h"
 
@@ -119,6 +120,25 @@ namespace CombatEffects
                                   figure.effects.end() );
             return;
         }
+        // S5 (COMBAT.md 28i), FUN_005F0220 case 0x1B: Dispel removes every effect that can be dispelled (not flag 0x400000) and is not kept;
+        // case 3: Anti-Magic does the same and is kept (then nothing may be cast on the stack, canAffect).
+        if ( spell == DISPEL || spell == ANTI_MAGIC ) {
+            figure.effects.erase( std::remove_if( figure.effects.begin(), figure.effects.end(),
+                                                  []( const Figure::SpellEffect & effect ) { return !Game::Spells::info( effect.spell ).cannotBeDispelled; } ),
+                                  figure.effects.end() );
+            syncSide( figure );
+            if ( spell == DISPEL )
+                return;
+        }
+        // Case 0x4C: Mana gives the stack its power in spell points and is not kept.
+        if ( spell == MANA ) {
+            ( figure.stack.hero ? figure.stack.spellPoints : figure.spellPoints ) += power; // 🟡 not capped (+0x38 raised as is)
+            return;
+        }
+        // Case 0x87: Necromancy Ward ends the raising spells' effects on the stack - Animate Dead, Death Call and the three Raise spells.
+        if ( spell == NECROMANCY_WARD )
+            for ( const int32_t raised : { 2, 0x18, 0x7C, 0x7D, 0x7E } )
+                remove( figure, raised );
         static const std::array<std::pair<int32_t, std::array<int32_t, 2>>, 13> opposites{ { { BERSERK, { SONG_OF_PEACE, -1 } },
                                                                                              { SONG_OF_PEACE, { BERSERK, -1 } },
                                                                                              { BLESS, { CURSE, -1 } },
@@ -200,6 +220,9 @@ namespace CombatEffects
         // FUN_005B37D0 (S4c: Sanctuary and Anti-Magic as well).
         if ( CombatMelee::hasAbility( target, "magic_immunity" ) || target.hasEffect( SANCTUARY ) || target.hasEffect( ANTI_MAGIC ) )
             return false;
+        // ARTIFACTS.md 8b: the spells its heroes' artifacts make it immune to (kind 17: Mind Shield, the Badge of Courage, the Helm of Vision ..).
+        if ( target.stack.immunities.count( spell ) != 0 )
+            return false;
         if ( info.fire && CombatMelee::hasAbility( target, "fire_resistance" ) )
             return false;
         if ( info.cold && CombatMelee::hasAbility( target, "cold_resistance" ) )
@@ -270,6 +293,9 @@ namespace CombatEffects
     int32_t speed( const Figure & figure )
     {
         int32_t value = figure.stack.speed;
+        // FUN_005EDA70: the Speed Potion's + 3 (speed only, not movement), then Haste / Speed's own + 3 - the two add up.
+        if ( figure.hasEffect( SPEED_POTION ) )
+            value += 3;
         if ( figure.hasEffect( HASTE ) || figure.hasEffect( SPEED ) )
             value += 3;
         if ( figure.hasEffect( AGING ) )
@@ -307,6 +333,47 @@ namespace CombatEffects
             return figure.hasEffect( SORROW ) ? -10 : 10;
         // Morale +5, Despair -10 add to the stack's own.
         return ( figure.hasEffect( MORALE ) ? 5 : 0 ) - ( figure.hasEffect( DESPAIR ) ? 10 : 0 );
+    }
+
+    int32_t hitPoints( const Figure & figure, const int32_t base )
+    {
+        int32_t value = base;
+        for ( const int32_t spell : { GIANT_STRENGTH, HEALTH_BOOST, PRAYER } )
+            if ( figure.hasEffect( spell ) )
+                value += ( value + 2 ) >> 2;
+        if ( figure.hasEffect( DRAGON_STRENGTH ) )
+            value *= 2;
+        return value;
+    }
+
+    int32_t damage( const Figure & figure, const int32_t base, const bool high )
+    {
+        int32_t value = figure.hasEffect( DRAGON_STRENGTH ) ? base * 2 : base;
+        for ( const int32_t spell : { STRENGTH, GIANT_STRENGTH } )
+            if ( figure.hasEffect( spell ) )
+                value += high ? ( value + 3 ) / 4 : value / 4;
+        return value;
+    }
+
+    int32_t guardianAngelPower( const Figure & figure )
+    {
+        return Game::Spells::power( GUARDIAN_ANGEL, figure.stack.hero ? std::max( figure.stack.level, 1 ) : 0, 100 );
+    }
+
+    int32_t guardianAngel( Figure & figure, const int32_t killed )
+    {
+        for ( auto at = figure.effects.begin(); at != figure.effects.end(); ++at ) {
+            if ( at->spell != GUARDIAN_ANGEL )
+                continue;
+            const int32_t room = std::max( 0, figure.startCount - figure.lostForGood - figure.stack.count );
+            const int32_t back = std::max( 0, std::min( { killed, at->power, room } ) );
+            figure.stack.count += back;
+            at->power -= back;
+            if ( at->power <= 0 )
+                figure.effects.erase( at );
+            return back;
+        }
+        return 0;
     }
 
     bool cowardBlocks( const Figure & attacker, const Figure & target )
@@ -349,6 +416,8 @@ namespace CombatEffects
         if ( figure.stack.hero ) {
             static constexpr std::array<int32_t, 6> byMastery{ 0, 30, 50, 70, 80, 100 };
             base = byMastery[static_cast<size_t>( std::clamp( figure.stack.resistance, -1, 4 ) + 1 )];
+            // I3, FUN_00733850 -> FUN_00725B90: the worn artifacts' resistance takes its share of the rest.
+            base += Game::ArtifactEffects::magicResistance( figure.stack.equipped ) * ( 100 - base ) / 100;
         }
         else if ( CombatMelee::hasAbility( figure, "magic_immunity" ) )
             base = 100;
@@ -356,6 +425,9 @@ namespace CombatEffects
             base = 75;
         else if ( figure.stack.creature == 17 || figure.stack.creature == 18 || figure.stack.creature == 67 || figure.stack.creature == 73 )
             base = 50; // dwarf, earth elemental, goblin knight, mega dragon
+        // I3 (ARTIFACTS.md 5d): the side's best hero's artifacts for this stack (Cape of Protection ..; 🟡 how it meets the stack's own is
+        // not traced - taken as the hero's own, a share of the rest).
+        base = std::min( 100, base + figure.stack.resistancePercent * ( 100 - base ) / 100 );
         int32_t open = 100 - base;
         if ( figure.hasEffect( 0x4B ) ) // Magic Resistance
             open -= open >> 1;

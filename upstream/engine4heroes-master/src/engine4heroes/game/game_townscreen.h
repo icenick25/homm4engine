@@ -269,6 +269,10 @@ namespace Game
         // A hero's mastery of a skill (by MapData::heroes index and skill id; -1: does not have it).
         // Choose Governor looks for Nobility with it. Empty: no hero has any skill.
         std::function<int32_t( int32_t heroIndex, int32_t skill )> heroSkillMastery;
+        // I4 (ARTIFACTS.md 6): a hero's recruiting discount, percent off the gold (FUN_007266D0: its worn artifacts' best, the Purse
+        // of Pennypinching 10). A dwelling's price takes the best of the garrison's and the gate's heroes (FUN_008B50D0 asks
+        // FUN_00641CC0 for both). Empty: none.
+        std::function<int32_t( int32_t heroIndex )> heroRecruitDiscount;
         // K5 (SKILLS.md 12): governors. `attachGovernors` lets the heroes of the town's rows join the town by themselves
         // (FUN_006420B0 -> FUN_00732D70; the screen calls it as the rows change). `governorCandidates`: Choose Governor's list
         // (FUN_008BBC60 / FUN_0069EC20) - the rows' heroes with Nobility, best first. `appointGovernor` (FUN_0069DEE0): the
@@ -692,6 +696,15 @@ namespace Game
     // (the scroll bar, the wheel), Standard / Campaign switch the table, Reset (confirm_reset.high_score) brings back the defaults,
     // OK closes. The entry just put in ("fresh") has its player name typed in place. The tables are saved when they changed.
     void showHighScoreDialog( HighScores::Tables & tables, bool campaign );
+
+    // I10 (ARTIFACTS.md 8): the spoils of a won battle for a human winner (heroes4.exe FUN_00674E90, layers.dialog.booty): the beaten
+    // side's artifacts five at a time (the arrows scroll with more), the winning army's rings below. A spoil clicked is lifted onto the
+    // pointer and dropped on a ring: `give(slot, artifact)` hands it over (false: refused, it goes back). OK leaves the rest in `booty`
+    // (the caller gives them as FUN_007FB560 does). Right click: a spoil's help. `title` / `body`: an artifact pile's (FUN_00432660)
+    // instead of post_combat_booty's.
+    void showBootyDialog( std::vector<std::string> & booty, const TownArmy & army, const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52,
+                          const std::function<bool( int32_t slot, const std::string & artifact )> & give, const std::string & title = {},
+                          const std::string & body = {} );
 
     // The adventure map's Blacksmith (heroes4.exe FUN_00435A50 -> FUN_00670D90; ADVENTURE_MAP.md 56a):
     // layers.dialog.blacksmith.layout around the blacksmith.generic shelves, `gear` on the top row

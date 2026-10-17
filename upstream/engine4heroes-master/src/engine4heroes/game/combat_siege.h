@@ -29,6 +29,11 @@ namespace CombatObstacles
     struct Obstacle;
 }
 
+namespace CombatArmies
+{
+    struct Figure;
+}
+
 // Sieges (COMBAT.md 30, COMBAT_PLAN.md C16). A battle against a town with a Fort, Citadel or Castle is fought before its
 // walls: heroes4.exe's battlefield (FUN_00560150 / FUN_005617C0) takes the town's castle level (battlefield +0x60) and the
 // layout `castle.<faction>.<fort / citadel / castle>` - which castle pieces (walls, gate, posts, corner tower, keep, paved
@@ -48,6 +53,7 @@ namespace CombatSiege
         bool blocking{ false };
         bool flat{ false };
         int32_t type{ 37 };
+        int32_t raise{ 0 }; // the header's +0x08 byte: how high a stack stands on it (an archer tower: 138)
     };
 
     struct Castle
@@ -131,9 +137,26 @@ namespace CombatSiege
     // walls (type 36) and under the gate (34), and the castle level's factor 0x0097CB68 (1.0, 1.25, 1.5, 2.0).
     void setWalls( int32_t level, const std::vector<std::pair<int32_t, int32_t>> & wallCells, const std::vector<std::pair<int32_t, int32_t>> & gateCells );
     void setGateClosed( bool closed );
+    bool gateClosed();
+    // C16c: battlefield +0x5C, the castle's front row (the largest piece row; the wall line), or 0 without walls.
+    void setFront( int32_t front );
+    // FUN_0057B7F0: a castle stands and the row lies inside it (above its front row).
+    bool inside( int32_t row );
+    // FUN_0056FF60's wall test: a cell under a castle wall (type 36) or under the closed gate.
+    bool wallAt( int32_t row, int32_t col );
     // FUN_00570350: a castle wall - or the closed gate - on the line from one point to another (1/16 cell): 0 none, 1 when the line
     // runs down the rows (out of the castle), 2 up them (into it).
     int32_t wallBetween( int32_t fromX16, int32_t fromY16, int32_t toX16, int32_t toY16 );
     // FUN_0057BA30: the castle level's wall factor.
     double wallFactor();
+
+    // C16d (COMBAT.md 30j): the archer towers (type 35 pieces) of the battle's castle - set with the walls.
+    void setTowers( const Castle & castle );
+    // FUN_00577960: the tower a footprint of `size` anchored at (row, col) lies on (any of its cells on the tower's), or -1.
+    int32_t towerAt( int32_t row, int32_t col, int32_t size );
+    // A tower's cells (its rectangle, as the castle pieces block) and its centre (1/16 cell).
+    std::vector<std::pair<int32_t, int32_t>> towerCells( int32_t tower );
+    std::pair<int32_t, int32_t> towerCentre( int32_t tower );
+    // FUN_005F6C00 / FUN_005F6C50: a stack on a tower stands raised by the tower's height; off it, on the ground.
+    void settle( CombatArmies::Figure & figure );
 }

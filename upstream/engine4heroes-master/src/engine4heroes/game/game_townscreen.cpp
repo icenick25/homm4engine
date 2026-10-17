@@ -1389,6 +1389,8 @@ namespace
         H4Map::PlacedObject * town{ nullptr };
         Materials * materials{ nullptr };
         bool viewerOwns{ false };
+        // I4: the recruiting discount of the heroes in the town, percent off the gold (FUN_008B50D0 -> FUN_00641CC0). Empty: none.
+        std::function<int32_t()> discount;
     };
 
     // What Purchase <building>'s "requirements" line says (FUN_005A3620): built - built_building;
@@ -2015,8 +2017,10 @@ namespace
         if ( noRoom( *creature ) )
             return 0;
         const bool portal = building == Game::Town::CREATURE_PORTAL;
-        const int32_t count = runRecruitCount( *creature, Game::Town::available( *context.town, building ), Game::Town::maxRecruit( *context.town, building, *context.materials ),
-                                               Game::Town::unitCost( *creature ), *context.materials, portal ? context.town : nullptr );
+        const int32_t discount = context.discount ? context.discount() : 0;
+        const int32_t count = runRecruitCount( *creature, Game::Town::available( *context.town, building ),
+                                               Game::Town::maxRecruit( *context.town, building, *context.materials, discount ), Game::Town::unitCost( *creature, discount ),
+                                               *context.materials, portal ? context.town : nullptr );
         if ( count <= 0 )
             return 0;
         // The portal's creature may have changed in its dialog: FUN_008B13B0 checks the room again.
@@ -2025,7 +2029,7 @@ namespace
             if ( picked == nullptr || noRoom( *picked ) )
                 return 0;
         }
-        return Game::Town::recruit( *context.town, building, count, *context.materials );
+        return Game::Town::recruit( *context.town, building, count, *context.materials, discount );
     }
 
     // The castle window (heroes4.exe t_castle_window, FUN_005C1A90; TOWN_SCREEN.md 4g). Every card
@@ -2259,7 +2263,8 @@ namespace
                     if ( !Game::Town::garrisonHasRoom( *context.town, creature->id ) )
                         continue;
                     anyRoom = true;
-                    const int32_t count = Game::Town::recruit( *context.town, building, Game::Town::available( *context.town, building ), *context.materials );
+                    const int32_t count = Game::Town::recruit( *context.town, building, Game::Town::available( *context.town, building ), *context.materials,
+                                                               context.discount ? context.discount() : 0 );
                     // Each one bought: the creature in its ring over the number (FUN_0055D220(creature, count, 0)).
                     if ( count > 0 )
                         hired.push_back( creatureRingPicture( creature, std::to_string( count ) ) );
@@ -5267,6 +5272,19 @@ namespace Game
         }
         else {
             purchase.viewerOwns = context.viewer >= 0 && context.viewer == static_cast<int32_t>( purchase.town->owner );
+            // I4: the best hero's discount of the garrison and the army at the gate (FUN_008B50D0 asks FUN_00641CC0 for both).
+            if ( context.heroRecruitDiscount )
+                purchase.discount = [&context]() {
+                    int32_t best = 0;
+                    for ( const auto & [creature, count] : context.town->townGarrison )
+                        if ( creature == H4Map::PlacedObject::TOWN_GARRISON_HERO && count >= 0 )
+                            best = std::max( best, context.heroRecruitDiscount( count ) );
+                    if ( context.visitors != nullptr )
+                        for ( const TownArmySlot & slot : *context.visitors )
+                            if ( slot.hero && slot.heroIndex >= 0 )
+                                best = std::max( best, context.heroRecruitDiscount( slot.heroIndex ) );
+                    return best;
+                };
         }
         const auto visible = [&purchase]() { return Town::visibleBuildings( purchase.town->townBuilt ); };
 
@@ -9627,6 +9645,155 @@ namespace Game
                 redraw();
             }
         }
+        engine4heroes::Copy( under, display );
+        display.render();
+    }
+
+    void showBootyDialog( std::vector<std::string> & booty, const TownArmy & army, const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52,
+                          const std::function<bool( int32_t slot, const std::string & artifact )> & give, const std::string & title, const std::string & body )
+    {
+        if ( booty.empty() )
+            return;
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        Game::WindowLayer windowLayer( false );
+        DialogView view;
+        if ( !prepareDialog( view, "", "booty", display.width(), display.height() ) )
+            return;
+        // "Ignore" is the icons' hit area, not art.
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return view.layout.pieces[i].name == "ignore"; } ),
+                               view.layout.art.end() );
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        const auto buttonArea = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Button * b = view.layout.button( name );
+            if ( b == nullptr )
+                return std::nullopt;
+            return engine4heroes::Rect{ b->area.x + view.offsetX, b->area.y + view.offsetY, b->area.width, b->area.height };
+        };
+        std::array<std::optional<engine4heroes::Rect>, 5> icons;
+        for ( size_t i = 0; i < icons.size(); ++i )
+            icons[i] = areaOf( "icon_" + std::to_string( i + 1 ) );
+        const std::optional<engine4heroes::Rect> left = buttonArea( "left" ), right = buttonArea( "right" ), ok = buttonArea( "ok_button" );
+        // The winner's army in one ring row (FUN_006439C0, style 0) at Creature_Rings, centred in its height.
+        const std::optional<engine4heroes::Rect> ringBox = areaOf( "creature_rings" );
+        const Piece * leftRing = townRingArt().find( "left" );
+        const engine4heroes::Point ringOrigin{ ringBox ? ringBox->x : -1000,
+                                               ringBox ? ringBox->y + ( leftRing != nullptr ? ( ringBox->height - leftRing->sprite.height() ) / 2 : 0 ) : -1000 };
+        engine4heroes::Image scratch( 1, 1 );
+        const std::array<engine4heroes::Rect, 7> rings = drawRingRow( scratch, 0, ringOrigin, false );
+        // FUN_00676190: five spoils from the scroll offset (+0x124), the one lifted (+0x128) left out of its place; the arrows only with
+        // more than five.
+        size_t offset = 0;
+        int32_t lifted = -1;
+        std::vector<engine4heroes::Sprite> pictures;
+        for ( const std::string & artifact : booty )
+            pictures.push_back( artifactIcon( artifact ) );
+        const auto shown = [&]( const size_t place ) -> int32_t {
+            const size_t index = offset + place;
+            return index < booty.size() && static_cast<int32_t>( index ) != lifted ? static_cast<int32_t>( index ) : -1;
+        };
+        const std::string text = !body.empty() ? body
+                                               : Game::Town::stringsText( booty.size() == 1 ? "post_combat_booty_text_singular" : "post_combat_booty_text_plural" );
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            if ( const auto area = areaOf( "title" ) )
+                drawCentred( !title.empty() ? title : Game::Town::stringsText( "post_combat_booty_title" ), *area, engine4heroes::FontSize::LARGE,
+                             engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "text" ) )
+                drawCentred( text, *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            for ( size_t place = 0; place < icons.size(); ++place )
+                if ( const int32_t index = shown( place ); index >= 0 && icons[place] ) {
+                    const engine4heroes::Sprite & picture = pictures[static_cast<size_t>( index )];
+                    engine4heroes::Blit( picture, display, icons[place]->x + ( icons[place]->width - picture.width() ) / 2,
+                                         icons[place]->y + ( icons[place]->height - picture.height() ) / 2 );
+                }
+            drawRingRow( display, 0, ringOrigin, true );
+            for ( size_t i = 0; i < 7; ++i )
+                if ( !army[i].empty() )
+                    drawStack( display, army[i], rings[i], &portrait52 );
+            display.render();
+        };
+        const auto release = [&]() {
+            lifted = -1;
+            Cursor::Get().SetThemes( Cursor::POINTER, true );
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return;
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            bool changed = false;
+            if ( ok && clickSound( events, *ok ) )
+                break;
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) || events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) )
+                break;
+            if ( booty.size() > 5 && left && clickSound( events, *left ) && offset > 0 ) {
+                --offset;
+                changed = true;
+            }
+            if ( booty.size() > 5 && right && clickSound( events, *right ) && offset + 5 < booty.size() ) {
+                ++offset;
+                changed = true;
+            }
+            // Right click on a spoil: its help (the army screen's, I1).
+            if ( events.MouseClickRight() ) {
+                for ( size_t place = 0; place < icons.size(); ++place )
+                    if ( const int32_t index = shown( place ); index >= 0 && icons[place] && events.isMouseCursorPosInArea( *icons[place] ) ) {
+                        const std::string & artifact = booty[static_cast<size_t>( index )];
+                        showRightClickHelp( artifactDisplayName( artifact ) + ": " + artifactHelpText( artifact ), icons[place]->x + icons[place]->width / 2,
+                                            icons[place]->y + icons[place]->height );
+                    }
+                changed = true;
+            }
+            if ( events.MouseClickLeft() ) {
+                bool used = false;
+                // A lifted spoil goes to the ring it is dropped on (FUN_00642F80: any stack - a hero takes it as a find, a creature carries it).
+                if ( lifted >= 0 ) {
+                    for ( size_t i = 0; i < 7 && !used; ++i )
+                        if ( !army[i].empty() && events.isMouseCursorPosInArea( rings[i] ) && give && give( static_cast<int32_t>( i ), booty[static_cast<size_t>( lifted )] ) ) {
+                            booty.erase( booty.begin() + lifted );
+                            pictures.erase( pictures.begin() + lifted );
+                            offset = std::min( offset, booty.size() > 5 ? booty.size() - 5 : size_t{ 0 } );
+                            used = true;
+                        }
+                    release();
+                    changed = true;
+                    if ( booty.empty() )
+                        break;
+                }
+                else
+                    for ( size_t place = 0; place < icons.size() && !used; ++place )
+                        if ( const int32_t index = shown( place ); index >= 0 && icons[place] && events.isMouseCursorPosInArea( *icons[place] ) ) {
+                            lifted = index;
+                            const engine4heroes::Sprite & picture = pictures[static_cast<size_t>( index )];
+                            Cursor::Get().setCustomImage( picture, { picture.width() / 2, picture.height() / 2 } );
+                            used = true;
+                            changed = true;
+                        }
+            }
+            // The buttons' highlighted / pressed looks follow the pointer.
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const std::optional<engine4heroes::Rect> & area : { ok, left, right } )
+                if ( area && events.isMouseCursorPosInArea( *area ) )
+                    hover = *area;
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        release();
         engine4heroes::Copy( under, display );
         display.render();
     }

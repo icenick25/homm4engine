@@ -42,6 +42,9 @@ namespace Game::Charm
         int32_t level{ 1 };
         int32_t charm{ -1 };
         int32_t diplomacy{ -1 };
+        // I4: what the hero's worn artifacts add to each value (FUN_007254D0, kind 50: the Necklace of Charm 5, the Statesman's Medal 10).
+        int32_t charmBonus{ 0 };
+        int32_t diplomacyBonus{ 0 };
         bool alive{ true };
         // The alignment on heroes4.exe's wheel (FUN_0051ECF0): 0 life, 1 order, 2 death, 3 chaos, 4 nature, 5 might.
         // A creature's is looked up when this is -1.

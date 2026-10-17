@@ -106,6 +106,10 @@ namespace CombatTurns
     // FUN_0060CC00 / FUN_0060D610 for one figure.
     Reach search( const CombatArmies::Armies & armies, size_t figure, const std::vector<CombatObstacles::Obstacle> & obstacles );
 
+    // S4e (COMBAT.md 28k): the battle's Quicksand cells (by cellIndex; empty: none) - a walker coming onto them ends its turn's movement there.
+    void setQuicksand( const std::vector<bool> & cells );
+    bool quicksandAt( int32_t row, int32_t col );
+
     // A cell index of the combat grid, or -1.
     int32_t cellIndex( int32_t row, int32_t col );
 

@@ -30,6 +30,7 @@
 #include <sstream>
 
 #include "combat_effects.h"
+#include "game_spells.h"
 #include "combat_turns.h"
 
 namespace
@@ -50,6 +51,15 @@ namespace
     Spot spotOf( const Figure & figure )
     {
         return { figure.row, figure.col, figure.size, figure.facing };
+    }
+
+    // FUN_005ED1D0 / FUN_005EE850 (COMBAT.md 17a): the creatures Guardian Angel would bring back (its slot's +0x354), 0 without it.
+    int32_t angelPower( const Figure & figure )
+    {
+        for ( const Figure::SpellEffect & effect : figure.effects )
+            if ( effect.spell == CombatEffects::GUARDIAN_ANGEL )
+                return effect.power;
+        return 0;
     }
 
     int32_t angleDifference( const int32_t a, const int32_t b )
@@ -239,9 +249,9 @@ namespace
             if ( !numbers( f, n ) )
                 return 0;
             const int32_t hp = std::max( n.hitPoints, 1 );
-            // 🟡 The absorbing spell effects 0x10 / 0x44 and 0x35's saved creatures are not taken off.
+            // 🟡 The absorbing spell effects 0x10 / 0x44 are not taken off; Guardian Angel's power is (COMBAT.md 17a - the kills can go below 0).
             const int32_t total = damage + f.wounds;
-            const int32_t kills = std::min( total / hp, f.stack.count );
+            const int32_t kills = std::min( total / hp - angelPower( f ), f.stack.count );
             double v = damage * 0.75 + ( total - kills * hp ) * 0.25 + kills * hp * 0.5;
             v *= worth( i );
             if ( f.hasEffect( CombatEffects::HYPNOTIZE ) || f.hasEffect( CombatEffects::CHARM ) || f.hasEffect( CombatEffects::BERSERK ) )
@@ -258,7 +268,7 @@ namespace
                 return 0;
             if ( damage < 1 )
                 return f.stack.count;
-            const int32_t killed = ( f.wounds + damage ) / std::max( n.hitPoints, 1 );
+            const int32_t killed = ( f.wounds + damage ) / std::max( n.hitPoints, 1 ) - angelPower( f ); // COMBAT.md 17a: Guardian Angel's power off
             return std::max( 0, f.stack.count - std::max( killed, 0 ) );
         }
 
@@ -553,6 +563,9 @@ namespace
         size_t _acting;
         Battlefield::BattleRandom & _random;
         int32_t _difficulty;
+    public:
+        const std::vector<CombatAi::SpellCandidate> * _spells{ nullptr }; // S8: the spells it may cast now
+    private:
         std::vector<CombatTurns::Reach> _reaches;
         std::vector<double> _worth;
         std::vector<std::array<double, 2>> _threat;
@@ -716,6 +729,9 @@ namespace
                 const Figure & enemy = figure( e );
                 if ( !enemies( _acting, e ) || !CombatTurns::alive( enemy ) || CombatEffects::attackBlocked( self, enemy ) )
                     continue;
+                // C16c: not at a stack the castle walls hide (FUN_00570960 0).
+                if ( CombatMelee::shotDivisor( _armies, _obstacles, _acting, e ) == 0 )
+                    continue;
                 Candidate next;
                 next.kind = Kind::SHOOT;
                 next.target = static_cast<int32_t>( e );
@@ -753,7 +769,38 @@ namespace
             }
         }
 
-        // 3. 🟡 The spells (FUN_005E0A90) wait for S8; 4. the siege moves (FUN_005E6DB0) for C16.
+        // 3. S8 (COMBAT.md 28j), FUN_005E0A90: the spells it may cast - each candidate's score the value of what it does to every stack it touches
+        // (V, 3g: + for what helps the caster's side, - for what hurts it), plus a flat part in the caster's worth (a summon's hit points), with the
+        // spell's jitter (key 8). The best is cast when it beats the best blow or shot. 🟡 The spell actions' own scores (+0x2C, FUN_005E7610 ->
+        // the class's value object) not traced: the hit-point model of the quick-combat simulator (COMBAT.md 31g) priced by V instead.
+        int32_t bestSpell = -1;
+        double bestSpellSum = 0;
+        if ( _spells != nullptr )
+            for ( size_t s = 0; s < _spells->size(); ++s ) {
+                const CombatAi::SpellCandidate & spell = ( *_spells )[s];
+                double score = spell.flat * worth( _acting );
+                for ( const auto & [index, hitPoints, sign] : spell.effects )
+                    if ( index < _armies.figures.size() )
+                        score += sign * value( index, hitPoints );
+                if ( score <= 0 )
+                    continue;
+                const double sum = score + jitter( score, spell.spell, self.id, 8 );
+                if ( bestSpell < 0 || sum > bestSpellSum ) {
+                    bestSpell = static_cast<int32_t>( s );
+                    bestSpellSum = sum;
+                }
+            }
+        if ( bestSpell >= 0 && ( !have || bestSpellSum > best.sum() ) ) {
+            CombatAi::Decision decision;
+            decision.kind = Kind::CAST;
+            decision.spell = bestSpell;
+            decision.score = bestSpellSum;
+            decision.target = ( *_spells )[static_cast<size_t>( bestSpell )].target;
+            why << "casts " << Game::Spells::info( ( *_spells )[static_cast<size_t>( bestSpell )].spell ).name << " (score " << bestSpellSum << ")";
+            decision.why = why.str();
+            return decision;
+        }
+        // 4. 🟡 The siege moves (FUN_005E6DB0) for C16.
 
         CombatAi::Decision decision;
         if ( !have ) {
@@ -831,7 +878,7 @@ namespace CombatAi
     }
 
     Decision choose( const CombatArmies::Armies & armies, const std::vector<CombatObstacles::Obstacle> & obstacles, const size_t acting,
-                     Battlefield::BattleRandom & random )
+                     Battlefield::BattleRandom & random, const std::vector<SpellCandidate> * spells )
     {
         if ( acting >= armies.figures.size() )
             return {};
@@ -839,98 +886,18 @@ namespace CombatAi
         if ( const char * forced = std::getenv( "H4_COMBAT_DIFFICULTY" ) )
             setDifficulty( std::atoi( forced ) );
         Ai ai( armies, obstacles, acting, random );
+        ai._spells = spells;
         return ai.decide();
     }
 
-    std::vector<Prediction> predict( const CombatArmies::Armies & armies, const std::vector<CombatObstacles::Obstacle> & obstacles )
+    std::vector<Prediction> predict( const CombatArmies::Armies & armies, const std::vector<CombatObstacles::Obstacle> & /*obstacles*/ )
     {
-        CombatArmies::Armies sim = armies;
-        const size_t count = sim.figures.size();
-        std::vector<Prediction> result( count );
-        std::vector<int32_t> start( count );
-        for ( size_t i = 0; i < count; ++i )
-            start[i] = sim.figures[i].stack.count;
-        int32_t round = 0;
-        const auto hurt = [&]( const size_t i, const int32_t damage ) {
-            Figure & f = sim.figures[i];
-            CombatMelee::Numbers n;
-            if ( damage <= 0 || f.stack.count <= 0 || !CombatMelee::numbers( f, n ) )
-                return;
-            const int32_t hp = std::max( n.hitPoints, 1 );
-            const int32_t left = std::max( 0, f.stack.count * hp - f.wounds - damage );
-            const int32_t before = f.stack.count;
-            f.stack.count = ( left + hp - 1 ) / hp;
-            f.wounds = f.stack.count * hp - left;
-            if ( f.stack.count < before && result[i].firstLoss == 100 )
-                result[i].firstLoss = round;
-            if ( f.stack.count == 0 )
-                result[i].death = round;
-        };
-        const auto meleeAverage = [&]( const size_t a, const size_t t ) {
-            const auto [low, high] = CombatMelee::estimate( sim.figures[a], sim.figures[t] );
-            return ( low + high ) / 2;
-        };
-        const auto shotAverage = [&]( const size_t a, const size_t t ) {
-            const auto [low, high] = CombatMelee::shotEstimate( sim, obstacles, a, t );
-            return ( low + high ) / 2;
-        };
-        const auto sideAlive = [&]( const int32_t side ) {
-            return std::any_of( sim.figures.begin(), sim.figures.end(), [side]( const Figure & f ) { return f.side == side && CombatTurns::alive( f ); } );
-        };
-        for ( ; round < 100 && sideAlive( 0 ) && sideAlive( 1 ); ++round ) {
-            std::vector<size_t> order;
-            for ( size_t i = 0; i < count; ++i ) {
-                sim.figures[i].retaliated = false;
-                if ( CombatTurns::alive( sim.figures[i] ) )
-                    order.push_back( i );
-            }
-            std::stable_sort( order.begin(), order.end(), [&]( const size_t a, const size_t b ) { return sim.figures[a].stack.speed > sim.figures[b].stack.speed; } );
-            for ( const size_t i : order ) {
-                Figure & self = sim.figures[i];
-                if ( !CombatTurns::alive( self ) || !CombatMelee::fights( self ) )
-                    continue;
-                const bool shoots = self.stack.ranged && self.shots > 0 && !self.stack.hero;
-                // Its target: the enemy it takes the most hit points from.
-                int32_t target = -1;
-                int32_t mostTaken = -1;
-                for ( size_t e = 0; e < count; ++e ) {
-                    const Figure & enemy = sim.figures[e];
-                    if ( enemy.side == self.side || !CombatTurns::alive( enemy ) || !CombatMelee::fights( enemy ) )
-                        continue;
-                    const int32_t damage = shoots ? shotAverage( i, e ) * CombatMelee::attackCount( self, true )
-                                                  : meleeAverage( i, e ) * CombatMelee::attackCount( self, false );
-                    const int32_t taken = std::min( damage, CombatMelee::totalHitPoints( enemy ) );
-                    if ( taken > mostTaken ) {
-                        mostTaken = taken;
-                        target = static_cast<int32_t>( e );
-                    }
-                }
-                if ( target < 0 )
-                    continue;
-                const size_t t = static_cast<size_t>( target );
-                if ( shoots ) {
-                    for ( int32_t shot = CombatMelee::attackCount( self, true ); shot > 0 && CombatTurns::alive( sim.figures[t] ); --shot ) {
-                        hurt( t, shotAverage( i, t ) );
-                        --self.shots;
-                    }
-                    continue;
-                }
-                const int32_t back = CombatMelee::retaliates( self, sim.figures[t] ) ? meleeAverage( t, i ) : 0;
-                hurt( t, meleeAverage( i, t ) );
-                if ( back > 0 ) {
-                    hurt( i, back );
-                    sim.figures[t].retaliated = true;
-                }
-                for ( int32_t strike = CombatMelee::attackCount( self, false ) - 1; strike > 0 && CombatTurns::alive( self ) && CombatTurns::alive( sim.figures[t] ); --strike )
-                    hurt( t, meleeAverage( i, t ) );
-            }
-        }
-        for ( size_t i = 0; i < count; ++i ) {
-            if ( CombatTurns::alive( sim.figures[i] ) )
-                result[i].death = round;
-            result[i].losses = std::max( 0, start[i] - sim.figures[i].stack.count );
-        }
-        return result;
+        // FUN_0050BF30 -> FUN_0050C050: the quick-combat simulator (CombatSim, COMBAT.md 31) from the battle as it stands. The original's
+        // two jitter draws come from the game's global LCG; here a seed from the figures (the battle's own draws stay untouched).
+        uint32_t seed = 0x6E72u;
+        for ( const Figure & figure : armies.figures )
+            seed = seed * 31u + static_cast<uint32_t>( figure.id ) * 7u + static_cast<uint32_t>( std::max( figure.stack.count, 0 ) );
+        return CombatSim::predict( armies, seed, currentDifficulty );
     }
 
     bool givesUp( const CombatArmies::Armies & armies, const std::vector<CombatObstacles::Obstacle> & obstacles, const size_t acting,

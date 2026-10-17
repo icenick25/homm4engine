@@ -595,9 +595,17 @@ namespace
     void skipRandomCreature( ROStreamBuf & in, H4Map::PlacedObject * out )
     {
         if ( in.get() == 1 ) { // has patrol settings
-            in.get(); // patrol type
-            in.get(); // patrol radius
+            const int32_t patrolType = in.get(); // patrol type
+            const int32_t patrolRadius = in.get(); // patrol radius
+            if ( out != nullptr ) {
+                out->patrolType = static_cast<int16_t>( patrolType );
+                out->patrolRadius = static_cast<uint8_t>( patrolRadius );
+            }
+            if ( std::getenv( "H4_DUMP_PATROL" ) != nullptr )
+                std::cout << "patrol: random monster type " << patrolType << " radius " << patrolRadius << std::endl;
         }
+        else if ( std::getenv( "H4_DUMP_PATROL" ) != nullptr )
+            std::cout << "patrol: random monster none" << std::endl;
         skipObjectEvents( in, 3, out != nullptr ? &out->events : nullptr ); // Encountered, Defeated, Victorious
         skipLinkageObject( in, out );
         const uint32_t minStrength = readU32( in );
@@ -740,9 +748,16 @@ namespace
         H4Map::ArmyStack army;
         const bool hasHero = parseCombatSlots( in, &hero, &army.creatures, &army.slots, &army.heroSlot );
         if ( in.get() == 1 ) { // has patrol settings
-            in.get(); // patrol type
-            in.get(); // patrol radius
+            const int32_t patrolType = in.get(); // patrol type
+            const int32_t patrolRadius = in.get(); // patrol radius
+            army.patrolType = static_cast<int16_t>( patrolType );
+            army.patrolRadius = static_cast<uint8_t>( patrolRadius );
+            // G7 headless (docs/GUARD_PLAN.md): H4_DUMP_PATROL prints each army's patrol settings.
+            if ( std::getenv( "H4_DUMP_PATROL" ) != nullptr )
+                std::cout << "patrol: army of player " << static_cast<int32_t>( player ) << " type " << patrolType << " radius " << patrolRadius << std::endl;
         }
+        else if ( std::getenv( "H4_DUMP_PATROL" ) != nullptr )
+            std::cout << "patrol: army of player " << static_cast<int32_t>( player ) << " none" << std::endl;
         skipObjectEvents( in, 3, &army.events );
         const int8_t shipAlignment = static_cast<int8_t>( in.get() );
         in.get(); // AI importance
@@ -2423,6 +2438,8 @@ namespace H4Map
             stack.player = 6; // neutral: a wandering monster
             stack.creatures.emplace_back( static_cast<uint16_t>( creature ), static_cast<uint16_t>( count ) );
             stack.events = object.events; // M5: the placeholder's Encountered / Defeated / Victorious
+            stack.patrolType = object.patrolType; // G7
+            stack.patrolRadius = object.patrolRadius;
 
             const int32_t leftover = strength - count * value;
             if ( leftover > 0 && !wholeStacks ) {

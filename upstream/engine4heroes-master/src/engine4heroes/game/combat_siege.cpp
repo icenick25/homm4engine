@@ -28,6 +28,7 @@
 #include <set>
 
 #include "adv_object_model.h"
+#include "combat_armies.h"
 #include "combat_obstacles.h"
 #include "game_assets.h"
 
@@ -43,7 +44,9 @@ namespace
         CombatSiege::Castle castle;
         castle.faction = faction;
         castle.level = level;
-        const std::string name = std::string( "castle." ) + factions[static_cast<size_t>( faction )] + "." + levels[static_cast<size_t>( level )] + ".h4d";
+        // C16e: faction -1, a garrison object's walls - the one layout FUN_0057EC90 loads.
+        const std::string name = faction < 0 ? std::string( "castle.garrison.garrison.h4d" )
+                                             : std::string( "castle." ) + factions[static_cast<size_t>( faction )] + "." + levels[static_cast<size_t>( level )] + ".h4d";
         const std::vector<uint8_t> data = Assets::getRawResource( name );
         if ( data.size() < 3 ) {
             std::cerr << "Siege layout " << name << " not found" << std::endl;
@@ -80,6 +83,7 @@ namespace
             piece.height = std::max( header.height, 1 );
             piece.blocking = header.blocking;
             piece.flat = header.flat;
+            piece.raise = header.unknown08;
             piece.type = CombatObstacles::obstacleType( header );
             castle.pieces.push_back( piece );
         }
@@ -110,7 +114,7 @@ namespace CombatSiege
     {
         static const Castle none;
         static std::map<std::pair<int32_t, int32_t>, Castle> cache;
-        if ( faction < 0 || faction >= static_cast<int32_t>( factions.size() ) || level < 1 || level > 3 )
+        if ( faction < -1 || faction >= static_cast<int32_t>( factions.size() ) || level < 1 || level > 3 )
             return none;
         const auto key = std::make_pair( faction, level );
         auto found = cache.find( key );
@@ -144,7 +148,10 @@ namespace CombatSiege
     std::string gateArt( const Gate & gate )
     {
         static constexpr std::array<const char *, 4> states{ "destroyed", "heavy_damage", "light_damage", "intact" };
-        if ( gate.faction < 0 || gate.faction >= static_cast<int32_t>( factions.size() ) )
+        // FUN_005C0140: faction -1 - "garrison.gate." and the state.
+        if ( gate.faction < 0 )
+            return std::string( "combat_object.garrison.gate." ) + states[static_cast<size_t>( std::clamp( gate.state, 0, 3 ) )] + ".h4d";
+        if ( gate.faction >= static_cast<int32_t>( factions.size() ) )
             return {};
         return std::string( "combat_object.castle." ) + factions[static_cast<size_t>( gate.faction )] + "." + levels[static_cast<size_t>( gate.level )]
                + ".gate." + states[static_cast<size_t>( std::clamp( gate.state, 0, 3 ) )] + ".h4d";
@@ -152,7 +159,10 @@ namespace CombatSiege
 
     std::string gateSound( const Gate & gate, const char * name )
     {
-        if ( gate.faction < 0 || gate.faction >= static_cast<int32_t>( factions.size() ) )
+        // FUN_005BFB70: a garrison's gate sounds are "castle.garrison.<name>".
+        if ( gate.faction < 0 )
+            return std::string( "sound.castle.garrison." ) + name + ".h4d";
+        if ( gate.faction >= static_cast<int32_t>( factions.size() ) )
             return {};
         return std::string( "sound." ) + levels[static_cast<size_t>( gate.level )] + "." + factions[static_cast<size_t>( gate.faction )] + "." + name + ".h4d";
     }
@@ -205,6 +215,7 @@ namespace
         std::set<std::pair<int32_t, int32_t>> wall;
         std::set<std::pair<int32_t, int32_t>> gate;
         bool gateClosed{ true };
+        int32_t front{ 0 };
     };
 
     Walls & walls()
@@ -228,6 +239,27 @@ namespace CombatSiege
     void setGateClosed( const bool closed )
     {
         walls().gateClosed = closed;
+    }
+
+    bool gateClosed()
+    {
+        return walls().gateClosed;
+    }
+
+    void setFront( const int32_t front )
+    {
+        walls().front = front;
+    }
+
+    bool inside( const int32_t row )
+    {
+        return walls().level > 0 && row < walls().front;
+    }
+
+    bool wallAt( const int32_t row, const int32_t col )
+    {
+        const Walls & w = walls();
+        return w.wall.count( { row, col } ) != 0 || ( w.gateClosed && w.gate.count( { row, col } ) != 0 );
     }
 
     int32_t wallBetween( const int32_t fromX16, const int32_t fromY16, const int32_t toX16, const int32_t toY16 )
@@ -263,5 +295,87 @@ namespace CombatSiege
     {
         static constexpr std::array<double, 4> factor{ 1.0, 1.25, 1.5, 2.0 }; // 0x0097CB68
         return factor[static_cast<size_t>( walls().level )];
+    }
+}
+
+namespace
+{
+    std::vector<CombatSiege::Piece> & towers()
+    {
+        static std::vector<CombatSiege::Piece> list;
+        return list;
+    }
+}
+
+namespace CombatSiege
+{
+    void setTowers( const Castle & castle )
+    {
+        towers().clear();
+        for ( const Piece & piece : castle.pieces )
+            if ( piece.type == 35 )
+                towers().push_back( piece );
+    }
+
+    std::vector<std::pair<int32_t, int32_t>> towerCells( const int32_t tower )
+    {
+        if ( tower < 0 || static_cast<size_t>( tower ) >= towers().size() )
+            return {};
+        const Piece & piece = towers()[static_cast<size_t>( tower )];
+        CombatObstacles::Obstacle obstacle;
+        obstacle.x16 = piece.x16;
+        obstacle.y16 = piece.y16;
+        obstacle.width = piece.width;
+        obstacle.height = piece.height;
+        return CombatObstacles::cellsOf( obstacle );
+    }
+
+    std::pair<int32_t, int32_t> towerCentre( const int32_t tower )
+    {
+        if ( tower < 0 || static_cast<size_t>( tower ) >= towers().size() )
+            return { 0, 0 };
+        const Piece & piece = towers()[static_cast<size_t>( tower )];
+        return { piece.x16 + piece.width * 8, piece.y16 + piece.height * 8 };
+    }
+
+    int32_t towerAt( const int32_t row, const int32_t col, const int32_t size )
+    {
+        if ( towers().empty() )
+            return -1;
+        static std::vector<uint8_t> disk;
+        static int32_t diskSize = -1;
+        if ( diskSize != size ) {
+            disk = CombatObstacles::footprint( size );
+            diskSize = size;
+        }
+        for ( size_t t = 0; t < towers().size(); ++t ) {
+            // The tower's rectangle as CombatObstacles::cellsOf takes it.
+            const Piece & p = towers()[t];
+            const int32_t r0 = p.x16 >> 4, r1 = ( p.x16 + p.width * 16 + 15 ) >> 4, c0 = p.y16 >> 4, c1 = ( p.y16 + p.height * 16 + 15 ) >> 4;
+            if ( row + size <= r0 || row >= r1 || col + size <= c0 || col >= c1 )
+                continue;
+            for ( int32_t i = 0; i < size; ++i )
+                for ( int32_t j = 0; j < size; ++j )
+                    if ( disk[static_cast<size_t>( i * size + j )] && row + i >= r0 && row + i < r1 && col + j >= c0 && col + j < c1 )
+                        return static_cast<int32_t>( t );
+        }
+        return -1;
+    }
+
+    void settle( CombatArmies::Figure & figure )
+    {
+        // FUN_005F6AC0: raised by the tower's height (its vtable +0x30), +0x9BC set, and centred on the tower (position = tower +
+        // its size x 8 + 1 - the stack's size x 8, in 1/16 cell); FUN_005640A0 moves it there, so its cell becomes that position >> 4.
+        // The + 1 puts its centre a step in front of the tower's: sorted by centres, it is drawn after the tower.
+        const int32_t tower = figure.stack.count > 0 ? towerAt( figure.row, figure.col, figure.size ) : -1;
+        figure.raised = tower >= 0;
+        figure.raise = tower >= 0 ? towers()[static_cast<size_t>( tower )].raise : 0;
+        if ( tower >= 0 ) {
+            const Piece & piece = towers()[static_cast<size_t>( tower )];
+            figure.x16 = piece.x16 + piece.width * 8 + 1 - figure.size * 8;
+            figure.y16 = piece.y16 + piece.height * 8 + 1 - figure.size * 8;
+            figure.row = figure.x16 >> 4;
+            figure.col = figure.y16 >> 4;
+        }
     }
 }

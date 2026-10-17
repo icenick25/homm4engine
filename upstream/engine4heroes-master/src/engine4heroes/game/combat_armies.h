@@ -110,6 +110,11 @@ namespace CombatArmies
         // or Hypnotize is on it (FUN_005F3FC0).
         int32_t startCount{ 0 };
         int32_t lostForGood{ 0 };
+        // S5 (COMBAT.md 28i): creatures Animate Dead raised back into the stack - they vanish when the battle ends.
+        int32_t vanishing{ 0 };
+        // COMBAT.md 17a: what the battle did to Guardian Angel on the army member - 0 nothing, 1 an Immortality cast put it on (FUN_00619D10),
+        // -1 it raised the whole stack from the dead and the member loses it (FUN_005F5100); the last of them counts.
+        int32_t angelOnMember{ 0 };
         int32_t binding{ -1 };
         int32_t boundBy{ -1 };
         bool sideFlipped{ false };
@@ -122,6 +127,9 @@ namespace CombatArmies
         // The mouse (COMBAT.md 10h): a target of the action the mouse points at, with target_shadow under it (+0xB75, FUN_00576BD0), and
         // when a one-shot action - the fidget played when the mouse comes onto the stack (FUN_00571A50) - began (0: none).
         bool targeted{ false };
+        // C16d (COMBAT.md 30j): standing on an archer tower (+0x9BC, FUN_005F6AC0) and how high (the tower's height, px).
+        bool raised{ false };
+        int32_t raise{ 0 };
         uint32_t oneShotStart{ 0 };
 
         bool hasEffect( const int32_t spell ) const

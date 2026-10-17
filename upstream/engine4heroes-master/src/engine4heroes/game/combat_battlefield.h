@@ -119,6 +119,8 @@ namespace Battlefield
         bool town{ false };
         int32_t castleFaction{ -1 };
         int32_t castleLevel{ 0 };
+        // C16f: the defender on a bridge's deck - the presets are the bridge's; no river, no hills; over water the field is water.
+        bool bridge{ false };
     };
 
     struct Field
@@ -141,6 +143,8 @@ namespace Battlefield
         bool sea{ false };
         std::vector<engine4heroes::Sprite> backdrops;
         std::vector<uint8_t> presetCells;
+        // C16f: a bridge battle - FUN_00562C80 with the flag: untouched cells (mask 0) blocked, the deck (mask 1) off the battle area.
+        bool bridge{ false };
         // C16a: a siege's castle (empty in any other battle) - its pieces stand on the field before the obstacles.
         CombatSiege::Castle castle;
         int32_t shiftX{ 0 }; // FUN_0062CC00's offset towards a terrain border, in 1/80 tile

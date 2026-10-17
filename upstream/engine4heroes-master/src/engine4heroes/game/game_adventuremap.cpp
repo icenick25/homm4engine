@@ -30,6 +30,8 @@
 #include "game_charm.h"
 #include "game_highscores.h"
 #include "game_enemy_runs.h"
+#include "game_guard_zones.h"
+#include "game_artifact_effects.h"
 #include "game_inventory.h"
 #include "combat_ai.h"
 #include "combat_effects.h"
@@ -387,6 +389,22 @@ namespace
         return Configuration::instance().isShroudEnabled();
     }
     int32_t pathSightLevel = -1;
+    // G2 (docs/GUARD_PLAN.md, ADVENTURE_MAP.md 64d): the played army's guarded zones on `pathZonesLevel` (the adventure screen's
+    // updateGuardZones keeps them). From a tile in a seen, clean zone findPath takes only the step towards the guard
+    // (FUN_004FF180's mode 0), so a path can end in a zone or go on to attack its guard, never cross it.
+    Game::GuardZones::Zones pathZones;
+    int32_t pathZonesLevel = -1;
+    // G4 (docs/GUARD_PLAN.md, ADVENTURE_MAP.md 64f): a guard that attacked, survived and stands off its post - map.armies index and
+    // the tiles back to the post. The screen is built again after every battle, so the walk back starts in the next one.
+    struct PendingGuardReturn
+    {
+        size_t army{ 0 };
+        std::vector<TileCoord> steps;
+    };
+    std::optional<PendingGuardReturn> pendingGuardReturn;
+    // G6: the army screen closed on the map (t_army_dialog, FUN_00529050 -> FUN_004F81E0): the zones are asked for the played army once
+    // the screen is built again.
+    bool guardCheckOnBuild = false;
 
     // Whether a land army can stand on the tile on that plane (heroes4.exe FUN_004CBC10 with the
     // land rule of FUN_004FEA80): the ground needs land terrain and no blocking cell, a bridge's
@@ -717,8 +735,16 @@ namespace
             // A ship in the way is boarded, not sailed or walked through.
             if ( !seaMode && current.plane == 0 && boardableShips.count( current ) != 0 )
                 continue;
+            // G2: inside a seen, clean zone only the step towards its guard - from the start tile too (G6): heroes4.exe's start node
+            // keeps its marks (FUN_004FE240), so an army standing in a zone can only go on to attack its guard.
+            const Game::GuardZones::Mark * zone = nullptr;
+            if ( level == pathZonesLevel )
+                if ( const Game::GuardZones::Cell * cell = pathZones.at( current.row, current.col ); cell != nullptr && cell->seen.on && cell->seen.clean && cell->seen.distance > 0 )
+                    zone = &cell->seen;
             for ( int32_t next = 0; next < 8; ++next ) {
                 const auto [dRow, dCol] = directions[static_cast<size_t>( next )];
+                if ( zone != nullptr && ( dRow != zone->dRow || dCol != zone->dCol ) )
+                    continue;
                 TileCoord to{ current.row + dRow, current.col + dCol, current.plane };
                 if ( to.row < 0 || to.col < 0 || to.row >= size || to.col >= size || unseen( to.row, to.col ) )
                     continue;
@@ -1788,6 +1814,23 @@ namespace
         return 0xFF000000u | ( static_cast<uint32_t>( rgb[2] ) << 16 ) | ( static_cast<uint32_t>( rgb[1] ) << 8 ) | rgb[0];
     }
 
+    // A mini-map colour with every channel scaled by numerator / denominator, saturating at 255.
+    uint32_t minimapScaled( const uint32_t colour, const uint32_t numerator, const uint32_t denominator )
+    {
+        const auto channel = [&]( const int32_t shift ) { return std::min<uint32_t>( 255, ( ( colour >> shift ) & 0xFFu ) * numerator / denominator ) << shift; };
+        return 0xFF000000u | channel( 16 ) | channel( 8 ) | channel( 0 );
+    }
+
+    // heroes4.exe lights every mini-map tile with its vertex light, as the terrain itself (FUN_0079FCA0 ->
+    // FUN_00709820, the rasteriser's light step): level (light + 0x100) >> 11 of 16, the quarter steps
+    // between levels dithered over 2x2 pixels. The engine averages its samples, so it takes the quarter
+    // levels straight: slopes facing the light are brighter, the others darker; flat ground is unchanged.
+    uint32_t minimapLit( const uint32_t colour, const int32_t light )
+    {
+        const int32_t quarters = std::clamp( ( light + 0x100 ) >> 9, 0, 128 );
+        return quarters == 64 ? colour : minimapScaled( colour, static_cast<uint32_t>( quarters ), 64 );
+    }
+
     // Roads are not shown on the original mini-map. User-selected colours for stone, dirt,
     // and cobblestone roads, in roadCode order.
     constexpr uint32_t minimapRoadPalette[4] = { 0, 0xFF645E5Eu, 0xFFAB9586u, 0xFF836C57u };
@@ -2138,6 +2181,37 @@ namespace
             std::set<std::pair<size_t, int32_t>> townBoosts;
             // The spells the hero knows (t_hero +0x780, a bit per spell id; vtable +0xFC learns one).
             std::set<int32_t> spells;
+            // I4 (ARTIFACTS.md 6): whether the hero may cast a spell - vtable +0x6C, FUN_0072DC10: a worn scroll's spell (+0x6D8) always;
+            // a known one (+0x780) or a worn tome's (+0x5C8, FUN_00725D10 fills both on equipping) when the school's magic skill
+            // allows its level (K8).
+            // I5: a spell's cost for the hero (FUN_00725300: the table's, changed by the worn artifacts - staffs, armour - at least 1).
+            int32_t spellCost( const int32_t spell ) const
+            {
+                return Game::ArtifactEffects::spellCost( equipped, spell, Game::Spells::info( spell ).cost );
+            }
+            bool canCast( const int32_t spell ) const
+            {
+                if ( spell < 0 || spell >= Game::Spells::COUNT )
+                    return false;
+                if ( Game::ArtifactEffects::scrollSpells( equipped ).count( spell ) != 0 )
+                    return true;
+                if ( spells.count( spell ) == 0 && Game::ArtifactEffects::tomeSpells( equipped ).count( spell ) == 0 )
+                    return false;
+                const Game::Spells::Info & info = Game::Spells::info( spell );
+                return info.school >= 0 && Game::Spells::masteryAllows( spell, skillMastery( 4 + info.school ) );
+            }
+            // The spells it may cast, in id order: its own, its tomes' and its scrolls' (the spell book's and the battle's list).
+            std::set<int32_t> castableSpells() const
+            {
+                std::set<int32_t> all = spells;
+                const std::set<int32_t> tomes = Game::ArtifactEffects::tomeSpells( equipped );
+                const std::set<int32_t> scrolls = Game::ArtifactEffects::scrollSpells( equipped );
+                all.insert( tomes.begin(), tomes.end() );
+                all.insert( scrolls.begin(), scrolls.end() );
+                for ( auto it = all.begin(); it != all.end(); )
+                    it = canCast( *it ) ? std::next( it ) : all.erase( it );
+                return all;
+            }
             // I1: the hero's backpack - what it carries but does not wear, as "artifacts.<kind>.<Name>" names, in the
             // order it got them - and its 14 worn slots (t_hero +0xAC, Game::Inventory::Slot order; "" empty).
             // ❓ Not yet: their effects (INVENTORY_PLAN I3 on).
@@ -2181,7 +2255,8 @@ namespace
             {
                 if ( dayEffects.count( 0x6C ) != 0 )
                     return ~0u; // Pathfinding: no terrain costs more than a plain
-                uint32_t mask = 0;
+                // I4: the worn artifacts' terrains (FUN_00731B30 asks FUN_007259A0 beside the lodges' FUN_006539A0).
+                uint32_t mask = Game::ArtifactEffects::easedTerrainMask( equipped );
                 for ( const auto & [terrain, days] : terrainEase )
                     if ( days > 0 )
                         mask |= 1u << terrain;
@@ -2203,21 +2278,21 @@ namespace
             }
             // The daily movement at sea: 1500 x Seamanship's table at 0x0098912C (100 without the
             // skill; 125 / 150 / 200 / 250 / 300 from Basic to Grandmaster - the help texts' +25% to
-            // +200%), + 1000 with a lighthouse. ❓ Not yet: the artifacts' percentage.
+            // +200%), + 1000 with a lighthouse. I4: + the worn artifacts' sea percent (FUN_00731A60: (table + FUN_00725A40) x 1500 / 100).
             int32_t dailySea() const
             {
                 static constexpr std::array<int32_t, 5> percent{ 125, 150, 200, 250, 300 };
                 const int32_t mastery = skillMastery( 16 ); // seamanship
                 const int32_t table = mastery >= 0 && mastery < 5 ? percent[static_cast<size_t>( mastery )] : 100;
-                return 1500 * table / 100 + ( lighthouse ? 1000 : 0 );
+                return 1500 * ( table + Game::ArtifactEffects::movementPercent( equipped, true ) ) / 100 + ( lighthouse ? 1000 : 0 );
             }
             // K3: the best of the members' land multipliers (FUN_006427D0, at least 1.0); a hero's (vtable +0x4C, FUN_00731AD0) is the
-            // table at 0x00989144 by its Pathfinding mastery (100 to Expert, 125 Master, 150 Grandmaster) + its artifacts' (🟡 not
-            // in), / 100; a creature's 1.0. 🟡 Only the leading hero's own Pathfinding.
+            // table at 0x00989144 by its Pathfinding mastery (100 to Expert, 125 Master, 150 Grandmaster) + its artifacts' (I4,
+            // FUN_00725A40's land byte: Boots of Speed 50 ..), / 100; a creature's 1.0. 🟡 Only the leading hero's own Pathfinding.
             int32_t landPercent() const
             {
                 static constexpr std::array<int32_t, 6> percent{ 100, 100, 100, 100, 125, 150 };
-                return percent[static_cast<size_t>( std::clamp( skillMastery( 15 ), -1, 4 ) + 1 )];
+                return percent[static_cast<size_t>( std::clamp( skillMastery( 15 ), -1, 4 ) + 1 )] + Game::ArtifactEffects::movementPercent( equipped, false );
             }
             // K3d: a member's own land movement (FUN_00651180): its Move (vtable +0x18: the creature table's Move x 100, a hero's
             // 2400, FUN_0072A260) x 11 / 25 + 1200, at most 3000, + its bonus (+0x24: the movement boosters' timed effects).
@@ -2395,10 +2470,10 @@ namespace
                 return -1;
             }
             // FUN_00729FF0: 10 + (5 m + 5) x 2 for each of the five spell point skills (the ids at
-            // 0x00989000) + the hero's bonus (+0x2C). ❓ Not yet: artifacts.
+            // 0x00989000) + the hero's bonus (+0x2C) + the worn artifacts' spell points (I3: effect 0x19, FUN_00725AB0).
             int32_t maxSpellPoints() const
             {
-                int32_t total = 10 + spellPoints;
+                int32_t total = 10 + spellPoints + Game::ArtifactEffects::sum( equipped, Game::ArtifactEffects::SPELL_POINTS );
                 for ( const auto & [skill, mastery] : skills )
                     if ( skill == 21 || skill == 24 || skill == 27 || skill == 30 || skill == 33 )
                         total += ( mastery * 5 + 5 ) * 2;
@@ -2418,6 +2493,8 @@ namespace
                 for ( const auto & [skill, mastery] : skills )
                     if ( skill == 21 || skill == 24 || skill == 27 || skill == 30 || skill == 33 )
                         gained += mastery * 2 + 2;
+                // I3: then the worn artifacts' spell points a day (effect 0x1A, FUN_00725AD0 at 0x0072DB09), capped as well.
+                gained += Game::ArtifactEffects::sum( equipped, Game::ArtifactEffects::SPELL_POINTS_DAILY );
                 spellPointsLeft = std::min( maximum, spellPointsLeft + gained );
             }
         };
@@ -2523,6 +2600,8 @@ namespace
         // Armies the player ran into while they were hidden (a walk stops in front of one): shown from then on
         // (level, row, col of their TileGrid tile).
         std::set<std::array<int32_t, 3>> discoveredArmies;
+        // G4: armies that have turned since placement (a guard back on its post, FUN_00547230), by map.armies index - their facing.
+        std::map<uint32_t, int32_t> armyFacings;
         std::map<int32_t, std::vector<std::vector<uint8_t>>> fineSight;
         // The team whose shroud a colour sees (player +0x2B8); a colour not in the game is its own team.
         int32_t teamOf( const size_t colour ) const
@@ -2672,6 +2751,7 @@ namespace
         io( archive, kingdom.scouting );
         io( archive, kingdom.playedSightRadius );
         io( archive, kingdom.discoveredArmies );
+        io( archive, kingdom.armyFacings ); // G4
         io( archive, kingdom.fineSight );
     }
 
@@ -2888,30 +2968,53 @@ namespace
     // friendly heroes. Read from the property table FUN_00659450 builds (0x00AB7518, 217 entries) by emulating it; no set gives any.
     std::pair<int32_t, int32_t> artifactLuckMorale( const Game::Inventory::Equipment & worn )
     {
-        static const std::vector<std::tuple<std::string, int32_t, int32_t>> table = [] {
-            // heroes4.exe artifact number, luck, morale.
-            static constexpr std::array<std::array<int32_t, 3>, 9> codes{ { { 46, 0, 1 }, // crest_of_valor
-                                                                             { 73, 1, 0 }, // four_leaf_clover
-                                                                             { 74, 1, 0 }, // gamblers_deck
-                                                                             { 91, 1, 0 }, // horseshoe
-                                                                             { 100, 2, 0 }, // leprechauns_ring
-                                                                             { 111, 0, 3 }, // marantheas_mug
-                                                                             { 113, 0, 2 }, // medal_of_honor
-                                                                             { 118, 0, 2 }, // mullichs_helm_of_leadership
-                                                                             { 214, 0, 1 } } }; // victory_banner
-            std::vector<std::tuple<std::string, int32_t, int32_t>> named;
-            for ( const auto & [code, luck, morale] : codes )
-                named.emplace_back( Game::Inventory::artifactForCode( code ), luck, morale );
-            return named;
-        }();
-        std::pair<int32_t, int32_t> total{ 0, 0 };
-        for ( const std::string & artifact : worn )
-            for ( const auto & [name, luck, morale] : table )
-                if ( !artifact.empty() && artifact == name ) {
-                    total.first += luck;
-                    total.second += morale;
-                }
-        return total;
+        // I3: from the whole table (Game::ArtifactEffects; the nine artifacts with a target-0 luck or morale record).
+        return { Game::ArtifactEffects::sum( worn, Game::ArtifactEffects::LUCK ), Game::ArtifactEffects::sum( worn, Game::ArtifactEffects::MORALE ) };
+    }
+
+    // I3 (ARTIFACTS.md 5c): a hero's statistics as the army screen shows them. Attack FUN_00732090: Melee's (Archery's) multiplier
+    // (0x009891B8 / 0x009891D0) + the attack bonus (t_hero +0x18) x 0.1 melee, x 0.07 ranged + the worn attack x 0.01, at least 0.5;
+    // defense FUN_00731FF0: Combat's (0x00989170) + the defense bonus (+0x20) x 0.1 + the worn defense x 0.01, at least 0.5; each shown
+    // x 10 + 0.5 (FUN_00533C50). Hit points FUN_0072A180 with the worn percent; speed FUN_0072A270 (6 + the bonus + the worn speed, at
+    // least 1); the damage with the worn weapon damage (FUN_00725760 - 🟡 how the screen shows it is not traced: added to both ends).
+    // 🟡 The abilities' terms (0x39 a quarter more hit points, 0x92 speed + 3) wait for the abilities artifacts give.
+    struct HeroNumbers
+    {
+        int32_t meleeAttack{ 0 };
+        int32_t rangedAttack{ 0 };
+        int32_t meleeDefense{ 0 };
+        int32_t rangedDefense{ 0 };
+        int32_t hitPoints{ 0 };
+        int32_t damageLow{ 0 };
+        int32_t damageHigh{ 0 };
+        int32_t speed{ 0 };
+    };
+    HeroNumbers heroNumbers( const std::vector<std::pair<int32_t, int32_t>> & skills, const int32_t level, const int32_t attackBonus, const int32_t defenseBonus,
+                             const int32_t speedBonus, const Game::Inventory::Equipment & worn )
+    {
+        const auto masteryIn = [&skills]( const int32_t skill ) {
+            for ( const auto & [id, mastery] : skills )
+                if ( id == skill )
+                    return mastery;
+            return -1;
+        };
+        const auto at = []( const int32_t mastery ) { return static_cast<size_t>( std::clamp( mastery, -1, 4 ) + 1 ); };
+        static constexpr std::array<float, 6> meleeTable{ 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 4.0f };
+        static constexpr std::array<float, 6> rangedTable{ 0.7f, 1.0f, 1.5f, 2.0f, 3.0f, 3.0f };
+        static constexpr std::array<float, 6> combatTable{ 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+        const auto shown = []( const double value ) { return static_cast<int32_t>( std::max( value, 0.5 ) * 10.0 + 0.5 ); };
+        using namespace Game::ArtifactEffects;
+        HeroNumbers numbers;
+        numbers.meleeAttack = shown( meleeTable[at( masteryIn( 12 ) )] + attackBonus * 0.1 + attack( worn, false ) * 0.01 );
+        numbers.rangedAttack = shown( rangedTable[at( masteryIn( 13 ) )] + attackBonus * 0.07 + attack( worn, true ) * 0.01 );
+        numbers.meleeDefense = shown( combatTable[at( masteryIn( 1 ) )] + defenseBonus * 0.1 + defense( worn, SELF, false ) * 0.01 );
+        numbers.rangedDefense = shown( combatTable[at( masteryIn( 1 ) )] + defenseBonus * 0.1 + defense( worn, SELF, true ) * 0.01 );
+        numbers.hitPoints = ( ( sum( worn, HIT_POINTS_PERCENT ) + 100 ) * ( ( level * 100 - 100 ) / 10 + 100 ) ) / 100;
+        const int32_t weapon = weaponDamage( worn, level, false );
+        numbers.damageLow = 16 + ( 16 * level - 16 ) / 10 + weapon;
+        numbers.damageHigh = 24 + ( 24 * level - 24 ) / 10 + weapon;
+        numbers.speed = std::max( 1, 6 + speedBonus + sum( worn, SPEED ) );
+        return numbers;
     }
 
     // L3 (COMBAT.md 17a, "Potions"): a potion's spell - its one effect, t_effect<t_spell_charges_base, 46> (vtable 0x0097B5D4), +0x10 the
@@ -4369,7 +4472,15 @@ namespace Game
         const bool known = state != nullptr && state->started;
         const int32_t level = known && state->level > 0 ? state->level
                                                         : levelOfExperience( std::max( known ? state->experience : 0, experienceForLevel( hero.startLevel ) ) );
-        return heroProduction( known && state->skillsSet ? state->skills : startingSkills( hero ), level, day );
+        std::array<int32_t, H4Map::MATERIAL_COUNT> produced = heroProduction( known && state->skillsSet ? state->skills : startingSkills( hero ), level, day );
+        // I4: the hero's production starts with its worn artifacts' (FUN_0072D720 -> FUN_00725690, kind 18: the Bag of Gold 500, the Cart of
+        // Lumber 2 wood ..).
+        if ( state != nullptr ) {
+            const std::array<int32_t, 7> fromArtifacts = Game::ArtifactEffects::income( state->equipped );
+            for ( size_t m = 0; m < produced.size() && m < fromArtifacts.size(); ++m )
+                produced[m] += fromArtifacts[m];
+        }
+        return produced;
     }
 
     // DIFFICULTY_PLAN D8c (UI.md "The score"): heroes4.exe's FUN_0081AD30 - a won game's score for `player`, every part with its cap.
@@ -4937,10 +5048,13 @@ namespace Game
         Kingdom::HeroState & state = active ? kingdom.heroes[hero.player] : kingdom.parked[index];
         if ( state.dead )
             return;
-        const int32_t mastery = masteryOf( state.started && state.skillsSet ? state.skills : startingSkills( hero ), 35 );
-        if ( mastery < 0 || mastery > 4 )
+        const int32_t mastery = std::min( masteryOf( state.started && state.skillsSet ? state.skills : startingSkills( hero ), 35 ), 4 );
+        // I4: FUN_00732140 for skill 0x23 is the table + 10 for each of the worn artifacts' Summoning (the Druid's Chain 1); FUN_0072D870
+        // banks it when above 0 - so the chain summons even without the skill (mastery -1: group -1 / 2 = 0).
+        const int32_t points = ( mastery >= 0 ? 10 * ( mastery + 1 ) : 0 ) + 10 * Game::ArtifactEffects::skillBonus( state.equipped, 35 );
+        if ( points <= 0 )
             return;
-        state.summoningPoints += 10 * ( mastery + 1 );
+        state.summoningPoints += points;
         // The creature array the hero is in: the army it leads, the army it rides in, or a town's garrison.
         Kingdom::HeroState * army = nullptr;
         std::array<std::pair<int32_t, int32_t>, 7> * garrison = nullptr;
@@ -5191,7 +5305,8 @@ namespace Game
     {
         constexpr int32_t scouting = 2;
         const int32_t mastery = state != nullptr && state->skillsSet ? state->skillMastery( scouting ) : masteryOf( startingSkills( hero ), scouting );
-        return 10 + mastery;
+        // I4: + the worn artifacts' scouting (FUN_00725640, kind 38: Telescope 1, Crystal of Light 2, Breeze the Falcon 1).
+        return 10 + mastery + ( state != nullptr ? Game::ArtifactEffects::sum( state->equipped, Game::ArtifactEffects::SCOUTING ) : 0 );
     }
 
     // Makes `team` see the circle of `radius` round a footprint of rows x cols TileGrid cells from (top, left) on
@@ -5492,6 +5607,31 @@ namespace Game
                 std::cout << "Test: a hero without an army record at " << copy.row << "," << copy.col << std::endl;
             }
         }
+        // C17e: H4_TEST_RIVAL=<row>,<col>,<player>,<creature>,<count>: for tests only - a copy of the played hero, of that player, stands there with
+        // those creatures (an enemy hero to fight).
+        if ( const char * spec = std::getenv( "H4_TEST_RIVAL" ); spec != nullptr && kingdom.activeHero < map.heroes.size() ) {
+            static bool added = false;
+            if ( !added ) {
+                added = true;
+                int32_t values[5]{ -1, -1, 1, 0, 10 };
+                std::sscanf( spec, "%d,%d,%d,%d,%d", &values[0], &values[1], &values[2], &values[3], &values[4] );
+                H4Map::Hero copy = map.heroes[kingdom.activeHero];
+                copy.row = values[0];
+                copy.col = values[1];
+                copy.player = static_cast<uint8_t>( values[2] );
+                map.heroes.push_back( copy );
+                H4Map::ArmyStack escort;
+                escort.row = copy.row;
+                escort.col = copy.col;
+                escort.level = copy.level;
+                escort.player = copy.player;
+                escort.hasHero = true;
+                escort.creatures.emplace_back( static_cast<uint16_t>( values[3] ), static_cast<uint16_t>( values[4] ) );
+                escort.slots.push_back( 0 );
+                map.armies.push_back( escort );
+                std::cout << "Test: a rival hero of player " << values[2] << " at " << copy.row << "," << copy.col << std::endl;
+            }
+        }
         for ( const H4Map::Hero & hero : map.heroes ) {
             if ( hero.level < 0
                  || std::any_of( map.armies.begin(), map.armies.end(),
@@ -5573,6 +5713,9 @@ namespace Game
         // Engine limit: SDL_Mixer has 32 channels, so at most the 24 loudest loops play at once.
         std::vector<std::string> objectAmbient( map.objects.size() ); // its sound resource, or empty
         std::vector<bool> objectAmbientKnown( map.objects.size(), false );
+        // Its footprint (rows, cols), looked up with the sound: the square is checked after every step, and finding each
+        // model by name again cost a few ms a step on a big map.
+        std::vector<std::pair<int32_t, int32_t>> objectAmbientFootprint( map.objects.size(), { 1, 1 } );
         std::unordered_set<size_t> ambientActive; // indices into map.objects
         const auto ambientOf = [&]( const size_t index ) -> const std::string & {
             if ( !objectAmbientKnown[index] ) {
@@ -5582,6 +5725,7 @@ namespace Game
                     return std::unordered_set<std::string>( names.begin(), names.end() );
                 }();
                 if ( const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( map.objects[index].name ) ) ) {
+                    objectAmbientFootprint[index] = { model->footprintHeight, model->footprintWidth };
                     std::string name = "sound.adv_object." + model->majorType;
                     if ( !model->minorType.empty() ) {
                         name += "." + model->minorType;
@@ -5602,9 +5746,7 @@ namespace Game
                 const H4Map::PlacedObject & object = map.objects[index];
                 if ( object.level != heroLevel || ambientActive.count( index ) != 0 || ambientOf( index ).empty() )
                     continue;
-                const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( object.name ) );
-                const int32_t rows = model != nullptr ? model->footprintHeight : 1;
-                const int32_t cols = model != nullptr ? model->footprintWidth : 1;
+                const auto [rows, cols] = objectAmbientFootprint[index];
                 // The footprint's cells run from the anchor (TileGrid: +1) down and right.
                 const int32_t top = object.row + 1, left = object.col + 1;
                 if ( top + rows - 1 >= heroRow - 6 && top <= heroRow + 5 && left + cols - 1 >= heroCol - 6 && left <= heroCol + 5 ) {
@@ -6194,6 +6336,32 @@ namespace Game
         using EnemyArmy = FriendArmy;
         std::unordered_map<TileCoord, EnemyArmy, TileCoordHash> enemyAt;
         std::optional<EnemyArmy> armyToFight;
+        // C16f (COMBAT.md 30l): the plane of the step onto it (1: the enemy stands on a bridge's deck - a bridge battle).
+        uint8_t armyToFightPlane = 0;
+        // G3 (docs/GUARD_PLAN.md, ADVENTURE_MAP.md 64f): a guard attacking the played army - its steps up to the tile beside it (the
+        // t_enemy_army_attack mover), then the battle with `guardAttacks` set. `guardCheckPending`: a walk has ended, the zones are
+        // asked once the army is free (no battle, meeting, dialog or town waiting).
+        struct GuardWalk
+        {
+            EnemyArmy enemy;
+            std::vector<TileCoord> steps;
+            uint32_t nextMs{ 0 };
+            // G3b: the guard drawn as a moving actor while it attacks (an army guard with actor art): its resource, facing, the tile
+            // it stands on and, while `walking`, the one it steps to since `stepStart`.
+            std::string resource;
+            int32_t facing{ AdvActor::SE };
+            TileCoord at{ -1, -1 };
+            TileCoord to{ -1, -1 };
+            bool walking{ false };
+            uint32_t stepStart{ 0 };
+            // G4: walking back to its post (t_enemy_army_mover) - no battle at the end, it turns to SE / SW.
+            bool returning{ false };
+        };
+        std::optional<GuardWalk> guardWalk;
+        // G4: the attacking guard's map.armies index and the tiles it has stood on, its post first.
+        std::optional<std::pair<size_t, std::vector<TileCoord>>> guardTrail;
+        bool guardAttacks = false;
+        bool guardCheckPending = std::exchange( guardCheckOnBuild, false );
 
         // Heroes in town garrisons (TOWN_SCREEN.md 4h). A garrisoned hero is off the map: it and
         // its army record get level -1 and a position of their own (row -1000 - its index), so the
@@ -6349,9 +6517,13 @@ namespace Game
         // The path from the hero to `target`. A visitable object's cell as the target means "go
         // and visit it": the shortest way to any of its entrances, plus the step through the
         // entrance as the last tile (walked no further: the arrows stop in front of the object).
+        // G6: the zones a path obeys, brought up to date first (updateGuardZones, set once it is defined below).
+        std::function<void()> refreshGuardZones;
         const auto planPath = [&]( const TileCoord & target ) {
             if ( idle )
                 return std::vector<TileCoord>{}; // no army to walk
+            if ( refreshGuardZones )
+                refreshGuardZones();
             // One of the player's own towns is walked into through its gate cells only (the horse
             // shows there); the rest of it is clicked to select or open the town, so no path
             // leads onto it (user decision, 2026-09-26).
@@ -6377,7 +6549,10 @@ namespace Game
             // walked - the two armies meet across the shore).
             const auto routeTo = [&]( const TileCoord & goal ) -> std::vector<TileCoord> {
                 // An enemy army on the water is attacked across the shore the same way (FUN_00522560 has no ship test before the battle).
-                if ( !seaMode && ( toFriend || toEnemy ) && goal == target && seaWater( map, heroLevel, goal.row, goal.col ) ) {
+                // C16f: an army on a bridge's deck over the water stands on land - it is reached along the deck (the step onto it on
+                // plane 1, so the battle is a bridge battle), not across the shore.
+                if ( !seaMode && ( toFriend || toEnemy ) && goal == target && seaWater( map, heroLevel, goal.row, goal.col )
+                     && standingPlane( map, heroLevel, goal.row, goal.col ) == 0 ) {
                     const int32_t size = map.levels[static_cast<size_t>( heroLevel )].size();
                     std::vector<TileCoord> best;
                     int64_t bestCost = std::numeric_limits<int64_t>::max();
@@ -6436,10 +6611,28 @@ namespace Game
                     }
                 return best;
             };
+            // G2 (ADVENTURE_MAP.md 64d): the steps added after the search - into an object, onto an army or a ship, a landing -
+            // obey the zones too: from a tile in a seen, clean zone only the step towards its guard. So an object whose entrance lies
+            // in a guard's zone is visited only once the guard is beaten (user report, 2026-10-17). From the start tile too (G6).
+            const auto zoneAllows = [&]( const std::vector<TileCoord> & way ) {
+                if ( heroLevel != pathZonesLevel )
+                    return true;
+                TileCoord from{ heroRow, heroCol };
+                for ( const TileCoord & step : way ) {
+                    if ( const Game::GuardZones::Cell * cell = pathZones.at( from.row, from.col );
+                             cell != nullptr && cell->seen.on && cell->seen.clean && cell->seen.distance > 0
+                             && ( step.row - from.row != cell->seen.dRow || step.col - from.col != cell->seen.dCol ) )
+                            return false;
+                    from = step;
+                }
+                return true;
+            };
             std::vector<TileCoord> path;
             const auto visitable = visitableAt.find( target );
             if ( visitable == visitableAt.end() ) {
                 path = routeTo( target );
+                if ( !zoneAllows( path ) )
+                    path.clear();
             }
             else {
                 // Pointing at one of the object's gate cells (a town has two side by side) picks that
@@ -6467,6 +6660,8 @@ namespace Game
                             continue;
                     }
                     way.push_back( inside );
+                    if ( !zoneAllows( way ) )
+                        continue;
                     // By cost, not tile count: a mirrored town's two gates can both be two tiles away,
                     // one straight on and one with a diagonal - the first found used to win, and the
                     // hero zig-zagged to the other gate (A Tale of Two Enemies, red's start).
@@ -6707,9 +6902,9 @@ namespace Game
         // no hero's terrain ease). None reached: state 2, "You know of no route". The cheapest path's cell flagged
         // 0x40 - its path entered a hostile army's guarded zone (tile flag 0x100, ADVENTURE_MAP.md 43; the flag is
         // passed on along the path, FUN_004FF180): state 1, "blocked by the enemy". Else state 0 and days =
-        // (cost + 2999) / 3000, at least 1. 🟡 Engine: a hostile army (any army or hero not `player`'s) guards
-        // its tile and the 8 around it (how heroes4.exe sets 0x100 is not traced), and the route counts as
-        // blocked only when no path avoids every guarded tile (the days are that path's). ❓ "Known" in the
+        // (cost + 2999) / 3000, at least 1. The zones are the real ones (G2, zonesFor);
+        // heroes4.exe prices a step into one at 0x7FFFFFFF, so the route counts as blocked only when no path
+        // avoids every guarded tile (the days are that path's). ❓ "Known" in the
         // original probably means explored; the engine has no shroud, so only a route that does not exist is
         // unknown. A place on another level, or on a level not shown (whose gates are not known), gets the
         // straight distance, never blocked (🟡 the original paths through the level's gates).
@@ -6720,6 +6915,8 @@ namespace Game
         };
         std::map<size_t, std::vector<int64_t>> caravanFloods;
         std::map<std::pair<size_t, uint8_t>, std::vector<int64_t>> caravanSafeFloods;
+        // The guarded zones against a player on a level (zonesFor, set once it is defined below).
+        std::function<Game::GuardZones::Zones( int32_t, uint8_t )> caravanZones;
         // Create Caravan's place pictures (a terrain and object render each), by object and owner: the list is
         // built again after each purchase, and drawing them all each time was a visible pause (2026-10-03).
         std::map<std::pair<size_t, uint8_t>, engine4heroes::Sprite> caravanPictures;
@@ -6778,24 +6975,15 @@ namespace Game
             // The same flood kept out of every hostile army's guarded zone.
             auto safe = caravanSafeFloods.find( { from, player } );
             if ( safe == caravanSafeFloods.end() ) {
+                // G2: the real zones (ADVENTURE_MAP.md 64) of the armies hostile to the caravan's owner - heroes4.exe's search gives a
+                // step into one the cost 0x7FFFFFFF (DAT_00A994EC), so a route enters a zone only when it cannot go round. 🟡 The
+                // caravan's own stealth is taken as none.
                 std::unordered_set<TileCoord, TileCoordHash> guarded = objectBlocked;
-                const auto guard = [&]( const int32_t row, const int32_t col ) {
-                    for ( int32_t dr = -1; dr <= 1; ++dr )
-                        for ( int32_t dc = -1; dc <= 1; ++dc )
-                            guarded.insert( TileCoord{ row + dr, col + dc } );
-                };
-                if ( !idle && heroLevel == level && heroPlayer != player )
-                    guard( heroRow, heroCol );
-                for ( size_t i = 0; i < map.heroes.size(); ++i ) {
-                    const H4Map::Hero & hero = map.heroes[i];
-                    if ( hero.level == level && hero.player != player && !( heroPlayed && i == kingdom.activeHero ) )
-                        guard( hero.row, hero.col );
-                }
-                for ( size_t i = 0; i < map.armies.size(); ++i ) {
-                    const H4Map::ArmyStack & stack = map.armies[i];
-                    if ( stack.level == level && !stack.creatures.empty() && stack.player != player && !( playingArmy && i == *kingdom.activeArmy ) )
-                        guard( stack.row, stack.col );
-                }
+                const Game::GuardZones::Zones zones = caravanZones( level, player );
+                for ( int32_t row = 0; row < zones.size(); ++row )
+                    for ( int32_t col = 0; col < zones.size(); ++col )
+                        if ( zones.guarded( row, col ) )
+                            guarded.insert( TileCoord{ row, col } );
                 safe = caravanSafeFloods.emplace( std::pair<size_t, uint8_t>{ from, player }, flooded( guarded ) ).first;
             }
             const int64_t clear = cheapest( safe->second );
@@ -7207,6 +7395,72 @@ namespace Game
             if ( found == slotHeroPortraits.end() )
                 found = slotHeroPortraits.emplace( index, heroPortrait52( heroKeyword( map.heroes[static_cast<size_t>( index )], map.gameSeed ) ) ).first;
             return &found->second;
+        };
+        // I10 (ARTIFACTS.md 8): artifacts for the played army - a won battle's spoils (FUN_007FD530) or an artifact pile's (FUN_00432660). A human
+        // gets the booty dialog (FUN_00674E90; `dialog` false: none, headless) with `title` / `body` (empty: post_combat_booty's): each spoil
+        // dropped on a ring goes to that member (FUN_00642F80: a hero as a find, worn when a slot is free; a creature into its pack's front);
+        // OK (FUN_006760D0) gives the rest to the army's first living hero, else its first hero, else its first stack (FUN_007FB560).
+        const auto handOutBooty = [&]( std::vector<std::string> booty, const bool dialog, const std::string & title, const std::string & body ) {
+            if ( heroPlayer >= kingdom.heroes.size() )
+                return;
+            Kingdom::HeroState & winners = kingdom.heroes[heroPlayer];
+            std::set<int32_t> receivers;
+            const auto giveTo = [&]( const size_t slot, const std::string & artifact ) {
+                ArmySlotInfo & member = winners.army[slot];
+                if ( member.empty() )
+                    return false;
+                if ( member.hero ) {
+                    const int32_t index = slotHero( member );
+                    Kingdom::HeroState * hero = heroStateOf( index );
+                    if ( hero == nullptr )
+                        return false;
+                    Game::Inventory::give( hero->equipped, hero->artifacts, artifact, !Game::Inventory::isPotion( artifact ) );
+                    receivers.insert( index );
+                }
+                else
+                    member.artifacts.insert( member.artifacts.begin(), artifact );
+                return true;
+            };
+            if ( !booty.empty() && dialog && winners.armyFilled ) {
+                const int32_t playedHero = heroPlayed ? static_cast<int32_t>( kingdom.activeHero ) : -1;
+                const auto portrait52 = [&]( const int32_t index ) -> const engine4heroes::Sprite * {
+                    ArmySlotInfo slot{};
+                    slot.hero = true;
+                    slot.heroIndex = index;
+                    return slotHeroPortrait( slot );
+                };
+                Game::showBootyDialog( booty, toTownArmy( winners, playedHero ), portrait52,
+                                       [&]( const int32_t slot, const std::string & artifact ) { return giveTo( static_cast<size_t>( slot ), artifact ); }, title, body );
+            }
+            if ( !booty.empty() ) {
+                size_t to = 7;
+                for ( size_t i = 0; i < 7 && to == 7; ++i )
+                    if ( winners.army[i].hero ) {
+                        const Kingdom::HeroState * hero = heroStateOf( slotHero( winners.army[i] ) );
+                        if ( hero != nullptr && !hero->dead )
+                            to = i;
+                    }
+                for ( size_t i = 0; i < 7 && to == 7; ++i )
+                    if ( winners.army[i].hero )
+                        to = i;
+                for ( size_t i = 0; i < 7 && to == 7; ++i )
+                    if ( !winners.army[i].empty() )
+                        to = i;
+                if ( to == 7 && !playingArmy ) { // the played hero's own state (no army record yet)
+                    for ( const std::string & artifact : booty )
+                        Game::Inventory::give( winners.equipped, winners.artifacts, artifact, !Game::Inventory::isPotion( artifact ) );
+                    receivers.insert( static_cast<int32_t>( kingdom.activeHero ) );
+                }
+                else if ( to < 7 )
+                    for ( const std::string & artifact : booty )
+                        giveTo( to, artifact );
+                std::cout << "Spoils of war: the rest (" << booty.size() << ") to slot " << to << std::endl;
+                booty.clear();
+            }
+            // I9: spoils that complete a set of parts join them.
+            for ( const int32_t index : receivers )
+                if ( Kingdom::HeroState * hero = heroStateOf( index ) )
+                    Game::Inventory::combineAndAnnounce( hero->equipped, hero->artifacts, !dialog );
         };
         // The ring's movement: what is left today, but 0 when the next step of the army's path costs
         // more than that (FUN_00541830 against FUN_00523220) - the army cannot go on today.
@@ -8130,13 +8384,618 @@ namespace Game
             }
         };
         updateHiddenArmies();
+        // G1 (docs/GUARD_PLAN.md, ADVENTURE_MAP.md 64): the guarded zones for the played army - every army not on its team marks the
+        // tiles round it (Game::GuardZones), the ones the team sees a second time: the threat area, shown as the attack cursor
+        // (FUN_004F6780). heroes4.exe works them out per moving army and block, lazily; here the whole level, again whenever the
+        // played army's tile, the armies or what the team sees change (updateGuardZones before a hover).
+        // 🟡 A hero guard's scouting counts its escort's creatures, not its riders; guards are marked armies first, then heroes (the
+        // order of heroes4.exe's army list is not traced); bridges' decks are left out of the guards' steps.
+        Game::GuardZones::Zones guardZones;
+        std::vector<uint8_t> guardReach; // G3b: the tiles a seen enemy army can reach (yellow arrows), per TileGrid tile of the played level
+        uint64_t guardZonesKey = 0;
+        // FUN_006428A0 for the played army: its living members' lowest Stealth (D5's reading), -1 when one has none.
+        const auto playedStealth = [&]() {
+            int32_t stealth = 4;
+            const auto member = [&stealth]( const int32_t value ) { stealth = std::min( stealth, value ); };
+            if ( heroPlayed && heroPlayer < kingdom.heroes.size() ) {
+                const Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+                member( heroMastery( startingHero, &state, 17 ) );
+                if ( state.armyFilled ) {
+                    for ( const Kingdom::HeroState::ArmySlot & slot : state.army ) {
+                        if ( slot.hero && slot.heroIndex >= 0 && static_cast<size_t>( slot.heroIndex ) < map.heroes.size() && slot.heroIndex != static_cast<int32_t>( kingdom.activeHero ) ) {
+                            const size_t rider = static_cast<size_t>( slot.heroIndex );
+                            member( heroMastery( map.heroes[rider], rider < kingdom.parked.size() && kingdom.parked[rider].started ? &kingdom.parked[rider] : nullptr, 17 ) );
+                        }
+                        else if ( !slot.hero && slot.count > 0 )
+                            member( creatureStealth( slot.creature ) );
+                    }
+                }
+                else
+                    for ( const H4Map::ArmyStack & escort : map.armies )
+                        if ( escort.hasHero && escort.level == startingHero.level && escort.row == startingHero.row && escort.col == startingHero.col )
+                            for ( const auto & [creature, count] : escort.creatures )
+                                if ( count > 0 )
+                                    member( creatureStealth( creature ) );
+                return stealth;
+            }
+            if ( playingArmy ) {
+                bool any = false;
+                for ( const auto & [creature, count] : map.armies[*kingdom.activeArmy].creatures )
+                    if ( count > 0 ) {
+                        member( creatureStealth( creature ) );
+                        any = true;
+                    }
+                return any ? stealth : -1;
+            }
+            return -1;
+        };
+        // The zones of the armies hostile to `team` on `level` for a mover with `stealth` (also the caravans' - G2). The played army
+        // guards where it stands (its record is on its start tile). With `reach`, also the tiles each seen hostile army can reach -
+        // the yellow arrows (G3b, FUN_004D7E90, ADVENTURE_MAP.md 64g).
+        // The played army's last zones and reach (updateGuardZones), and what they were worked out from: while it walks, nothing
+        // but its own tile changes from one step to the next, and only the guards round its old and new tiles need marking again
+        // (GuardZones::rebuildAround). A full build took ~10 ms a step on an extra-large map (Zanfa's Challenge, 2026-10-17).
+        struct GuardZoneCache
+        {
+            bool valid{ false };
+            uint64_t fixedKey{ 0 }; // level, team, stealth, the entrances, objects and ships
+            std::vector<std::pair<int32_t, int32_t>> otherArmies; // the other armies' tiles, sorted
+            std::vector<std::tuple<int32_t, int32_t, int32_t, bool, bool, int32_t, bool, int32_t>> guards; // with their reach
+            TileCoord mover;
+            Game::GuardZones::Zones zones;
+            std::vector<std::vector<uint32_t>> reachTiles; // per guard, the tiles its reach marks
+            std::vector<uint16_t> reachCount; // per tile, how many guards' reach marks it
+        };
+        GuardZoneCache guardZoneCache;
+        const auto zonesFor = [&]( const int32_t level, const int32_t team, const int32_t stealth, std::vector<uint8_t> * reach = nullptr,
+                                   GuardZoneCache * cache = nullptr ) {
+            const int32_t size = map.levels[static_cast<size_t>( level )].size();
+            const auto hostile = [&]( const uint8_t player ) { return player >= 6 || kingdom.teamOf( player ) != team; };
+            // Every army's tile on the level (the played one where it stands), hidden ones too: a guard's step onto one activates it.
+            std::unordered_set<TileCoord, TileCoordHash> armyTiles{ TileCoord{ heroRow, heroCol } };
+            std::vector<Game::GuardZones::Guard> guards;
+            // Per guard: its movement and how far its reach goes (FUN_004FFF30) - `steps`: at most `half` steps, else the square of half
+            // `half` round it, its rim reached only from inside.
+            struct Reach
+            {
+                int32_t movement{ 0 };
+                bool steps{ false };
+                int32_t half{ 4 };
+            };
+            std::vector<Reach> reachOf;
+            // G7 (ADVENTURE_MAP.md 64i): an army's patrol in the game from the map's settings (file type -1 none, radius) - the army
+            // reader (0x00523B8E..): none - a wandering army type 1 radius 3, a player's type 0 radius -1; given - type = file type + 1,
+            // a radius below 0 makes it type 0, type 1 takes radius 3; then the placement (FUN_005242B0) gives type 1 radius 1 (unless
+            // game +0x270, 🟡 not identified, taken as off). Mode 6 (FUN_004FE240): r = 3 for type 0 or a radius above 3, else the
+            // radius; half = r + 1. Type 1 limits the steps, the others the square.
+            const auto patrolReach = []( const uint8_t player, const int16_t fileType, const uint8_t fileRadius ) {
+                int32_t type = player >= 6 ? 1 : 0;
+                int32_t radius = player >= 6 ? 3 : -1;
+                if ( fileType >= 0 ) {
+                    type = fileType + 1;
+                    radius = static_cast<int8_t>( fileRadius );
+                    if ( radius < 0 )
+                        type = 0;
+                    if ( type == 1 )
+                        radius = 3;
+                }
+                if ( type == 1 )
+                    radius = 1;
+                const int32_t r = type == 0 || radius > 3 ? 3 : radius;
+                return std::pair<bool, int32_t>{ type == 1, r + 1 };
+            };
+            const auto guardAt = [&]( const int32_t row, const int32_t col, const uint8_t player, const int32_t scouting, const int32_t movement,
+                                      const int16_t patrolType = -1, const uint8_t patrolRadius = 0 ) {
+                // H4_TEST_REACH_ALL (tests only): every guard counts as seen, to compare the shapes with a live dump.
+                // H4_TEST_UNSEEN (tests only, G5): no guard counts as seen - their zones are all ones the path finder does not know of.
+                static const bool noneSeen = std::getenv( "H4_TEST_UNSEEN" ) != nullptr;
+                static const bool allSeen = std::getenv( "H4_TEST_REACH_ALL" ) != nullptr;
+                guards.push_back( { row, col, scouting, !noneSeen && ( allSeen || armyShownOn( level, row, col, player ) ), seaWater( map, level, row, col ) } );
+                const auto [steps, half] = patrolReach( player, patrolType, patrolRadius );
+                static const bool dumpPatrol = std::getenv( "H4_DUMP_PATROL" ) != nullptr;
+                if ( dumpPatrol && patrolType >= 0 )
+                    std::cout << "patrol reach: guard at " << row << "," << col << " file type " << patrolType << " radius " << static_cast<int32_t>( patrolRadius ) << " -> "
+                              << ( steps ? "at most " : "the square of half " ) << half << ( steps ? " steps" : "" ) << std::endl;
+                reachOf.push_back( { seaWater( map, level, row, col ) ? 1500 : movement, steps, half } );
+            };
+            // A creature's day on land (FUN_00651180, as memberOwnLand): Move x 100 x 11 / 25 + 1200, at most 3000; an army goes at its
+            // slowest member's.
+            const auto creatureDay = []( const int32_t creature ) {
+                const std::vector<std::string> * row = creatureRow( creature );
+                const int32_t move = row != nullptr && row->size() > 12 ? std::atoi( ( *row )[12].c_str() ) * 100 : 0;
+                return std::min( 3000, move * 11 / 25 + 1200 );
+            };
+            for ( size_t i = 0; i < map.armies.size(); ++i ) {
+                const H4Map::ArmyStack & stack = map.armies[i];
+                if ( stack.hasHero || stack.level != level || ( playingArmy && i == *kingdom.activeArmy ) )
+                    continue;
+                int32_t scouting = -1, movement = 3000;
+                bool alive = false;
+                for ( const auto & [creature, count] : stack.creatures )
+                    if ( count > 0 ) {
+                        alive = true;
+                        scouting = std::max( scouting, creatureScouting( creature ) );
+                        movement = std::min( movement, creatureDay( creature ) );
+                    }
+                if ( !alive )
+                    continue;
+                armyTiles.insert( TileCoord{ stack.row, stack.col } );
+                if ( hostile( stack.player ) )
+                    guardAt( stack.row, stack.col, stack.player, scouting, movement, stack.patrolType, stack.patrolRadius );
+            }
+            for ( size_t i = 0; i < map.heroes.size(); ++i ) {
+                const H4Map::Hero & hero = map.heroes[i];
+                if ( hero.level != level || ( heroPlayed && i == kingdom.activeHero ) )
+                    continue;
+                armyTiles.insert( TileCoord{ hero.row, hero.col } );
+                if ( !hostile( hero.player ) )
+                    continue;
+                int32_t scouting = heroScouting( hero, i < kingdom.parked.size() && kingdom.parked[i].started ? &kingdom.parked[i] : nullptr );
+                for ( const H4Map::ArmyStack & escort : map.armies )
+                    if ( escort.hasHero && escort.level == level && escort.row == hero.row && escort.col == hero.col )
+                        for ( const auto & [creature, count] : escort.creatures )
+                            if ( count > 0 )
+                                scouting = std::max( scouting, creatureScouting( creature ) );
+                const Kingdom::HeroState * heroState = i < kingdom.parked.size() && kingdom.parked[i].started ? &kingdom.parked[i] : nullptr;
+                int16_t patrolType = -1;
+                uint8_t patrolRadius = 0;
+                for ( const H4Map::ArmyStack & record : map.armies )
+                    if ( record.hasHero && record.level == level && record.row == hero.row && record.col == hero.col ) {
+                        patrolType = record.patrolType;
+                        patrolRadius = record.patrolRadius;
+                    }
+                guardAt( hero.row, hero.col, hero.player, scouting, heroState != nullptr ? heroState->dailyMovement() : dailyLandMovement, patrolType, patrolRadius );
+            }
+            // The objects' entrances: a straight step from the outside tile into the object's cell activates it.
+            std::unordered_set<uint64_t> gates;
+            const auto gateKey = []( const int32_t fromRow, const int32_t fromCol, const int32_t toRow, const int32_t toCol ) {
+                return ( static_cast<uint64_t>( static_cast<uint16_t>( fromRow ) ) << 48 ) | ( static_cast<uint64_t>( static_cast<uint16_t>( fromCol ) ) << 32 )
+                       | ( static_cast<uint64_t>( static_cast<uint16_t>( toRow ) ) << 16 ) | static_cast<uint64_t>( static_cast<uint16_t>( toCol ) );
+            };
+            for ( const Visitable & visitable : visitables )
+                if ( map.objects[visitable.object].level == level )
+                    for ( const auto & [outside, cell] : visitable.gates )
+                        gates.insert( gateKey( outside.row, outside.col, cell.row, cell.col ) );
+            const auto inside = [size]( const int32_t row, const int32_t col ) { return row >= 0 && col >= 0 && row < size && col < size; };
+            // What the floods ask of a tile - an army on it, water, an object, a free ship, whether a walker or a ship can stand
+            // there - and of a step - into an entrance - kept in flat tables, each tile's filled when it is first asked about. The
+            // hash look-ups for every step made a rebuild cost ~30 ms on an extra-large map, and it runs on every step of a walk
+            // (Zanfa's Challenge at ~40 fps, 2026-10-17). The answers are the same.
+            const size_t cells = static_cast<size_t>( size ) * static_cast<size_t>( size );
+            enum : uint8_t
+            {
+                TILE_KNOWN = 1,
+                TILE_ARMY = 2,
+                TILE_WATER = 4,
+                TILE_OBJECT = 8,
+                TILE_SHIP = 16,
+                TILE_LAND_STANDS = 32, // isPassable on land
+                TILE_SEA_STANDS = 64 // ... at sea
+            };
+            std::vector<uint8_t> tileFlags( cells, 0 );
+            const auto flagsAt = [&]( const int32_t row, const int32_t col ) {
+                uint8_t & flags = tileFlags[static_cast<size_t>( row ) * static_cast<size_t>( size ) + static_cast<size_t>( col )];
+                if ( flags == 0 ) {
+                    flags = TILE_KNOWN;
+                    const TileCoord tile{ row, col };
+                    if ( armyTiles.count( tile ) != 0 )
+                        flags |= TILE_ARMY;
+                    if ( seaWater( map, level, row, col ) )
+                        flags |= TILE_WATER;
+                    if ( objectBlocked.count( tile ) != 0 )
+                        flags |= TILE_OBJECT;
+                    if ( boardableShips.count( tile ) != 0 )
+                        flags |= TILE_SHIP;
+                    const bool sea = seaMode;
+                    seaMode = false;
+                    if ( isPassable( map, level, row, col, objectBlocked, 0 ) )
+                        flags |= TILE_LAND_STANDS;
+                    seaMode = true;
+                    if ( isPassable( map, level, row, col, objectBlocked, 0 ) )
+                        flags |= TILE_SEA_STANDS;
+                    seaMode = sea;
+                }
+                return flags;
+            };
+            const auto armyOn = [&]( const int32_t row, const int32_t col ) {
+                return inside( row, col ) ? ( flagsAt( row, col ) & TILE_ARMY ) != 0 : armyTiles.count( TileCoord{ row, col } ) != 0;
+            };
+            const auto objectOn = [&]( const int32_t row, const int32_t col ) {
+                return inside( row, col ) ? ( flagsAt( row, col ) & TILE_OBJECT ) != 0 : objectBlocked.count( TileCoord{ row, col } ) != 0;
+            };
+            // The entrances by the tile stepped from: a bit per direction of the step (dRow + 1) * 3 + dCol + 1.
+            std::vector<uint16_t> gateSteps( cells, 0 );
+            for ( const uint64_t key : gates ) {
+                const int32_t fromRow = static_cast<int16_t>( key >> 48 ), fromCol = static_cast<int16_t>( key >> 32 );
+                const int32_t dRow = static_cast<int16_t>( key >> 16 ) - fromRow, dCol = static_cast<int16_t>( key ) - fromCol;
+                if ( inside( fromRow, fromCol ) && std::abs( dRow ) <= 1 && std::abs( dCol ) <= 1 )
+                    gateSteps[static_cast<size_t>( fromRow ) * static_cast<size_t>( size ) + static_cast<size_t>( fromCol )] |= static_cast<uint16_t>( 1u << ( ( dRow + 1 ) * 3 + dCol + 1 ) );
+            }
+            const auto gateStep = [&]( const int32_t row, const int32_t col, const int32_t dRow, const int32_t dCol ) {
+                if ( !inside( row, col ) || std::abs( dRow ) > 1 || std::abs( dCol ) > 1 )
+                    return gates.count( gateKey( row, col, row + dRow, col + dCol ) ) != 0;
+                return ( gateSteps[static_cast<size_t>( row ) * static_cast<size_t>( size ) + static_cast<size_t>( col )] >> ( ( dRow + 1 ) * 3 + dCol + 1 ) & 1u ) != 0;
+            };
+            const auto water = [&]( const int32_t row, const int32_t col ) { return inside( row, col ) && ( flagsAt( row, col ) & TILE_WATER ) != 0; };
+            const auto cutsCorner = [&]( const int32_t row, const int32_t col, const int32_t dRow, const int32_t dCol ) {
+                if ( water( row, col ) )
+                    return !water( row + dRow, col ) || !water( row, col + dCol );
+                return objectOn( row + dRow, col ) || objectOn( row, col + dCol );
+            };
+            const auto activates = [&]( const int32_t row, const int32_t col, const int32_t dRow, const int32_t dCol ) {
+                return armyOn( row + dRow, col + dCol ) || gateStep( row, col, dRow, dCol );
+            };
+            const bool wasSea = seaMode;
+            Game::GuardZones::Rules rules;
+            rules.water = water;
+            rules.cutsCorner = cutsCorner;
+            rules.activates = activates;
+            // The guard's own steps (FUN_00497810): ground of its element it can stand on, free of objects and armies, a diagonal
+            // that cuts no corner. A guard at sea steps as a ship.
+            rules.step = [&]( const int32_t row, const int32_t col, const int32_t dRow, const int32_t dCol ) {
+                using Game::GuardZones::Step;
+                const int32_t toRow = row + dRow;
+                const int32_t toCol = col + dCol;
+                if ( !inside( toRow, toCol ) )
+                    return Step::None;
+                if ( armyOn( toRow, toCol ) || gateStep( row, col, dRow, dCol ) )
+                    return Step::Other;
+                if ( dRow != 0 && dCol != 0 && cutsCorner( row, col, dRow, dCol ) )
+                    return Step::Other;
+                seaMode = water( row, col );
+                const uint8_t flags = flagsAt( toRow, toCol );
+                const bool stands = ( flags & ( seaMode ? TILE_SEA_STANDS : TILE_LAND_STANDS ) ) != 0 && ( flags & TILE_SHIP ) == 0;
+                return stands ? Step::Plain : Step::Other;
+            };
+            if ( !idle && level == heroLevel && hostile( static_cast<uint8_t>( heroPlayer ) ) )
+                guardAt( heroRow, heroCol, static_cast<uint8_t>( heroPlayer ), heroPlayed && heroPlayer < kingdom.heroes.size() ? heroScouting( startingHero, &kingdom.heroes[heroPlayer] ) : -1,
+                         heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].dailyMovement() : dailyLandMovement );
+            // Only the played army's tile changed since the cache was filled: the zones and reach round its old and new tiles are
+            // worked out again, the rest kept (GuardZoneCache).
+            const TileCoord moverTile{ heroRow, heroCol };
+            uint64_t fixedKey = 0;
+            std::vector<std::pair<int32_t, int32_t>> otherArmies;
+            std::vector<std::tuple<int32_t, int32_t, int32_t, bool, bool, int32_t, bool, int32_t>> guardKeys;
+            if ( cache != nullptr ) {
+                for ( const TileCoord & tile : armyTiles )
+                    if ( !( tile == moverTile ) )
+                        otherArmies.emplace_back( tile.row, tile.col );
+                std::sort( otherArmies.begin(), otherArmies.end() );
+                for ( size_t g = 0; g < guards.size(); ++g )
+                    guardKeys.emplace_back( guards[g].row, guards[g].col, guards[g].scouting, guards[g].seen, guards[g].onWater, reachOf[g].movement, reachOf[g].steps,
+                                            reachOf[g].half );
+                // The sets, summed in any order.
+                const auto spread = []( uint64_t value ) {
+                    value ^= value >> 33;
+                    value *= 0xFF51AFD7ED558CCDull;
+                    value ^= value >> 33;
+                    value *= 0xC4CEB9FE1A85EC53ull;
+                    return value ^ ( value >> 33 );
+                };
+                const auto tileKey = []( const TileCoord & tile ) { return ( static_cast<uint64_t>( static_cast<uint32_t>( tile.row ) ) << 32 ) | static_cast<uint32_t>( tile.col ); };
+                uint64_t gateSum = 0, objectSum = 0, shipSum = 0;
+                for ( const uint64_t gate : gates )
+                    gateSum += spread( gate );
+                for ( const TileCoord & tile : objectBlocked )
+                    objectSum += spread( tileKey( tile ) );
+                for ( const TileCoord & tile : boardableShips )
+                    shipSum += spread( tileKey( tile ) );
+                fixedKey = 1469598103934665603ull;
+                for ( const uint64_t value : { static_cast<uint64_t>( level ), static_cast<uint64_t>( team ), static_cast<uint64_t>( stealth ), static_cast<uint64_t>( size ),
+                                               gateSum, static_cast<uint64_t>( gates.size() ), objectSum, static_cast<uint64_t>( objectBlocked.size() ), shipSum,
+                                               static_cast<uint64_t>( boardableShips.size() ), static_cast<uint64_t>( reach != nullptr ) } )
+                    fixedKey = ( fixedKey ^ spread( value ) ) * 1099511628211ull;
+            }
+            const bool incremental = cache != nullptr && cache->valid && cache->fixedKey == fixedKey && cache->otherArmies == otherArmies && cache->guards == guardKeys;
+            const std::vector<std::pair<int32_t, int32_t>> moved
+                = incremental ? std::vector<std::pair<int32_t, int32_t>>{ { cache->mover.row, cache->mover.col }, { moverTile.row, moverTile.col } }
+                              : std::vector<std::pair<int32_t, int32_t>>{};
+            Game::GuardZones::Zones zones;
+            if ( incremental ) {
+                Game::GuardZones::rebuildAround( cache->zones, guards, stealth, rules, moved );
+                zones = cache->zones;
+            }
+            else
+                zones = Game::GuardZones::build( size, guards, stealth, rules );
+            // FUN_004D7E90: for every hostile army the team sees, a search (mode 6, no zones) over its own steps and step costs within its
+            // movement, limited by FUN_004FFF30 on its patrol settings. Read live from heroes4.exe (ADVENTURE_MAP.md 64g, 2026-10-17):
+            // wandering creatures without patrol settings have type 1, radius 1 - at most 2 steps (radius + 1) on their level; a
+            // computer player's army type 0 - the 9x9 square, its rim reached only from inside. Its tile and every tile reached are
+            // marked; the limits by its patrol settings (patrolReach, G7). 🟡 A human player's army reaches its whole movement in the
+            // original (no human / computer flag here: limited as a computer's).
+            if ( reach != nullptr ) {
+                const uint32_t wasEased = easedTerrainMask;
+                const int32_t wasDiscount = terrainDiscount;
+                easedTerrainMask = 0;
+                terrainDiscount = 0;
+                constexpr std::array<std::pair<int32_t, int32_t>, 8> directions{ { { -1, -1 }, { -1, 0 }, { -1, 1 }, { 0, -1 }, { 0, 1 }, { 1, -1 }, { 1, 0 }, { 1, 1 } } };
+                // One seen guard's search, which stays in the square of its `half` (a wandering one takes at most `half` steps, so
+                // reads and reaches only tiles there): the tiles it reaches, its own among them.
+                const auto reachTilesOf = [&]( const size_t g ) {
+                    const Game::GuardZones::Guard & guard = guards[g];
+                    const int32_t movement = reachOf[g].movement;
+                    const bool wandering = reachOf[g].steps;
+                    const int32_t wanderingSteps = reachOf[g].half;
+                    const int32_t box = reachOf[g].half;
+                    const auto rim = [&guard, box]( const int32_t row, const int32_t col ) { return std::abs( row - guard.row ) == box || std::abs( col - guard.col ) == box; };
+                    // The cheapest cost found per tile of the square of `box` round the guard, which the search never leaves (a
+                    // wandering one takes at most `box` steps); -1 not reached.
+                    const int32_t side = 2 * box + 1;
+                    std::vector<int32_t> bestCost( static_cast<size_t>( side ) * static_cast<size_t>( side ), -1 );
+                    const auto best = [&]( const int32_t row, const int32_t col ) -> int32_t & {
+                        return bestCost[static_cast<size_t>( row - guard.row + box ) * static_cast<size_t>( side ) + static_cast<size_t>( col - guard.col + box )];
+                    };
+                    best( guard.row, guard.col ) = 0;
+                    using Item = std::tuple<int32_t, int32_t, int32_t, int32_t>; // cost, steps, row, col
+                    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> open;
+                    open.emplace( 0, 0, guard.row, guard.col );
+                    while ( !open.empty() ) {
+                        const auto [spent, steps, row, col] = open.top();
+                        open.pop();
+                        if ( spent != best( row, col ) )
+                            continue;
+                        for ( const auto & [dRow, dCol] : directions ) {
+                            const int32_t toRow = row + dRow, toCol = col + dCol;
+                            // A step that is not a plain one (FUN_004FE990 in mode 6, checked against the live dump): a straight one onto
+                            // something it would activate (an object's entrance, an army) counts, a diagonal one that cuts a blocked
+                            // corner onto ground it can stand on is reached but not gone on from.
+                            const Game::GuardZones::Step step = rules.step( row, col, dRow, dCol );
+                            const bool plain = step == Game::GuardZones::Step::Plain;
+                            if ( !plain ) {
+                                if ( step == Game::GuardZones::Step::None )
+                                    continue;
+                                if ( dRow != 0 && dCol != 0 ) {
+                                    seaMode = guard.onWater;
+                                    if ( armyOn( toRow, toCol ) || ( flagsAt( toRow, toCol ) & ( seaMode ? TILE_SEA_STANDS : TILE_LAND_STANDS ) ) == 0 )
+                                        continue;
+                                }
+                                else if ( !rules.activates( row, col, dRow, dCol ) )
+                                    continue;
+                            }
+                            // Gone on from: plain steps and straight steps onto an object it activates (FUN_004FE990 keeps those nodes).
+                            const bool onward = plain || !( dRow != 0 && dCol != 0 );
+                            if ( wandering && steps + 1 > wanderingSteps )
+                                continue;
+                            if ( !wandering && ( std::abs( toRow - guard.row ) > box || std::abs( toCol - guard.col ) > box || ( rim( toRow, toCol ) && rim( row, col ) ) ) )
+                                continue;
+                            seaMode = guard.onWater;
+                            const int32_t cost = spent + stepCost( map, level, TileCoord{ row, col }, TileCoord{ toRow, toCol } );
+                            if ( cost > movement )
+                                continue;
+                            int32_t & known = best( toRow, toCol );
+                            if ( known >= 0 && known <= cost )
+                                continue;
+                            known = cost;
+                            if ( onward )
+                                open.emplace( cost, steps + 1, toRow, toCol );
+                        }
+                    }
+                    std::vector<uint32_t> tiles;
+                    for ( int32_t dRow = -box; dRow <= box; ++dRow )
+                        for ( int32_t dCol = -box; dCol <= box; ++dCol )
+                            if ( best( guard.row + dRow, guard.col + dCol ) >= 0 )
+                                tiles.push_back( static_cast<uint32_t>( ( guard.row + dRow ) * size + guard.col + dCol ) );
+                    return tiles;
+                };
+                // A tile is marked while any guard's reach holds it.
+                std::vector<std::vector<uint32_t>> ownTiles;
+                std::vector<uint16_t> ownCount;
+                std::vector<std::vector<uint32_t>> & reachTiles = cache != nullptr ? cache->reachTiles : ownTiles;
+                std::vector<uint16_t> & reachCount = cache != nullptr ? cache->reachCount : ownCount;
+                const auto count = [&]( const size_t g, const int32_t by ) {
+                    for ( const uint32_t tile : reachTiles[g] )
+                        reachCount[tile] = static_cast<uint16_t>( reachCount[tile] + by );
+                };
+                if ( !incremental ) {
+                    reachTiles.assign( guards.size(), {} );
+                    reachCount.assign( static_cast<size_t>( size ) * static_cast<size_t>( size ), 0 );
+                }
+                for ( size_t g = 0; g < guards.size(); ++g ) {
+                    if ( !guards[g].seen )
+                        continue;
+                    if ( incremental
+                         && std::none_of( moved.begin(), moved.end(), [&]( const std::pair<int32_t, int32_t> & tile ) {
+                                return std::abs( tile.first - guards[g].row ) <= reachOf[g].half && std::abs( tile.second - guards[g].col ) <= reachOf[g].half;
+                            } ) )
+                        continue;
+                    count( g, -1 );
+                    reachTiles[g] = reachTilesOf( g );
+                    count( g, 1 );
+                }
+                reach->assign( static_cast<size_t>( size ) * static_cast<size_t>( size ), 0 );
+                for ( size_t tile = 0; tile < reachCount.size(); ++tile )
+                    ( *reach )[tile] = reachCount[tile] != 0 ? 1 : 0;
+                easedTerrainMask = wasEased;
+                terrainDiscount = wasDiscount;
+            }
+            if ( cache != nullptr ) {
+                if ( !incremental ) {
+                    cache->fixedKey = fixedKey;
+                    cache->otherArmies = std::move( otherArmies );
+                    cache->guards = std::move( guardKeys );
+                    cache->zones = zones;
+                }
+                cache->mover = moverTile;
+                cache->valid = true;
+            }
+            seaMode = wasSea;
+            return zones;
+        };
+        caravanZones = [&]( const int32_t level, const uint8_t player ) { return zonesFor( level, kingdom.teamOf( player ), -1 ); };
+        const auto updateGuardZones = [&]() {
+            if ( idle || heroLevel < 0 || static_cast<size_t>( heroLevel ) >= map.levels.size() ) {
+                guardZones = {};
+                guardZonesKey = 0;
+                pathZonesLevel = -1;
+                return;
+            }
+            // Rebuilt only when something it reads has changed.
+            uint64_t key = 1469598103934665603ull;
+            const auto mix = [&key]( const int64_t value ) { key = ( key ^ static_cast<uint64_t>( value ) ) * 1099511628211ull; };
+            mix( heroRow );
+            mix( heroCol );
+            mix( heroLevel );
+            mix( playedStealth() );
+            for ( const H4Map::Hero & hero : map.heroes ) {
+                mix( hero.level );
+                mix( hero.row );
+                mix( hero.col );
+                mix( hero.level == heroLevel && armyShownOn( heroLevel, hero.row, hero.col, hero.player ) );
+            }
+            for ( const H4Map::ArmyStack & stack : map.armies ) {
+                mix( stack.level );
+                mix( stack.row );
+                mix( stack.col );
+                mix( stack.level == heroLevel && armyShownOn( heroLevel, stack.row, stack.col, stack.player ) );
+                for ( const auto & [creature, count] : stack.creatures )
+                    mix( count );
+            }
+            for ( const TileCoord & tile : hiddenArmyAt )
+                mix( tile.row * 4096 + tile.col );
+            if ( key == guardZonesKey && guardZones.size() > 0 )
+                return;
+            guardZonesKey = key;
+            guardZones = zonesFor( heroLevel, kingdom.teamOf( heroPlayer ), playedStealth(), &guardReach, &guardZoneCache );
+            pathZones = guardZones; // G2: the paths
+            pathZonesLevel = heroLevel;
+        };
+        updateGuardZones();
+        refreshGuardZones = [&]() { updateGuardZones(); };
+        // G3 (FUN_004F81E0, ADVENTURE_MAP.md 64f): the guard that attacks the played army where it stands - its tile in a zone (seen or
+        // not), the guard found by following the marks to distance 0 (FUN_004FDF80); a guard with an owner only when the team sees it,
+        // wandering creatures always. Its steps are the zone's chain backwards, up to the tile beside the army (the zone was flooded with
+        // the guard's own steps, so they are its path - heroes4.exe searches one with FUN_00500160). 🟡 A hero guard attacks from where it
+        // stands (its record and escort are not moved).
+        const auto attackingGuard = [&]() -> std::optional<GuardWalk> {
+            if ( idle || viewLevel != heroLevel )
+                return std::nullopt;
+            updateGuardZones();
+            int32_t guardRow = 0, guardCol = 0;
+            if ( !guardZones.guarded( heroRow, heroCol ) || !guardZones.guardOf( heroRow, heroCol, false, guardRow, guardCol ) )
+                return std::nullopt;
+            const int32_t team = kingdom.teamOf( heroPlayer );
+            const auto hostile = [&]( const uint8_t player ) { return player >= 6 || kingdom.teamOf( player ) != team; };
+            GuardWalk attack;
+            bool found = false;
+            for ( size_t i = 0; i < map.armies.size() && !found; ++i ) {
+                const H4Map::ArmyStack & stack = map.armies[i];
+                if ( stack.hasHero || stack.level != heroLevel || stack.row != guardRow || stack.col != guardCol || !hostile( stack.player )
+                     || ( playingArmy && i == *kingdom.activeArmy )
+                     || std::none_of( stack.creatures.begin(), stack.creatures.end(), []( const auto & creature ) { return creature.second > 0; } ) )
+                    continue;
+                if ( stack.player < 6 && !armyShownOn( heroLevel, guardRow, guardCol, stack.player ) )
+                    return std::nullopt;
+                attack.enemy = { std::nullopt, i };
+                found = true;
+            }
+            for ( size_t i = 0; i < map.heroes.size() && !found; ++i ) {
+                const H4Map::Hero & hero = map.heroes[i];
+                if ( hero.level != heroLevel || hero.row != guardRow || hero.col != guardCol || !hostile( hero.player ) || ( heroPlayed && i == kingdom.activeHero ) )
+                    continue;
+                if ( hero.player < 6 && !armyShownOn( heroLevel, guardRow, guardCol, hero.player ) )
+                    return std::nullopt;
+                attack.enemy = { i, std::nullopt };
+                found = true;
+            }
+            if ( !found )
+                return std::nullopt;
+            if ( attack.enemy.army ) {
+                int32_t row = heroRow, col = heroCol;
+                for ( int32_t guardSteps = 0; guardSteps < 8; ++guardSteps ) {
+                    const Game::GuardZones::Cell * cell = guardZones.at( row, col );
+                    if ( cell == nullptr || cell->plain.distance == 0 )
+                        break;
+                    row += cell->plain.dRow;
+                    col += cell->plain.dCol;
+                    if ( !( row == guardRow && col == guardCol ) )
+                        attack.steps.insert( attack.steps.begin(), TileCoord{ row, col } );
+                }
+            }
+            return attack;
+        };
+        // H4_TEST_ZONES=<n>: the zones round the n guards nearest the played army, printed once the screen is set up (after the test
+        // settings such as H4_TEST_SKILL and H4_TEST_ALONE) - per tile the
+        // plain mark's distance ('-' none, '*' the guard) and 's' seen and clean, 'c' clean, 'u' unclean.
+        const auto dumpGuardZones = [&]() {
+            // H4_TEST_REACH=<row0>,<col0>,<row1>,<col1>: the yellow flags (guardReach) of that TileGrid rectangle, a row a line - as read live
+            // from heroes4.exe's tiles (+0xD) for ADVENTURE_MAP.md 64g.
+            if ( const char * area = std::getenv( "H4_TEST_REACH" ); area != nullptr && !idle ) {
+                int32_t r0 = 0, c0 = 0, r1 = -1, c1 = -1;
+                std::sscanf( area, "%d,%d,%d,%d", &r0, &c0, &r1, &c1 );
+                guardZonesKey = 0;
+                updateGuardZones();
+                const size_t reachSize = static_cast<size_t>( guardZones.size() );
+                for ( int32_t row = r0; row <= r1; ++row ) {
+                    std::cout << "reach row " << row << " ";
+                    for ( int32_t col = c0; col <= c1; ++col )
+                        std::cout << ( row >= 0 && col >= 0 && static_cast<size_t>( row ) < reachSize && static_cast<size_t>( col ) < reachSize
+                                               && guardReach.size() == reachSize * reachSize && guardReach[static_cast<size_t>( row ) * reachSize + static_cast<size_t>( col )] != 0
+                                           ? '1'
+                                           : '0' );
+                    std::cout << std::endl;
+                }
+            }
+            const char * zonesTest = std::getenv( "H4_TEST_ZONES" );
+            if ( zonesTest == nullptr || idle )
+                return;
+            guardZonesKey = 0;
+            updateGuardZones();
+            std::vector<std::pair<int32_t, TileCoord>> near;
+            for ( int32_t row = 0; row < guardZones.size(); ++row )
+                for ( int32_t col = 0; col < guardZones.size(); ++col )
+                    if ( const Game::GuardZones::Cell * cell = guardZones.at( row, col ); cell->plain.on && cell->plain.distance == 0
+                         && !( row == heroRow && col == heroCol ) )
+                        near.emplace_back( std::max( std::abs( row - heroRow ), std::abs( col - heroCol ) ), TileCoord{ row, col } );
+            std::sort( near.begin(), near.end(), []( const auto & a, const auto & b ) { return a.first < b.first || ( a.first == b.first && ( a.second.row < b.second.row || ( a.second.row == b.second.row && a.second.col < b.second.col ) ) ); } );
+            near.resize( std::min<size_t>( near.size(), static_cast<size_t>( std::max( 1, std::atoi( zonesTest ) ) ) ) );
+            std::cout << "Guarded zones for the played army (stealth " << playedStealth() << ") at " << heroRow << "," << heroCol << ":" << std::endl;
+            // The objects whose entrance lies in a seen zone (G2: visited only once the guard is beaten, unless the step in points at it).
+            for ( const Visitable & visitable : visitables )
+                for ( const auto & [outside, cell] : visitable.gates )
+                    if ( map.objects[visitable.object].level == heroLevel && guardZones.seen( outside.row, outside.col ) )
+                        std::cout << " guarded entrance: " << map.objects[visitable.object].majorType << " cell " << cell.row << "," << cell.col << " from " << outside.row << ","
+                                  << outside.col << std::endl;
+            for ( const auto & [distance, guard] : near ) {
+                std::cout << " guard at " << guard.row << "," << guard.col << ( guardZones.at( guard.row, guard.col )->seen.on ? " (seen)" : " (not seen)" ) << std::endl;
+                for ( int32_t row = guard.row - 3; row <= guard.row + 3; ++row ) {
+                    std::cout << "  ";
+                    for ( int32_t col = guard.col - 3; col <= guard.col + 3; ++col ) {
+                        const Game::GuardZones::Cell * cell = guardZones.at( row, col );
+                        if ( cell == nullptr || !cell->plain.on )
+                            std::cout << " - ";
+                        else if ( cell->plain.distance == 0 )
+                            std::cout << " * ";
+                        else
+                            std::cout << ' ' << static_cast<int32_t>( cell->plain.distance ) << ( cell->seen.on && cell->seen.clean ? 's' : cell->plain.clean ? 'c' : 'u' );
+                    }
+                    std::cout << ( row == heroRow ? "   <- hero row" : "" ) << std::endl;
+                }
+                // G3b: the yellow area (guardReach) round it, 'y' reached.
+                const size_t reachSize = static_cast<size_t>( guardZones.size() );
+                for ( int32_t row = guard.row - 6; row <= guard.row + 6; ++row ) {
+                    std::cout << "  ";
+                    for ( int32_t col = guard.col - 6; col <= guard.col + 6; ++col ) {
+                        const bool inside = row >= 0 && col >= 0 && row < guardZones.size() && col < guardZones.size();
+                        const bool yellow = inside && guardReach.size() == reachSize * reachSize && guardReach[static_cast<size_t>( row ) * reachSize + static_cast<size_t>( col )] != 0;
+                        std::cout << ( row == guard.row && col == guard.col ? '*' : yellow ? 'y' : '.' );
+                    }
+                    std::cout << std::endl;
+                }
+            }
+        };
         // Skip the hero's own army record, which is on its START tile: the hero is drawn separately
         // wherever it has walked to. Skipping its current tile instead left the start-tile army
         // drawn as a second, frozen hero after re-entering this screen (settings dialog, level
         // change) - and, had it walked onto another army, would have hidden that one.
         const auto addSceneArmies = [&]( ObjectRenderer::Scene & scene ) {
+            // G3b: an attacking guard is drawn on its own (guardEntries) while it moves.
+            const TileCoord acting = guardWalk && !guardWalk->resource.empty() && guardWalk->enemy.army
+                                         ? TileCoord{ map.armies[*guardWalk->enemy.army].row, map.armies[*guardWalk->enemy.army].col }
+                                         : TileCoord{ -1, -1 };
             ObjectRenderer::addArmies( scene, map, viewLevel, viewLevel == heroLevel && !idle ? startingHero.row : -1,
-                                       viewLevel == heroLevel && !idle ? startingHero.col : -1, armyShown );
+                                       viewLevel == heroLevel && !idle ? startingHero.col : -1, [&]( const int32_t row, const int32_t col, const uint8_t player ) {
+                                           return !( row == acting.row && col == acting.col ) && armyShown( row, col, player );
+                                       } );
         };
         // Which armies and occupied ships are shown now, to notice one coming into or leaving sight.
         const auto armiesShown = [&]() {
@@ -8149,12 +9008,33 @@ namespace Game
         };
         std::vector<bool> armiesSeen = armiesShown();
         bool armiesSeenChanged = false; // the main loop rebuilds the scene
+        // G3: an attacking guard's next step (an army guard; its record moves, the scene is built again). It is known from now on.
+        // 🟡 It keeps its facing (heroes4.exe faces the walk's direction, FUN_0041B2E0); hops a tile, no walk animation.
+        const auto stepGuard = [&]( GuardWalk & walk ) {
+            if ( walk.steps.empty() || !walk.enemy.army )
+                return;
+            H4Map::ArmyStack & stack = map.armies[*walk.enemy.army];
+            const TileCoord to = walk.steps.front();
+            walk.steps.erase( walk.steps.begin() );
+            occupied.erase( TileCoord{ stack.row, stack.col } );
+            stack.row = to.row;
+            stack.col = to.col;
+            occupied.insert( to );
+            kingdom.discoveredArmies.insert( { stack.level, to.row, to.col } );
+            if ( guardTrail && guardTrail->first == *walk.enemy.army && !walk.returning )
+                guardTrail->second.push_back( to );
+            updateHiddenArmies();
+            armiesSeen = armiesShown();
+            armiesSeenChanged = true;
+            std::cout << "The guard steps to " << to.row << "," << to.col << std::endl;
+        };
         std::cout << "Armies on this level hidden (unexplored ground, stealth): "
                   << std::count_if( map.armies.begin(), map.armies.end(),
                                     [&]( const H4Map::ArmyStack & army ) { return army.level == viewLevel && !armyShown( army.row, army.col, army.player ); } )
                   << " of " << std::count_if( map.armies.begin(), map.armies.end(), [&]( const H4Map::ArmyStack & army ) { return army.level == viewLevel; } )
                   << ", stealthy " << std::count_if( map.armies.begin(), map.armies.end(), [&]( const H4Map::ArmyStack & army ) { return army.level == viewLevel && armyStealth( viewLevel, army.row, army.col ) >= 0; } )
                   << std::endl;
+        ObjectRenderer::armyFacings() = kingdom.armyFacings; // G4: guards turned on their posts
         ObjectRenderer::Scene baseScene = ObjectRenderer::prepare( map, viewLevel );
         addSceneArmies( baseScene );
         ObjectRenderer::Scene objectScene = baseScene;
@@ -8290,54 +9170,168 @@ namespace Game
                                            minimapBox.height - 1 );
             return engine4heroes::Point{ minimapBox.x + px, minimapBox.y + py };
         };
-        // A level's mini-map picture: the panel's for the level on screen, View World's for either. The
-        // other level shares this one's extent (both have the map's size).
-        const auto buildMinimapTerrain = [&]( const int32_t level ) {
+        // A TileGrid tile's vertex light: its top corner, the zero-based vertex (row - 1, col - 1).
+        const auto minimapTileLight = [&]( const int32_t level, const int32_t row, const int32_t col ) {
+            return static_cast<size_t>( level ) < map.vertices.size() ? map.vertices[static_cast<size_t>( level )].light( row - 1, col - 1 ) : 0x8000;
+        };
+        // What a level's mini-map ground is made of that never changes - each tile's colour before the shroud and
+        // the armies, where every pixel's samples fall, the roads - worked out once per level. The ground is built
+        // again after every step of a walk, and sampling the whole level each time took 17 ms a step on an
+        // extra-large map: a stutter on every tile (Zanfa's Challenge at ~40 fps, 2026-10-17).
+        struct MinimapRoad
+        {
+            size_t tile{ 0 };
+            engine4heroes::Point at;
+            uint32_t colour{ 0 };
+            std::vector<std::pair<size_t, engine4heroes::Point>> joins; // the road neighbours it is joined to, in drawing order
+        };
+        struct MinimapLayout
+        {
+            bool built{ false };
+            int32_t gridSize{ 0 };
+            std::vector<uint32_t> colours; // 0 = no tile
+            std::vector<uint8_t> isVoid; // rock, or no tile
+            std::vector<int32_t> samples; // per pixel, its samples' tiles (-1 off the map)
+            std::vector<MinimapRoad> roads;
+        };
+        std::vector<MinimapLayout> minimapLayouts( map.levels.size() );
+        // Deliberate improvement over the original (user request, 2026-10-17): heroes4.exe takes one
+        // sample at each pixel's centre, so on a big map (a pixel covers ~1.7 tiles) whole tiles and
+        // one-tile features drop out and the picture shimmers. Here every pixel averages a 4x4 grid of
+        // samples over the area it covers, so it shows the real mix of the tiles under it.
+        constexpr int32_t minimapSamples = 4;
+        const auto minimapLayout = [&]( const int32_t level ) -> const MinimapLayout & {
+            MinimapLayout & layout = minimapLayouts[static_cast<size_t>( level )];
+            if ( layout.built )
+                return layout;
+            layout.built = true;
+            const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( level )];
+            const int32_t gridSize = grid.size();
+            layout.gridSize = gridSize;
+            layout.colours.assign( static_cast<size_t>( gridSize ) * gridSize, 0 );
+            layout.isVoid.assign( static_cast<size_t>( gridSize ) * gridSize, 1 );
+            for ( int32_t x = 0; x < gridSize; ++x ) {
+                for ( int32_t y = 0; y < gridSize; ++y ) {
+                    const H4Map::Tile & tile = grid.at( x, y );
+                    if ( !tile.exists )
+                        continue;
+                    // heroes4.exe's tile colour, FUN_0079FCA0: any rock flavour (tile-word bits
+                    // 8-9, the file's `stoneCode & 3`) is black, and a tile that carries something
+                    // is drawn at 11/16 brightness (buildMinimapBase) - which is what gives the
+                    // original's mini-map its speckle.
+                    const bool isVoid = ( tile.stoneCode & 3 ) != 0;
+                    uint32_t colour = isVoid ? 0xFF000000u : minimapLit( minimapColour( tile.terrainCode ), minimapTileLight( level, x, y ) );
+                    const uint8_t roadType = tile.roadCode & 3;
+                    if ( roadType != 0 && !isVoid )
+                        colour = minimapRoadPalette[roadType];
+                    const size_t tileIndex = static_cast<size_t>( x ) * gridSize + y;
+                    layout.colours[tileIndex] = colour;
+                    layout.isVoid[tileIndex] = isVoid;
+                }
+            }
+            if ( minimapBox.width > 0 ) {
+                layout.samples.reserve( static_cast<size_t>( minimapBox.width ) * minimapBox.height * minimapSamples * minimapSamples );
+                const double pixelWidth = static_cast<double>( miniRight - miniLeft ) / minimapBox.width;
+                const double pixelHeight = static_cast<double>( miniBottom - miniTop ) / minimapBox.height;
+                for ( int32_t py = 0; py < minimapBox.height; ++py ) {
+                    for ( int32_t px = 0; px < minimapBox.width; ++px ) {
+                        for ( int32_t sy = 0; sy < minimapSamples; ++sy ) {
+                            const double mapY = miniTop + ( py + ( sy + 0.5 ) / minimapSamples ) * pixelHeight;
+                            for ( int32_t sx = 0; sx < minimapSamples; ++sx ) {
+                                const double mapX = miniLeft + ( px + ( sx + 0.5 ) / minimapSamples ) * pixelWidth;
+                                // Inverse of the tile transform, as screenToTile does it.
+                                const double u = ( 2.0 * mapX - origin.originX ) / tileWidth;
+                                const double v = ( 2.0 * mapY - origin.originY ) / tileHeight + n;
+                                const int32_t x = static_cast<int32_t>( std::floor( ( v - u ) / 2 ) ) + 1;
+                                const int32_t y = static_cast<int32_t>( std::floor( ( v + u ) / 2 ) ) + 1;
+                                layout.samples.push_back( x < 0 || y < 0 || x >= gridSize || y >= gridSize ? -1 : x * gridSize + y );
+                            }
+                        }
+                    }
+                }
+            }
+            const auto roadTile = []( const H4Map::Tile & tile ) { return tile.exists && ( tile.stoneCode & 3 ) == 0 && ( tile.roadCode & 3 ) != 0; };
+            for ( int32_t row = 0; row < gridSize; ++row ) {
+                for ( int32_t col = 0; col < gridSize; ++col ) {
+                    const H4Map::Tile & tile = grid.at( row, col );
+                    if ( !roadTile( tile ) )
+                        continue;
+                    MinimapRoad road{ static_cast<size_t>( row ) * gridSize + col, tileOnMinimap( row, col ), minimapRoadPalette[tile.roadCode & 3], {} };
+                    for ( const auto & [dRow, dCol] : { std::pair{ 0, 1 }, std::pair{ 1, -1 }, std::pair{ 1, 0 }, std::pair{ 1, 1 } } ) {
+                        const int32_t neighbourRow = row + dRow, neighbourCol = col + dCol;
+                        if ( neighbourRow >= gridSize || neighbourCol < 0 || neighbourCol >= gridSize )
+                            continue;
+                        if ( roadTile( grid.at( neighbourRow, neighbourCol ) ) )
+                            road.joins.emplace_back( static_cast<size_t>( neighbourRow ) * gridSize + neighbourCol, tileOnMinimap( neighbourRow, neighbourCol ) );
+                    }
+                    layout.roads.push_back( std::move( road ) );
+                }
+            }
+            return layout;
+        };
+        // A level's mini-map ground: terrain, roads and shroud, without the owners' colours. Built again when
+        // the sight changes; the owners are painted over a copy of it every frame (paintMinimapOwners).
+        const auto buildMinimapBase = [&]( const int32_t level ) {
             engine4heroes::Image minimapTerrain;
             if ( minimapBox.width <= 0 )
                 return minimapTerrain;
             minimapTerrain = engine4heroes::Image( minimapBox.width, minimapBox.height );
             minimapTerrain.fill( 0xFF000000u );
             const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( level )];
+            const MinimapLayout & layout = minimapLayout( level );
             uint32_t * out = minimapTerrain.image();
+            // Pixels the roads must not be drawn over: rock, or ground the player has not seen.
             std::vector<uint8_t> voidPixels( static_cast<size_t>( minimapBox.width ) * minimapBox.height, 0 );
-            // Each pixel's tile (TileGrid row, col), for the shroud once the roads are drawn; -1 off the map.
-            std::vector<std::pair<int32_t, int32_t>> pixelTiles( static_cast<size_t>( minimapBox.width ) * minimapBox.height, { -1, -1 } );
-            for ( int32_t py = 0; py < minimapBox.height; ++py ) {
-                // Centre of this mini-map pixel in map-pixel space, over the map's whole extent.
-                const int32_t mapY = miniTop + ( 2 * py + 1 ) * ( miniBottom - miniTop ) / ( 2 * minimapBox.height );
-                for ( int32_t px = 0; px < minimapBox.width; ++px ) {
-                    const int32_t mapX = miniLeft + ( 2 * px + 1 ) * ( miniRight - miniLeft ) / ( 2 * minimapBox.width );
-                    // Inverse of the tile transform, as screenToTile does it.
-                    const double u = ( 2.0 * mapX - origin.originX ) / tileWidth;
-                    const double v = ( 2.0 * mapY - origin.originY ) / tileHeight + n;
-                    const int32_t x = static_cast<int32_t>( std::floor( ( v - u ) / 2 ) ) + 1;
-                    const int32_t y = static_cast<int32_t>( std::floor( ( v + u ) / 2 ) ) + 1;
-                    if ( x < 0 || y < 0 || x >= grid.size() || y >= grid.size() )
-                        continue;
-                    const H4Map::Tile & tile = grid.at( x, y );
-                    if ( !tile.exists )
-                        continue;
-                    // heroes4.exe's tile colour, FUN_0079FCA0: any rock flavour (tile-word bits
-                    // 8-9, the file's `stoneCode & 3`) is black, and a tile that carries something
-                    // is drawn at 11/16 brightness - which is what gives the original's mini-map
-                    // its speckle. (Its other shade, 5/16, is the fogged state, which needs a
-                    // shroud the engine does not have.)
-                    const bool isVoid = ( tile.stoneCode & 3 ) != 0;
-                    uint32_t colour = isVoid ? 0xFF000000u : minimapColour( tile.terrainCode );
-                    const uint8_t roadType = tile.roadCode & 3;
-                    if ( roadType != 0 && !isVoid )
-                        colour = minimapRoadPalette[roadType];
-                    if ( level == viewLevel && occupied.count( TileCoord{ x, y } ) != 0 ) { // only the level on screen knows what stands where
-                        const uint32_t r = ( ( colour & 0xFFu ) * 11 ) >> 4;
-                        const uint32_t g = ( ( ( colour >> 8 ) & 0xFFu ) * 11 ) >> 4;
-                        const uint32_t b = ( ( ( colour >> 16 ) & 0xFFu ) * 11 ) >> 4;
-                        colour = 0xFF000000u | ( b << 16 ) | ( g << 8 ) | r;
+            // Every tile's colour once (0 = off the map or unseen, drawn black).
+            const int32_t gridSize = layout.gridSize;
+            std::vector<uint32_t> tileColours = layout.colours;
+            std::vector<uint8_t> tileVoid = layout.isVoid;
+            // The shroud of the played player's team (FUN_0079FCA0, UI.md): black where never seen.
+            // Deliberate difference from the original (user decision, 2026-10-07): explored ground is not
+            // darkened (heroes4.exe: x5/16), as the map draws no veil over it either.
+            if ( shroudEnabled() ) {
+                const int32_t team = kingdom.teamOf( heroPlayer );
+                for ( int32_t x = 0; x < gridSize; ++x )
+                    for ( int32_t y = 0; y < gridSize; ++y )
+                        if ( grid.at( x, y ).exists && kingdom.sightAt( team, level, x, y ) == Kingdom::SIGHT_UNSEEN ) {
+                            const size_t tileIndex = static_cast<size_t>( x ) * gridSize + y;
+                            tileColours[tileIndex] = 0;
+                            tileVoid[tileIndex] = 1;
+                        }
+            }
+            // A tile that carries something at 11/16 brightness; only the level on screen knows what stands where.
+            if ( level == viewLevel )
+                for ( const TileCoord & at : occupied )
+                    if ( at.row >= 0 && at.col >= 0 && at.row < gridSize && at.col < gridSize ) {
+                        uint32_t & colour = tileColours[static_cast<size_t>( at.row ) * gridSize + at.col];
+                        if ( colour != 0 )
+                            colour = minimapScaled( colour, 11, 16 );
                     }
+            const int32_t * sample = layout.samples.data();
+            for ( int32_t py = 0; py < minimapBox.height; ++py ) {
+                for ( int32_t px = 0; px < minimapBox.width; ++px ) {
+                    uint32_t sumR = 0, sumG = 0, sumB = 0;
+                    int32_t blocked = 0; // samples on rock, off the map or unseen
+                    for ( int32_t s = 0; s < minimapSamples * minimapSamples; ++s ) {
+                        const int32_t tile = *sample++;
+                        if ( tile < 0 ) {
+                            ++blocked;
+                            continue;
+                        }
+                        const size_t tileIndex = static_cast<size_t>( tile );
+                        const uint32_t colour = tileColours[tileIndex];
+                        if ( colour == 0 || tileVoid[tileIndex] ) {
+                            ++blocked;
+                            continue;
+                        }
+                        sumR += colour & 0xFFu;
+                        sumG += ( colour >> 8 ) & 0xFFu;
+                        sumB += ( colour >> 16 ) & 0xFFu;
+                    }
+                    constexpr int32_t count = minimapSamples * minimapSamples;
                     const size_t pixelIndex = static_cast<size_t>( py ) * minimapBox.width + px;
-                    out[pixelIndex] = colour;
-                    voidPixels[pixelIndex] = isVoid;
-                    pixelTiles[pixelIndex] = { x, y };
+                    out[pixelIndex] = 0xFF000000u | ( ( sumB / count ) << 16 ) | ( ( sumG / count ) << 8 ) | ( sumR / count );
+                    voidPixels[pixelIndex] = blocked * 2 > count;
                 }
             }
 
@@ -8372,41 +9366,111 @@ namespace Game
                     }
                 }
             };
-            for ( int32_t row = 0; row < grid.size(); ++row ) {
-                for ( int32_t col = 0; col < grid.size(); ++col ) {
-                    const H4Map::Tile & tile = grid.at( row, col );
-                    const uint8_t roadType = tile.roadCode & 3;
-                    if ( !tile.exists || ( tile.stoneCode & 3 ) != 0 || roadType == 0 )
-                        continue;
-                    const engine4heroes::Point at = tileOnMinimap( row, col );
-                    roadPixel( at.x - minimapBox.x, at.y - minimapBox.y, minimapRoadPalette[roadType] );
-                    for ( const auto & [dRow, dCol] : { std::pair{ 0, 1 }, std::pair{ 1, -1 }, std::pair{ 1, 0 }, std::pair{ 1, 1 } } ) {
-                        const int32_t neighbourRow = row + dRow, neighbourCol = col + dCol;
-                        if ( neighbourRow >= grid.size() || neighbourCol < 0 || neighbourCol >= grid.size() )
-                            continue;
-                        const H4Map::Tile & neighbour = grid.at( neighbourRow, neighbourCol );
-                        if ( neighbour.exists && ( neighbour.stoneCode & 3 ) == 0 && ( neighbour.roadCode & 3 ) != 0 )
-                            roadLine( at, tileOnMinimap( neighbourRow, neighbourCol ), minimapRoadPalette[roadType] );
-                    }
-                }
-            }
-            // The shroud of the played player's team (FUN_0079FCA0, UI.md): black where never seen.
-            // Deliberate difference from the original (user decision, 2026-10-07): explored ground is not
-            // darkened (heroes4.exe: x5/16), as the map draws no veil over it either.
-            for ( size_t pixelIndex = 0; pixelIndex < pixelTiles.size(); ++pixelIndex ) {
-                const auto [x, y] = pixelTiles[pixelIndex];
-                if ( x >= 0 && shroudEnabled() && kingdom.sightAt( kingdom.teamOf( heroPlayer ), level, x, y ) == Kingdom::SIGHT_UNSEEN )
-                    out[pixelIndex] = 0xFF000000u;
+            // Seen road tiles, joined to their seen road neighbours.
+            for ( const MinimapRoad & road : layout.roads ) {
+                if ( tileColours[road.tile] == 0 )
+                    continue;
+                roadPixel( road.at.x - minimapBox.x, road.at.y - minimapBox.y, road.colour );
+                for ( const auto & [neighbour, at] : road.joins )
+                    if ( tileColours[neighbour] != 0 )
+                        roadLine( road.at, at, road.colour );
             }
             return minimapTerrain;
         };
-        engine4heroes::Image minimapTerrain = buildMinimapTerrain( viewLevel );
+        // Each object's footprint (rows, cols), looked up once: the owners are painted every frame.
+        std::vector<std::pair<int32_t, int32_t>> minimapFootprints;
+        // The owners' colours over a level's mini-map ground (heroes4.exe FUN_0079F870, UI.md 4): every tile an
+        // owned object stands on - a town's or mine's whole footprint, a hero's or army's one tile - takes its
+        // owner's colour, lit and darkened like the ground under it; unowned objects and neutral armies leave the
+        // terrain. Another team's objects show on explored ground, its armies only where they are seen.
+        const auto paintMinimapOwners = [&]( engine4heroes::Image & picture, const int32_t level ) {
+            if ( picture.empty() || static_cast<size_t>( level ) >= map.levels.size() )
+                return;
+            const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( level )];
+            const int32_t team = kingdom.teamOf( heroPlayer );
+            const bool shrouded = shroudEnabled();
+            const double scaleX = static_cast<double>( minimapBox.width ) / std::max( 1, miniRight - miniLeft );
+            const double scaleY = static_cast<double>( minimapBox.height ) / std::max( 1, miniBottom - miniTop );
+            const double halfWidth = std::max( 0.5, tileHalfWidth * scaleX ), halfHeight = std::max( 0.5, tileHalfHeight * scaleY );
+            uint32_t * out = picture.image();
+            const int32_t width = picture.width(), height = picture.height();
+            // One tile's diamond, scaled; a tile smaller than a pixel still takes the pixel under its centre.
+            const auto paintTile = [&]( const int32_t row, const int32_t col, const uint8_t player ) {
+                if ( row < 0 || col < 0 || row >= grid.size() || col >= grid.size() || !grid.at( row, col ).exists )
+                    return;
+                if ( shrouded && kingdom.sightAt( team, level, row, col ) == Kingdom::SIGHT_UNSEEN )
+                    return;
+                uint32_t colour = minimapLit( minimapPlayerColour( player ), minimapTileLight( level, row, col ) );
+                if ( level == viewLevel && occupied.count( TileCoord{ row, col } ) != 0 )
+                    colour = minimapScaled( colour, 11, 16 );
+                const engine4heroes::Point top = tileTopPixel( row, col );
+                const double centreX = ( top.x - miniLeft ) * scaleX, centreY = ( top.y + tileHalfHeight - miniTop ) * scaleY;
+                bool painted = false;
+                for ( int32_t py = std::max( 0, static_cast<int32_t>( std::floor( centreY - halfHeight ) ) );
+                      py <= std::min( height - 1, static_cast<int32_t>( std::ceil( centreY + halfHeight ) ) ); ++py )
+                    for ( int32_t px = std::max( 0, static_cast<int32_t>( std::floor( centreX - halfWidth ) ) );
+                          px <= std::min( width - 1, static_cast<int32_t>( std::ceil( centreX + halfWidth ) ) ); ++px )
+                        if ( std::abs( px + 0.5 - centreX ) / halfWidth + std::abs( py + 0.5 - centreY ) / halfHeight <= 1.0 ) {
+                            out[static_cast<size_t>( py ) * width + px] = colour;
+                            painted = true;
+                        }
+                if ( !painted )
+                    out[static_cast<size_t>( std::clamp( static_cast<int32_t>( centreY ), 0, height - 1 ) ) * width
+                        + std::clamp( static_cast<int32_t>( centreX ), 0, width - 1 )]
+                        = colour;
+            };
+            for ( size_t index = minimapFootprints.size(); index < map.objects.size(); ++index ) {
+                const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( map.objects[index].name ) );
+                minimapFootprints.emplace_back( model != nullptr ? model->footprintHeight : 1, model != nullptr ? model->footprintWidth : 1 );
+            }
+            for ( size_t index = 0; index < map.objects.size(); ++index ) {
+                const H4Map::PlacedObject & object = map.objects[index];
+                if ( object.level != level || object.owner >= 6 )
+                    continue;
+                // Objects are zero-based game coordinates; the footprint runs from the anchor (TileGrid: +1) down and right.
+                for ( int32_t dx = 0; dx < minimapFootprints[index].first; ++dx )
+                    for ( int32_t dy = 0; dy < minimapFootprints[index].second; ++dy )
+                        paintTile( object.row + 1 + dx, object.col + 1 + dy, object.owner );
+            }
+            // The armies: heroes (the one on the move where it is now), heroless armies and occupied ships.
+            for ( size_t index = 0; index < map.heroes.size(); ++index ) {
+                const H4Map::Hero & hero = map.heroes[index];
+                const bool moving = heroPlayed && index == kingdom.activeHero;
+                const int32_t row = moving ? heroRow : hero.row, col = moving ? heroCol : hero.col;
+                if ( ( moving ? heroLevel : hero.level ) == level && hero.player < 6 && armyShownOn( level, row, col, hero.player ) )
+                    paintTile( row, col, hero.player );
+            }
+            for ( size_t index = 0; index < map.armies.size(); ++index ) {
+                const H4Map::ArmyStack & army = map.armies[index];
+                if ( army.hasHero || army.player >= 6 )
+                    continue;
+                const bool moving = playingArmy && index == *kingdom.activeArmy;
+                const int32_t row = moving ? heroRow : army.row, col = moving ? heroCol : army.col;
+                if ( ( moving ? heroLevel : army.level ) == level && armyShownOn( level, row, col, army.player ) )
+                    paintTile( row, col, army.player );
+            }
+            for ( const H4Map::Ship & ship : map.ships )
+                if ( ship.level == level && ship.player < 6 && armyShownOn( level, ship.row, ship.col, ship.player ) )
+                    paintTile( ship.row, ship.col, ship.player );
+        };
+        // A level's mini-map picture with its owners: the panel's for the level on screen, View World's for
+        // either. The other level shares this one's extent (both have the map's size).
+        const auto buildMinimapTerrain = [&]( const int32_t level ) {
+            engine4heroes::Image picture = buildMinimapBase( level );
+            paintMinimapOwners( picture, level );
+            return picture;
+        };
+        engine4heroes::Image minimapBase = buildMinimapBase( viewLevel );
+        engine4heroes::Image minimapTerrain = minimapBase;
+        paintMinimapOwners( minimapTerrain, viewLevel );
         uint32_t sightVersion = 0; // counts sight changes: the map's shroud is rebuilt after one
         const auto refreshSight = [&]() {
             if ( idle )
                 return;
             updateSight( map, kingdom, kingdom.teamOf( heroPlayer ), std::array<int32_t, 3>{ heroRow, heroCol, heroLevel } );
-            minimapTerrain = buildMinimapTerrain( viewLevel );
+            minimapBase = buildMinimapBase( viewLevel );
+            minimapTerrain = minimapBase;
+            paintMinimapOwners( minimapTerrain, viewLevel );
             ++sightVersion;
             // Caravan routes run over seen ground only: their floods are worked out again.
             caravanFloods.clear();
@@ -8445,55 +9509,15 @@ namespace Game
             clampView();
         };
 
-        // The towns and heroes of this level, in their owner's colour, as the original marks them.
-        struct MinimapMarker
-        {
-            engine4heroes::Point at;
-            uint32_t colour;
-            int32_t radius;
-            // Its tile (TileGrid) and owner: another team's marker shows only on explored ground (FOG_OF_WAR_PLAN.md F4).
-            int32_t row{ -1 };
-            int32_t col{ -1 };
-            uint8_t player{ 6 };
-        };
-        std::vector<MinimapMarker> minimapMarkers;
-        if ( minimapBox.width > 0 ) {
-            for ( const H4Map::PlacedObject & object : map.objects ) {
-                if ( object.level != viewLevel || ( object.majorType != "town" && object.majorType != "outpost" && object.majorType.rfind( "random_town", 0 ) != 0 ) )
-                    continue;
-                minimapMarkers.push_back( { tileOnMinimap( object.row, object.col ), minimapPlayerColour( object.owner ), 3, object.row + 1, object.col + 1, object.owner } );
-            }
-            for ( const H4Map::Hero & hero : map.heroes ) {
-                if ( hero.level == viewLevel )
-                    minimapMarkers.push_back( { tileOnMinimap( hero.row, hero.col ), minimapPlayerColour( hero.player ), 2, hero.row, hero.col, hero.player } );
-            }
-        }
-        // A filled diamond, the shape the original uses for both.
-        const auto drawMarker = [&]( const MinimapMarker & marker ) {
-            uint32_t * pixels = display.image();
-            const int32_t stride = display.width();
-            for ( int32_t dy = -marker.radius; dy <= marker.radius; ++dy ) {
-                const int32_t span = marker.radius - std::abs( dy );
-                const int32_t y = marker.at.y + dy;
-                if ( y < minimapBox.y || y >= minimapBox.y + minimapBox.height )
-                    continue;
-                for ( int32_t dx = -span; dx <= span; ++dx ) {
-                    const int32_t x = marker.at.x + dx;
-                    if ( x >= minimapBox.x && x < minimapBox.x + minimapBox.width )
-                        pixels[static_cast<size_t>( y ) * stride + x] = marker.colour;
-                }
-            }
-        };
-
-        // Blits the mini-map and outlines the visible part of the map on it, as the original does.
+        // Blits the mini-map and outlines the visible part of the map on it, as the original does. The owners
+        // are painted again each time, so a hero's step, a capture or a flag shows at once (heroes4.exe redraws
+        // an object's tiles on each such change, FUN_007A0990).
         const auto drawMinimap = [&]() {
             if ( minimapBox.width <= 0 )
                 return;
+            minimapTerrain = minimapBase;
+            paintMinimapOwners( minimapTerrain, viewLevel );
             engine4heroes::Blit( minimapTerrain, display, minimapBox.x, minimapBox.y );
-            for ( const MinimapMarker & marker : minimapMarkers )
-                if ( !shroudEnabled() || ( marker.player < 6 && kingdom.teamOf( marker.player ) == kingdom.teamOf( heroPlayer ) )
-                     || kingdom.sightAt( kingdom.teamOf( heroPlayer ), viewLevel, marker.row, marker.col ) != Kingdom::SIGHT_UNSEEN )
-                    drawMarker( marker );
             const auto toBoxX = [&]( const int32_t mapX ) {
                 return minimapBox.x + std::clamp( ( mapX - miniLeft ) * minimapBox.width / std::max( 1, miniRight - miniLeft ), 0, minimapBox.width - 1 );
             };
@@ -8504,14 +9528,24 @@ namespace Game
             const int32_t top = toBoxY( camera.viewTop ), bottom = toBoxY( camera.viewTop + viewport.height - 1 );
             uint32_t * pixels = display.image();
             const int32_t stride = display.width();
-            for ( int32_t x = left; x <= right; ++x ) {
-                pixels[static_cast<size_t>( top ) * stride + x] = 0xFFFFFFFFu;
-                pixels[static_cast<size_t>( bottom ) * stride + x] = 0xFFFFFFFFu;
-            }
-            for ( int32_t y = top; y <= bottom; ++y ) {
-                pixels[static_cast<size_t>( y ) * stride + left] = 0xFFFFFFFFu;
-                pixels[static_cast<size_t>( y ) * stride + right] = 0xFFFFFFFFu;
-            }
+            // heroes4.exe (FUN_007A0470 -> FUN_0079FA40): a white frame with a black one just outside it, so it
+            // reads on snow as well; both clipped to the box.
+            const auto frame = [&]( const int32_t x0, const int32_t y0, const int32_t x1, const int32_t y1, const uint32_t colour ) {
+                const auto plot = [&]( const int32_t x, const int32_t y ) {
+                    if ( x >= minimapBox.x && x < minimapBox.x + minimapBox.width && y >= minimapBox.y && y < minimapBox.y + minimapBox.height )
+                        pixels[static_cast<size_t>( y ) * stride + x] = colour;
+                };
+                for ( int32_t x = x0; x <= x1; ++x ) {
+                    plot( x, y0 );
+                    plot( x, y1 );
+                }
+                for ( int32_t y = y0; y <= y1; ++y ) {
+                    plot( x0, y );
+                    plot( x1, y );
+                }
+            };
+            frame( left - 1, top - 1, right + 1, bottom + 1, 0xFF000000u );
+            frame( left, top, right, bottom, 0xFFFFFFFFu );
         };
 
         // The town list (t_town_list, heroes4.exe FUN_008A3970, built by the adventure frame
@@ -8956,14 +9990,17 @@ namespace Game
                 std::cout << "test army " << index << " at " << tile.row << "," << tile.col << ( seaWater( map, heroLevel, tile.row, tile.col ) ? " (water)" : " (land)" ) << std::endl;
             }
         }
-        // H4_TEST_FOE=<row>,<col>,<creature>,<count>[,ship]: for tests only - wandering creatures stand on that tile (on water too).
-        if ( const char * spec = std::getenv( "H4_TEST_FOE" ); spec != nullptr && !idle && heroPlayer < kingdom.heroes.size() && !kingdom.heroes[heroPlayer].started ) {
+        // H4_TEST_FOE=<row>,<col>,<creature>,<count>[,ship]: for tests only - wandering creatures stand on that tile (on water too); H4_TEST_FOE2 a second.
+        for ( const char * foeVariable : { "H4_TEST_FOE", "H4_TEST_FOE2" } )
+        if ( const char * spec = std::getenv( foeVariable ); spec != nullptr && !idle && heroPlayer < kingdom.heroes.size() && !kingdom.heroes[heroPlayer].started ) {
             int32_t values[4]{ -1, -1, 0, 10 };
             std::sscanf( spec, "%d,%d,%d,%d", &values[0], &values[1], &values[2], &values[3] );
             H4Map::ArmyStack foe;
             foe.row = values[0];
             foe.col = values[1];
             foe.level = heroLevel;
+            if ( const char * level = std::getenv( "H4_TEST_FOE_LEVEL" ) ) // C17g: on another level (an exit there)
+                foe.level = std::atoi( level );
             foe.player = 6;
             foe.creatures.emplace_back( static_cast<uint16_t>( values[2] ), static_cast<uint16_t>( values[3] ) );
             foe.slots.push_back( 0 );
@@ -9036,6 +10073,7 @@ namespace Game
             PostWalk
         };
         HeroPhase heroPhase = HeroPhase::Stand;
+        HeroPhase lastHeroPhase = HeroPhase::Stand; // G3: to notice a walk ending
         // The hero is placed like any army (heroes4.exe FUN_005243A0): SE or SW from the placement
         // roll of its own army record (ADVENTURE_MAP.md 43q), not a fixed S. That record is on its
         // start tile. `heroFacing` lives in the caller, like its tile, so re-entering this screen
@@ -9087,9 +10125,10 @@ namespace Game
         // on the last tile. Green is "reachable this turn", red is beyond the hero's movement.
         // The facing in the name is the direction the path ARRIVES in, and the shape says what it
         // does next: straight on, or one step counter-clockwise (left) or clockwise (right).
-        const auto arrowModel = []( const char * shape, const int32_t facing, const bool beyondToday = false ) -> const AdvObject::Model * {
+        const auto arrowModel = []( const char * shape, const int32_t facing, const bool beyondToday = false, const bool danger = false ) -> const AdvObject::Model * {
             static constexpr std::array<const char *, AdvActor::FacingCount> dirName{ "ne", "e", "se", "s", "sw", "w", "nw", "n" };
-            std::string name = std::string( beyondToday ? "adv_object.internal.red_arrow." : "adv_object.internal.green_arrow." ) + shape;
+            // G3b: yellow where a seen enemy army can reach (FUN_004D8250: colour 1 from the tile flag FUN_004D7E90 sets).
+            std::string name = std::string( beyondToday ? "adv_object.internal.red_arrow." : danger ? "adv_object.internal.yellow_arrow." : "adv_object.internal.green_arrow." ) + shape;
             if ( facing >= 0 )
                 name += std::string( "." ) + dirName[static_cast<size_t>( facing )];
             return AdvObject::model( name + ".h4d" );
@@ -9148,7 +10187,7 @@ namespace Game
             // town's art covers part of it, as in the original (ADVENTURE_MAP.md 43v).
             // An arrow is red where the path's cost from the hero so far is more than the movement
             // it has left today (FUN_004D8250: colour 2 when the node's total cost exceeds it).
-            // ❓ Not yet: the yellow arrows (colour 1, a per-tile flag not traced).
+            // Yellow (G3b) where a seen enemy army can reach - guardReach, the tile flag FUN_004D7E90 sets.
             TileCoord previous{ heroRow, heroCol };
             int64_t spent = 0;
             bool stopped = false; // boarded or landed on the way: the day's movement is gone (shipChangePenalty)
@@ -9161,9 +10200,11 @@ namespace Game
                 // left, except a first step from a full day's movement, which is always taken.
                 const bool beyondToday = stopped || ( spent > available && !( i == 0 && available >= ( heroPlayer < kingdom.heroes.size() ? kingdom.heroes[heroPlayer].dailyMovement() : dailyLandMovement ) ) );
                 stopped = beyondToday || ( penalty && changesElement( previous, path[i] ) );
+                const size_t reachSize = static_cast<size_t>( map.levels[static_cast<size_t>( heroLevel )].size() );
+                const bool danger = guardReach.size() == reachSize * reachSize && guardReach[static_cast<size_t>( path[i].row ) * reachSize + static_cast<size_t>( path[i].col )] != 0;
                 const AdvObject::Model * model = nullptr;
                 if ( i + 1 == path.size() ) {
-                    model = arrowModel( "dest", -1, beyondToday );
+                    model = arrowModel( "dest", -1, beyondToday, danger );
                 }
                 else {
                     const int32_t leaving = facingOf( path[i + 1].row - path[i].row, path[i + 1].col - path[i].col );
@@ -9174,11 +10215,11 @@ namespace Game
                     // put a stray bent arrow outside a town gate.
                     const int32_t turn = ( ( leaving - arriving ) % 8 + 8 ) % 8;
                     if ( turn == 1 )
-                        model = arrowModel( "right", arriving, beyondToday );
+                        model = arrowModel( "right", arriving, beyondToday, danger );
                     else if ( turn == 7 )
-                        model = arrowModel( "left", arriving, beyondToday );
+                        model = arrowModel( "left", arriving, beyondToday, danger );
                     else
-                        model = arrowModel( "straight", turn == 0 ? arriving : leaving, beyondToday );
+                        model = arrowModel( "straight", turn == 0 ? arriving : leaving, beyondToday, danger );
                 }
                 // ObjectRenderer entries are zero-based game coordinates; paths are TileGrid (+1).
                 const int32_t x = path[i].row - 1, y = path[i].col - 1;
@@ -9257,8 +10298,102 @@ namespace Game
         // The hero as an extra renderer entry, sorted in among the objects' column slices (so a
         // building in front of it covers it, ADVENTURE_MAP.md 43m) rather than drawn over
         // everything. Empty when it is on the other level or has no actor art.
+        // G3b: the attacking guard as a moving actor - its walk cycle sliding from tile to tile, then standing faced to the army it
+        // attacks (heroes4.exe's t_enemy_army_attack mover walks it with prewalk / walk / postwalk and turns it to the last step,
+        // FUN_0041B2E0; 🟡 here the walk cycle alone), in its white ring when neutral.
+        uint32_t guardClock = 0; // the animation clock of the frame being composed (set by the main loop)
+        const auto addGuardEntries = [&]( std::vector<ObjectRenderer::Entry> & entries ) {
+            if ( !guardWalk || guardWalk->resource.empty() || !guardWalk->enemy.army || viewLevel != heroLevel )
+                return;
+            const GuardWalk & walk = *guardWalk;
+            const AdvObject::Model * model = AdvActor::objectModel( walk.resource, walk.walking ? "walk" : "wait", walk.facing );
+            if ( model == nullptr )
+                return;
+            const int32_t progress = walk.walking ? std::clamp( static_cast<int32_t>( guardClock - walk.stepStart ) * 1000 / std::max( 1, tileWalkMs ), 0, 1000 ) : 0;
+            const H4Map::VertexGrid * vertices = heroLevel < static_cast<int32_t>( map.vertices.size() ) ? &map.vertices[static_cast<size_t>( heroLevel )] : nullptr;
+            const TileCoord to = walk.walking ? walk.to : walk.at;
+            const engine4heroes::Point from = tileTopPixel( walk.at.row, walk.at.col );
+            const engine4heroes::Point next = tileTopPixel( to.row, to.col );
+            const int32_t fromHeight = vertices != nullptr ? vertices->height( walk.at.row - 1, walk.at.col - 1 ) : 0;
+            const int32_t toHeight = vertices != nullptr ? vertices->height( to.row - 1, to.col - 1 ) : 0;
+            ObjectRenderer::Entry entry{ model, walk.at.row - 1, walk.at.col - 1, fromHeight + ( toHeight - fromHeight ) * progress / 1000, 0 };
+            entry.pixelX = ( next.x - from.x ) * progress / 1000;
+            entry.pixelY = ( next.y - from.y ) * progress / 1000;
+            entry.frame = walk.walking ? static_cast<int32_t>( guardClock / static_cast<uint32_t>( heroFrameMs ) % static_cast<uint32_t>( std::max( 1, model->frameCount() ) ) ) : -1;
+            entry.depthBoost = std::max( 0, ( to.row + to.col ) - ( walk.at.row + walk.at.col ) );
+            entry.seeThrough = true;
+            const uint8_t owner = map.armies[*walk.enemy.army].player;
+            if ( owner < 6 )
+                entry.flag = AdvActor::flagModel( owner );
+            entries.push_back( entry );
+            if ( owner >= 6 )
+                if ( const AdvObject::Model * ring = AdvActor::neutralRingModel() ) {
+                    ObjectRenderer::Entry under{ ring, entry.x, entry.y, entry.height, 0 };
+                    under.pixelX = entry.pixelX;
+                    under.pixelY = entry.pixelY;
+                    under.seeThrough = true;
+                    entries.push_back( under );
+                }
+        };
+        // G4: the facing a guard takes back on its post (FUN_00547230): SW when its turn distance to SW is not more than to SE,
+        // else SE - with heroes4.exe's folding, which makes a distance above 4 negative (4 - d).
+        const auto postFacing = []( const int32_t facing ) {
+            int32_t toSouthWest = ( facing - AdvActor::SW ) & 7;
+            if ( toSouthWest > 4 )
+                toSouthWest = 4 - toSouthWest;
+            int32_t toSouthEast = ( facing - AdvActor::SE ) & 7;
+            if ( toSouthEast > 4 )
+                toSouthEast = 4 - toSouthEast;
+            return toSouthWest <= toSouthEast ? static_cast<int32_t>( AdvActor::SW ) : static_cast<int32_t>( AdvActor::SE );
+        };
+        // G4: the guard is back on its post and turned (kept in Kingdom::armyFacings, which the scene draws it by).
+        const auto guardHome = [&]( const size_t army, const int32_t facing ) {
+            kingdom.armyFacings[static_cast<uint32_t>( army )] = postFacing( facing );
+            ObjectRenderer::armyFacings() = kingdom.armyFacings;
+            std::cout << "The guard is back on its post at " << map.armies[army].row << "," << map.armies[army].col << ", facing " << kingdom.armyFacings[static_cast<uint32_t>( army )]
+                      << std::endl;
+        };
+        // G4 (FUN_005475B0, t_enemy_army_attack's end): after the battle a guard that survived and is not on its post walks back there.
+        const auto queueGuardReturn = [&]() {
+            if ( guardTrail && guardTrail->first < map.armies.size() ) {
+                const H4Map::ArmyStack & stack = map.armies[guardTrail->first];
+                const bool alive = stack.level >= 0 && std::any_of( stack.creatures.begin(), stack.creatures.end(), []( const auto & creature ) { return creature.second > 0; } );
+                if ( alive && guardTrail->second.size() > 1 ) {
+                    PendingGuardReturn back{ guardTrail->first, {} };
+                    for ( size_t i = guardTrail->second.size() - 1; i-- > 0; )
+                        back.steps.push_back( guardTrail->second[i] );
+                    pendingGuardReturn = std::move( back );
+                }
+            }
+            guardTrail.reset();
+        };
+        // G4 headless and off-screen: the walk back done at once.
+        const auto returnGuardNow = [&]() {
+            if ( !pendingGuardReturn || pendingGuardReturn->army >= map.armies.size() ) {
+                pendingGuardReturn.reset();
+                return;
+            }
+            const PendingGuardReturn back = *pendingGuardReturn;
+            pendingGuardReturn.reset();
+            H4Map::ArmyStack & stack = map.armies[back.army];
+            int32_t facing = AdvActor::SE;
+            TileCoord at{ stack.row, stack.col };
+            for ( const TileCoord & to : back.steps ) {
+                facing = facingOf( to.row - at.row, to.col - at.col );
+                at = to;
+            }
+            if ( stack.level == viewLevel )
+                occupied.erase( TileCoord{ stack.row, stack.col } );
+            stack.row = at.row;
+            stack.col = at.col;
+            if ( stack.level == viewLevel )
+                occupied.insert( at );
+            guardHome( back.army, facing );
+            armiesSeenChanged = true;
+        };
         const auto heroEntries = [&]() {
             std::vector<ObjectRenderer::Entry> entries;
+            addGuardEntries( entries );
             if ( idle || viewLevel != heroLevel || heroModel == nullptr )
                 return entries;
             ObjectRenderer::Entry & entry = heroScene.entries.front();
@@ -9458,6 +10593,8 @@ namespace Game
             int32_t level{};
         };
         std::optional<Relocation> pendingRelocation;
+        // C17g (ADVENTURE_MAP.md 53a): an exit taken by an enemy army is fought for (armyToFight); won, the army comes out where it stood.
+        std::optional<Relocation> exitAfterFight;
         // The Sanctuary (a map.objects index) the played army goes into once its dialog is done
         // (ADVENTURE_MAP.md 56d): it leaves the map and another army is played.
         std::optional<size_t> pendingShelter;
@@ -9513,6 +10650,16 @@ namespace Game
                 for ( const int32_t spell : *given )
                     std::cout << "Learned " << Game::Spells::info( spell ).name << " from " << skillDisplayName( skill, mastery ) << std::endl;
             return true;
+        };
+        // The whole map screen drawn again (set once its drawing exists): a battle leaves the combat screen on the
+        // display, and a dialog opened next (a guarded site's result, a script's message...) must lie on the map -
+        // its backdrop animator draws the map's animations into that picture.
+        std::function<void()> redrawAfterBattle;
+        // A battle fought from the map, the map screen back on the display after it.
+        const auto showBattle = [&]( const Game::CombatSetup & battle, Game::CombatReport & report ) {
+            Game::showCombatScreen( battle, &report );
+            if ( redrawAfterBattle )
+                redrawAfterBattle();
         };
         // After a visit changed the map (an object claimed, built or taken away): the scene, the
         // materials panel and what can be heard.
@@ -9579,8 +10726,15 @@ namespace Game
             if ( heroIndex >= 0 && static_cast<size_t>( heroIndex ) < map.heroes.size() ) {
                 const H4Map::Hero & hero = map.heroes[static_cast<size_t>( heroIndex )];
                 stack.alignment = std::min<int32_t>( hero.mainClass / 2, 5 ); // L1: its base class's, for the alignment morale
-                if ( const Kingdom::HeroState * worn = heroStateOf( heroIndex ) )
+                if ( const Kingdom::HeroState * worn = heroStateOf( heroIndex ) ) {
                     std::tie( stack.artifactLuck, stack.artifactMorale ) = artifactLuckMorale( worn->equipped ); // L2
+                    stack.equipped = worn->equipped; // I3
+                    // I6: the worn wands and casting staffs, full (heroes4.exe refills them at every battle's end, FUN_00573580).
+                    for ( const std::string & artifact : worn->equipped )
+                        for ( const Game::ArtifactEffects::Effect & effect : Game::ArtifactEffects::of( artifact ) )
+                            if ( !artifact.empty() && effect.type == Game::ArtifactEffects::SPELL_CHARGES && effect.fields.size() >= 5 )
+                                stack.charges.push_back( { artifact, effect.fields[2], effect.fields[3], effect.fields[3], effect.fields[4] } );
+                }
                 if ( const Kingdom::HeroState * carrier = heroStateOf( heroIndex ) )
                     for ( const std::string & artifact : carrier->artifacts )
                         if ( const int32_t spell = potionSpell( artifact ); spell >= 0 )
@@ -9591,6 +10745,7 @@ namespace Game
                 {
                     const std::string keyword = heroKeyword( hero, map.gameSeed );
                     stack.heroName = heroDisplayName( hero, map.gameSeed );
+                    stack.female = hero.gender == 0; // H4HeroGender: 0 female
                     stack.heroClass = heroClassName( hero.heroClass >= 0 ? hero.heroClass : hero.mainClass < 11 ? hero.mainClass : -1 );
                     stack.portrait52 = std::make_shared<const engine4heroes::Sprite>( heroPortrait52( keyword, 52 ) );
                     stack.portrait82 = std::make_shared<const engine4heroes::Sprite>( heroPortrait52( keyword, 82 ) );
@@ -9630,27 +10785,85 @@ namespace Game
                 // C11a: the map's bonuses (a hero without a played state has the map record's), Archery to shoot, the speed bonus.
                 stack.damageBonus = state != nullptr ? state->damage : hero.attackBonus;
                 stack.defenseBonus = state != nullptr ? state->defense : hero.defenseBonus;
-                stack.speed = std::max( 1, 6 + ( state != nullptr ? state->speed : hero.speedBonus ) );
+                stack.speed = std::max( 1, 6 + ( state != nullptr ? state->speed : hero.speedBonus ) + Game::ArtifactEffects::sum( stack.equipped, Game::ArtifactEffects::SPEED ) ); // I3: + the worn speed
                 stack.ranged = stack.archery >= 0;
                 if ( state != nullptr ) {
                     stack.maxSpellPoints = state->maxSpellPoints();
                     stack.spellPoints = std::min( state->currentSpellPoints(), stack.maxSpellPoints );
                     // S1: the combat spells it knows, each with its power for the hero (FUN_00865200: its level, the school's power skill and Sorcery;
                     // K8: only those its school's magic skill lets it cast, the owner's grail added).
-                    for ( const int32_t spell : state->spells ) {
+                    // I4: with the worn tomes' and scrolls' (castableSpells, FUN_0072DC10).
+                    for ( const int32_t spell : state->castableSpells() ) {
                         const Game::Spells::Info & info = Game::Spells::info( spell );
-                        if ( info.level <= 0 || !info.combat || !Game::Spells::masteryAllows( spell, masteryOf( state->skills, 4 + info.school ) ) )
+                        if ( info.level <= 0 || !info.combat )
                             continue;
                         const int32_t percent = Game::Spells::powerPercent( spell, masteryOf( state->skills, Game::Spells::powerSkill( info.school ) ), masteryOf( state->skills, 32 ),
-                                                                            ownerSpellBonus( hero.player, info.school ) );
+                                                                            ownerSpellBonus( hero.player, info.school ) + Game::ArtifactEffects::spellPower( state->equipped, spell ) ); // I5
                         stack.spells.emplace_back( spell, Game::Spells::power( spell, std::max( stack.level, 1 ), percent ) );
                     }
+                    // ARTIFACTS.md 8b: the power of the spells its worn artifacts cast on whom it strikes - the hero's own for the spell (FUN_007659E0
+                    // asks the caster's vtable +0x5C, through FUN_0040CCD0: FUN_0072DB90's power).
+                    for ( const bool ranged : { false, true } )
+                        for ( const int32_t spell : Game::ArtifactEffects::strikeSpells( state->equipped, ranged ) ) {
+                            const Game::Spells::Info & info = Game::Spells::info( spell );
+                            const int32_t percent
+                                = Game::Spells::powerPercent( spell, info.school >= 0 ? masteryOf( state->skills, Game::Spells::powerSkill( info.school ) ) : -1,
+                                                              masteryOf( state->skills, 32 ),
+                                                              ( info.school >= 0 ? ownerSpellBonus( hero.player, info.school ) : 0 ) + Game::ArtifactEffects::spellPower( state->equipped, spell ) );
+                            stack.strikePowers[spell] = Game::Spells::power( spell, std::max( stack.level, 1 ), percent );
+                        }
                 }
                 else {
                     stack.maxSpellPoints = stack.spellPoints = 10; // 🟡 a hero without a played state: the base 10 (its skills are not read)
                 }
             }
             return stack;
+        };
+        // C16e (COMBAT.md 30k), FUN_007E4410 for FUN_007E6740: the town a side's army retreats or surrenders to - the player's town nearest the
+        // battle (distance dr^2 + dc^2, another level 65536 more), not `excluded` (the town fought for); one under 10 tiles away is too close;
+        // one whose gate tiles all hold another side's stacks is barred (FUN_004F9EA0: 🟡 the original tests whether the army can be put down
+        // there). The status when there is none: 5 every way held by the enemy, 6 too close, else 7; 0 with a town.
+        const auto retreatChoice = [&]( const uint8_t player, const int32_t level, const int32_t row, const int32_t col, const int32_t excluded,
+                                        std::string & town ) {
+            town.clear();
+            if ( player >= 6 )
+                return 1;
+            bool tooClose = false, held = false;
+            int64_t best = -1;
+            for ( const Town & candidate : towns ) {
+                if ( candidate.owner != player || static_cast<int32_t>( candidate.object ) == excluded || map.objects[candidate.object].level < 0 )
+                    continue;
+                const int64_t dr = candidate.row - row, dc = candidate.col - col;
+                const int64_t distance = std::abs( static_cast<int64_t>( map.objects[candidate.object].level - level ) ) * 65536 + dr * dr + dc * dc;
+                if ( distance < 100 ) {
+                    tooClose = true;
+                    continue;
+                }
+                if ( best >= 0 && best < distance )
+                    continue;
+                std::vector<TileCoord> gates;
+                for ( const Visitable & visitable : visitables )
+                    if ( visitable.object == candidate.object )
+                        for ( const auto & [outside, cell] : visitable.gates )
+                            gates.push_back( outside );
+                const int32_t townLevel = map.objects[candidate.object].level;
+                const auto heldByOther = [&]( const TileCoord & gate ) {
+                    for ( const H4Map::Hero & hero : map.heroes )
+                        if ( hero.level == townLevel && hero.row == gate.row && hero.col == gate.col && hero.player != player )
+                            return true;
+                    for ( const H4Map::ArmyStack & stack : map.armies )
+                        if ( stack.level == townLevel && stack.row == gate.row && stack.col == gate.col && stack.player != player )
+                            return true;
+                    return false;
+                };
+                if ( !gates.empty() && std::all_of( gates.begin(), gates.end(), heldByOther ) ) {
+                    held = true;
+                    continue;
+                }
+                best = distance;
+                town = candidate.name.empty() ? Game::townName( candidate.faction ) : candidate.name;
+            }
+            return !town.empty() ? 0 : held ? 5 : tooClose ? 6 : 7;
         };
         // The played army: its slots as the army strip shows them, and the army screen's formation.
         const auto playedCombatArmy = [&]() {
@@ -9661,17 +10874,8 @@ namespace Game
             // player's towns in a straight line (heroes4.exe's choice is made on the map side, not traced).
             if ( heroPlayer < kingdom.materials.size() )
                 side.gold = kingdom.materials[heroPlayer][H4Map::MATERIAL_GOLD];
-            int64_t nearest = -1;
-            for ( const Town & town : towns ) {
-                if ( town.owner != heroPlayer )
-                    continue;
-                const int64_t dr = town.row - heroRow, dc = town.col - heroCol;
-                const int64_t distance = dr * dr + dc * dc;
-                if ( nearest < 0 || distance < nearest ) {
-                    nearest = distance;
-                    side.retreatTown = town.name.empty() ? Game::townName( town.faction ) : town.name;
-                }
-            }
+            // C16e: the original's choice and its refusals (retreatChoice).
+            side.retreatStatus = side.surrenderStatus = retreatChoice( heroPlayer, heroLevel, heroRow, heroCol, -1, side.retreatTown );
             if ( heroPlayer < kingdom.heroes.size() )
                 side.formation = kingdom.heroes[heroPlayer].formation;
             for ( size_t i = 0; i < army.size(); ++i ) {
@@ -9778,7 +10982,7 @@ namespace Game
             const Game::Spells::Info & info = Game::Spells::info( spell );
             const int32_t power = Game::Spells::power( spell, casterLevel,
                                                        Game::Spells::powerPercent( spell, masteryOf( caster.skills, Game::Spells::powerSkill( info.school ) ), masteryOf( caster.skills, 32 ),
-                                                                                   ownerSpellBonus( heroPlayer, info.school ) ) );
+                                                                                   ownerSpellBonus( heroPlayer, info.school ) + Game::ArtifactEffects::spellPower( caster.equipped, spell ) ) ); // I5
             std::vector<size_t> wounded;
             for ( size_t member = 0; member < army.size(); ++member ) {
                 const ArmySlotInfo & slot = army[member];
@@ -10047,6 +11251,10 @@ namespace Game
                     member.level = std::max( stack.level, 1 );
                     member.charm = stack.charm;
                     member.diplomacy = stack.diplomacy;
+                    if ( stack.hero ) { // I4: the worn artifacts' Charm (26) and Diplomacy (20)
+                        member.charmBonus = Game::ArtifactEffects::skillBonus( stack.equipped, 26 );
+                        member.diplomacyBonus = Game::ArtifactEffects::skillBonus( stack.equipped, 20 );
+                    }
                     member.alive = stack.wounds < 90 + 10 * member.level; // a hero's hit points: 100, +10 % a level
                     member.alignment = alignment;
                     return member;
@@ -10204,6 +11412,9 @@ namespace Game
                         battle.defenderShip = ship.alignment < 0 ? 6 : ship.alignment;
             battle.atSea = battle.attackerShip >= 0 || battle.defenderShip >= 0;
         };
+        // C16e (COMBAT.md 30k): the battle for a garrison object - set once the siege helpers exist (below the town's); true when the played
+        // army won.
+        std::function<bool( size_t )> garrisonBattle;
         const auto guardBattle = [&]( const std::string & name, const std::vector<std::pair<int32_t, int32_t>> & guards ) {
             Game::CombatSetup battle;
             battle.attacker = playedCombatArmy();
@@ -10245,7 +11456,7 @@ namespace Game
             if ( const char * forced = std::getenv( "H4_TEST_BATTLE_OUTCOME" ) )
                 report.outcome = std::string( forced ) == "won" ? Game::CombatOutcome::WON : Game::CombatOutcome::LOST;
             else
-                Game::showCombatScreen( battle, &report );
+                showBattle( battle, report );
             clearBattleBonuses();
             if ( report.outcome == Game::CombatOutcome::LEFT )
                 return report.outcome;
@@ -10292,17 +11503,16 @@ namespace Game
                     visitDialog = [&siteEvent, objectIndex, owner]() { siteEvent( objectIndex, 3, owner ); };
                     return true;
                 }
-                const bool guarded = !object.guards.empty();
+                // C16e: defended when a guard stack holds creatures (FUN_0063FCB0; maps keep empty "0 x" stacks).
+                const bool guarded = std::any_of( object.guards.begin(), object.guards.end(), []( const auto & stack ) { return stack.second > 0; } );
                 visitDialog = [&, objectIndex, owner, player, guarded, where]() {
                     siteEvent( objectIndex, 0, owner );
                     H4Map::PlacedObject & garrison = map.objects[objectIndex];
                     if ( garrison.level < 0 || garrison.owner == player )
                         return;
-                    if ( guarded ) {
-                        std::cout << "The garrison" << where << " is defended (" << garrison.guards.size()
-                                  << " stacks); taking it needs combat, which the engine does not have yet." << std::endl;
+                    // C16e: with troops, the battle behind its walls (garrisonBattle); a win takes it as an empty one is taken.
+                    if ( guarded && ( !garrisonBattle || !garrisonBattle( objectIndex ) ) )
                         return;
-                    }
                     siteEvent( objectIndex, 1, owner );
                     siteHeroesVictorious( objectIndex );
                     siteEvent( objectIndex, 3, owner );
@@ -10469,7 +11679,7 @@ namespace Game
                     if ( const char * forced = std::getenv( "H4_TEST_BATTLE_OUTCOME" ) )
                         report.outcome = std::string( forced ) == "won" ? Game::CombatOutcome::WON : Game::CombatOutcome::LOST;
                     else
-                        Game::showCombatScreen( battle, &report );
+                        showBattle( battle, report );
                     clearBattleBonuses();
                     if ( report.outcome == Game::CombatOutcome::LEFT )
                         return;
@@ -10712,7 +11922,7 @@ namespace Game
                     if ( const char * forced = std::getenv( "H4_TEST_BATTLE_OUTCOME" ) )
                         report.outcome = std::string( forced ) == "won" ? Game::CombatOutcome::WON : Game::CombatOutcome::LOST;
                     else
-                        Game::showCombatScreen( battle, &report );
+                        showBattle( battle, report );
                     clearBattleBonuses();
                     if ( report.outcome == Game::CombatOutcome::LEFT || !heroPlayed || heroPlayer >= kingdom.heroes.size() )
                         return;
@@ -10808,7 +12018,7 @@ namespace Game
                 }
                 const size_t objectIndex = visited.object;
                 visitDialogSound = AudioId::DIALOGUE_RECRUIT;
-                visitDialog = [&map, &kingdom, &army, &drawArmyInfo, &refreshAfterVisit, name, fill, creature, objectIndex, player]() {
+                visitDialog = [&map, &kingdom, &army, &drawArmyInfo, &refreshAfterVisit, &heroStateOf, &slotHero, name, fill, creature, objectIndex, player]() {
                     H4Map::PlacedObject & dwelling = map.objects[objectIndex];
                     const int32_t ready = dwelling.dwellingPopulation / 14;
                     if ( ready <= 0 ) {
@@ -10828,8 +12038,13 @@ namespace Game
                         Game::showAdventureMessage( name, fill( "Unfortunately, you have no room in your army to add %creature_name." ), {} ); // no_room.dwelling
                         return;
                     }
-                    // 🟡 The army's recruiting discount (FUN_00641CC0: skills, artifacts) is not in yet.
-                    const int32_t hired = Game::showRecruitDialog( creature, ready, kingdom.materials[player] );
+                    // I4: the army's recruiting discount - FUN_00641CC0, the best of its heroes' worn artifacts' (FUN_007266D0, kind 6: the
+                    // Purse of Pennypinching 10 %) off the gold.
+                    int32_t discount = 0;
+                    for ( const ArmySlotInfo & member : army )
+                        if ( const Kingdom::HeroState * own = member.hero ? heroStateOf( slotHero( member ) ) : nullptr; own != nullptr && !own->dead )
+                            discount = std::max( discount, Game::ArtifactEffects::creatureDiscount( own->equipped ) );
+                    const int32_t hired = Game::showRecruitDialog( creature, ready, kingdom.materials[player], discount );
                     if ( hired <= 0 )
                         return;
                     dwelling.dwellingPopulation -= hired * 14;
@@ -11068,6 +12283,56 @@ namespace Game
                     print( "now" );
                 }
             }
+            // I4 / I5 headless: H4_TEST_ARTIFACT_EFFECTS=1 prints what the worn artifacts do on the map; =<keyword>,.. first takes everything
+            // off and wears those (table.artifacts keywords).
+            if ( const char * effectsSpec = std::getenv( "H4_TEST_ARTIFACT_EFFECTS" ) ) {
+                if ( std::string( effectsSpec ) != "1" ) {
+                    hero.equipped = {};
+                    std::string list = effectsSpec;
+                    for ( size_t start = 0; start <= list.size(); ) {
+                        const size_t end = std::min( list.find( ',', start ), list.size() );
+                        const std::string keyword = list.substr( start, end - start );
+                        for ( const std::string & name : H4Map::artifactNames() )
+                            if ( Game::artifactKeyword( name ) == keyword ) {
+                                Game::Inventory::give( hero.equipped, hero.artifacts, name, true );
+                                break;
+                            }
+                        start = end + 1;
+                    }
+                }
+                if ( !hero.skillsSet ) {
+                    hero.skills = startingSkills( startingHero );
+                    hero.skillsSet = true;
+                }
+                // With H4_TEST_SKILL=<skill>,<mastery> the hero has that skill for the print already.
+                if ( const char * given = std::getenv( "H4_TEST_SKILL" ) ) {
+                    int32_t skill = -1, mastery = -1;
+                    std::sscanf( given, "%d,%d", &skill, &mastery );
+                    if ( skill >= 0 && skill < 36 && mastery >= 0 && mastery <= 4 )
+                        setSkillMastery( hero.skills, skill, mastery );
+                }
+                namespace Effects = Game::ArtifactEffects;
+                std::cout << "Artifact effects: worn";
+                for ( const std::string & artifact : hero.equipped )
+                    if ( !artifact.empty() )
+                        std::cout << " " << Game::artifactKeyword( artifact );
+                std::cout << std::endl << "Artifact effects: land % " << hero.landPercent() << ", sea a day " << hero.dailySea() << ", eased terrains 0x" << std::hex
+                          << hero.terrainEaseMask() << std::dec << ", sight " << heroSight( startingHero, &hero ) << ", discount " << Effects::creatureDiscount( hero.equipped )
+                          << ", income";
+                for ( const int32_t amount : Effects::income( hero.equipped ) )
+                    std::cout << " " << amount;
+                std::cout << ", skills: charm " << Effects::skillBonus( hero.equipped, 26 ) << " diplomacy " << Effects::skillBonus( hero.equipped, 20 ) << " resurrection "
+                          << Effects::skillBonus( hero.equipped, 23 ) << " necromancy " << Effects::skillBonus( hero.equipped, 29 ) << " summoning "
+                          << Effects::skillBonus( hero.equipped, 35 ) << std::endl;
+                const std::set<int32_t> castable = hero.castableSpells();
+                std::cout << "Artifact effects: knows " << hero.spells.size() << ", tomes " << Effects::tomeSpells( hero.equipped ).size() << ", scrolls "
+                          << Effects::scrollSpells( hero.equipped ).size() << ", castable " << castable.size() << ":";
+                for ( const int32_t spell : castable ) {
+                    const Game::Spells::Info & info = Game::Spells::info( spell );
+                    std::cout << " " << info.name << "(" << info.cost << "->" << hero.spellCost( spell ) << ", +" << Effects::spellPower( hero.equipped, spell ) << "%)";
+                }
+                std::cout << std::endl;
+            }
         }
         if ( heroPlayer < kingdom.heroes.size() && !playingArmy && !kingdom.heroes[heroPlayer].skillsSet ) {
             kingdom.heroes[heroPlayer].skills = startingSkills( startingHero );
@@ -11098,6 +12363,7 @@ namespace Game
                 }
             std::cout << "Test: the played hero is alone" << std::endl;
         }
+        dumpGuardZones(); // G1 headless
         // Headless: H4_PRINT_STRINGS=<key>,... prints those strings.text entries.
         if ( const char * keys = std::getenv( "H4_PRINT_STRINGS" ) ) {
             std::string list = keys;
@@ -11717,8 +12983,32 @@ namespace Game
             // Where an army can come out of an object: in front of one of its entrances, on land, not
             // on an object's blocked cell, not on another army (FUN_004F9EA0). Empty when every
             // entrance is taken; `blocker` then says whether an army stands there.
-            const auto landingTile = [&]( const size_t objectIndex, bool & armyInTheWay, const bool water = false ) -> std::optional<TileCoord> {
+            // C17g (ADVENTURE_MAP.md 53a): with every entrance taken, `blocker` (when given) gets the army in the way - FUN_00724F70's search with
+            // FUN_00723BF0: an enemy's (another team's, or nobody's) before the player's own or an ally's.
+            struct Blocker
+            {
+                int32_t kind{ 0 }; // 0 none, 1 the player's own, 2 an ally's, 3 an enemy's
+                EnemyArmy enemy;
+                TileCoord tile{ -1, -1 };
+                int32_t level{ -1 };
+            };
+            const auto landingTile = [&]( const size_t objectIndex, bool & armyInTheWay, const bool water = false, Blocker * blocker = nullptr ) -> std::optional<TileCoord> {
                 armyInTheWay = false;
+                if ( blocker != nullptr )
+                    *blocker = Blocker{};
+                const auto note = [&]( const TileCoord & tile, const int32_t level, const int32_t owner, const std::optional<size_t> hero, const std::optional<size_t> stack ) {
+                    if ( blocker == nullptr )
+                        return;
+                    const int32_t kind = owner == heroPlayer ? 1 : owner < 6 && kingdom.teamOf( static_cast<size_t>( owner ) ) == kingdom.teamOf( heroPlayer ) ? 2 : 3;
+                    if ( kind <= blocker->kind )
+                        return;
+                    blocker->kind = kind;
+                    blocker->enemy = EnemyArmy{};
+                    blocker->enemy.hero = hero;
+                    blocker->enemy.army = stack;
+                    blocker->tile = tile;
+                    blocker->level = level;
+                };
                 const H4Map::PlacedObject & target = map.objects[objectIndex];
                 const AdvObject::Model * model = AdvObject::model( AdvObject::resourceName( target.name ) );
                 if ( model == nullptr || target.level < 0 || target.level >= static_cast<int32_t>( map.levels.size() ) )
@@ -11740,13 +13030,23 @@ namespace Game
                     return false;
                 };
                 const auto armyThere = [&]( const TileCoord & tile ) {
-                    for ( const H4Map::Hero & hero : map.heroes )
-                        if ( hero.level == target.level && hero.row == tile.row && hero.col == tile.col && !( target.level == heroLevel && tile == TileCoord{ heroRow, heroCol } ) )
-                            return true;
-                    for ( const H4Map::ArmyStack & stack : map.armies )
-                        if ( stack.level == target.level && stack.row == tile.row && stack.col == tile.col && !( target.level == heroLevel && tile == TileCoord{ heroRow, heroCol } ) )
-                            return true;
-                    return false;
+                    bool found = false;
+                    for ( size_t i = 0; i < map.heroes.size(); ++i ) {
+                        const H4Map::Hero & hero = map.heroes[i];
+                        if ( hero.level == target.level && hero.row == tile.row && hero.col == tile.col && !( target.level == heroLevel && tile == TileCoord{ heroRow, heroCol } ) ) {
+                            note( tile, target.level, hero.player, i, std::nullopt );
+                            found = true;
+                        }
+                    }
+                    for ( size_t i = 0; i < map.armies.size(); ++i ) {
+                        const H4Map::ArmyStack & stack = map.armies[i];
+                        if ( stack.level == target.level && stack.row == tile.row && stack.col == tile.col && !( target.level == heroLevel && tile == TileCoord{ heroRow, heroCol } ) ) {
+                            if ( !stack.hasHero )
+                                note( tile, target.level, stack.player, std::nullopt, i );
+                            found = true;
+                        }
+                    }
+                    return found;
                 };
                 for ( const AdvObject::Model::Entrance & e : model->entrances() ) {
                     const TileCoord tile{ target.row + 1 + e.outsideDx, target.col + 1 + e.outsideDy };
@@ -11762,6 +13062,16 @@ namespace Game
                 return std::nullopt;
             };
             const std::string name = objectTextFor( type, "", "name" );
+            // C17g (FUN_00723E70): the exit is taken by an enemy - the site's "start_battle" text, then the army attacks that army as if it had
+            // walked into it (FUN_00522560: its events, Charm / Diplomacy, the flee question, the battle); won, it comes out on that tile.
+            const auto fightAtExit = [&]( const std::string & title, const char * textType, const Blocker & blocker ) {
+                const std::string text = objectTextFor( textType, "", "start_battle" );
+                std::cout << title << ": " << text << " (the enemy at " << blocker.tile.row << "," << blocker.tile.col << " on level " << blocker.level << ")" << std::endl;
+                if ( std::getenv( "H4_AUTO_YES" ) == nullptr )
+                    Game::showAdventureMessage( title, text, {} );
+                armyToFight = blocker.enemy;
+                exitAfterFight = Relocation{ blocker.tile, blocker.level };
+            };
             const auto show = [&]( const std::string & title, const std::string & text, const int sound ) {
                 std::cout << title << where << ": " << text << std::endl;
                 visitDialogSound = sound;
@@ -11855,7 +13165,13 @@ namespace Game
                     return true;
                 }
                 bool armyInTheWay = false;
-                const std::optional<TileCoord> exit = landingTile( partner->second, armyInTheWay );
+                Blocker blocker;
+                const std::optional<TileCoord> exit = landingTile( partner->second, armyInTheWay, false, &blocker );
+                if ( !exit && blocker.kind == 3 ) {
+                    visitDialogSound = AudioId::NONE;
+                    visitDialog = [fightAtExit, name, blocker]() { fightAtExit( name, "subterranean_gate", blocker ); };
+                    return true;
+                }
                 if ( !exit ) {
                     show( name, objectTextFor( type, "", "Denied_no_room" ), AudioId::NONE );
                     return true;
@@ -11926,6 +13242,7 @@ namespace Game
                     smallMap = engine4heroes::Sprite( minimapTerrain );
                 std::vector<Game::TeleportDestination> choices;
                 std::vector<std::optional<TileCoord>> exits;
+                std::vector<Blocker> blockers;
                 for ( size_t i = 0; i < destinations.size(); ++i ) {
                     const H4Map::PlacedObject & other = map.objects[destinations[i]];
                     Game::TeleportDestination choice;
@@ -11937,7 +13254,9 @@ namespace Game
                     }
                     choices.push_back( choice );
                     bool armyInTheWay = false;
-                    exits.push_back( landingTile( destinations[i], armyInTheWay ) );
+                    Blocker blocker;
+                    exits.push_back( landingTile( destinations[i], armyInTheWay, false, &blocker ) );
+                    blockers.push_back( blocker );
                     std::cout << "  " << choice.name << ": " << ( exits.back() ? std::to_string( exits.back()->row ) + "," + std::to_string( exits.back()->col ) : std::string( "no room" ) )
                               << std::endl;
                 }
@@ -11946,10 +13265,14 @@ namespace Game
                 const int32_t level = object.level;
                 // One destination: no picker (showTeleporterDialog picks it), so no sound either.
                 visitDialogSound = choices.size() == 1 ? AudioId::NONE : AudioId::DIALOGUE_PORTAL;
-                visitDialog = [&pendingRelocation, title, text, choices, smallMap, exits, level]() {
+                visitDialog = [&pendingRelocation, fightAtExit, title, text, choices, smallMap, exits, blockers, level]() {
                     const int32_t picked = Game::showTeleporterDialog( title, text, choices, smallMap );
                     if ( picked < 0 )
                         return;
+                    if ( !exits[static_cast<size_t>( picked )] && blockers[static_cast<size_t>( picked )].kind == 3 ) {
+                        fightAtExit( title, "Ferry", blockers[static_cast<size_t>( picked )] ); // C17g
+                        return;
+                    }
                     if ( !exits[static_cast<size_t>( picked )] ) {
                         Game::showAdventureMessage( title, objectTextFor( "Ferry", "", "Denied_no_room" ), {} );
                         return;
@@ -12011,10 +13334,13 @@ namespace Game
                 // Where each destination would put the army, worked out now (the screen's blocking sets).
                 std::vector<std::optional<TileCoord>> exits;
                 std::vector<bool> blockedByArmy;
+                std::vector<Blocker> blockers;
                 for ( const size_t destination : destinations ) {
                     bool armyInTheWay = false;
-                    exits.push_back( landingTile( destination, armyInTheWay ) );
+                    Blocker blocker;
+                    exits.push_back( landingTile( destination, armyInTheWay, false, &blocker ) );
                     blockedByArmy.push_back( armyInTheWay );
+                    blockers.push_back( blocker );
                 }
                 std::vector<int32_t> levels;
                 for ( size_t i = 0; i < destinations.size(); ++i ) {
@@ -12024,15 +13350,21 @@ namespace Game
                 }
                 // One destination: no picker (showTeleporterDialog picks it), so no sound either.
                 visitDialogSound = choices.size() == 1 ? AudioId::NONE : AudioId::DIALOGUE_PORTAL;
-                visitDialog = [&pendingRelocation, title, text, choices, smallMap, exits, blockedByArmy, levels, textType]() {
+                visitDialog = [&pendingRelocation, fightAtExit, title, text, choices, smallMap, exits, blockedByArmy, blockers, levels, textType]() {
                     const int32_t picked = Game::showTeleporterDialog( title, text, choices, smallMap );
                     if ( picked < 0 )
                         return;
                     const size_t index = static_cast<size_t>( picked );
                     if ( !exits[index] ) {
-                        // An army of one's own on the exit ("Denied_own_army", one-way portals), else no room.
-                        const bool ownArmy = blockedByArmy[index] && std::string( textType ) == "teleporter_entrance";
-                        Game::showAdventureMessage( title, objectTextFor( textType, "", ownArmy ? "Denied_own_army" : "Denied_no_room" ), {} );
+                        // C17g: an enemy on the exit - the fight; an army of one's own ("Denied_own_army") or an ally's ("Denied_allied_army", one-way
+                        // portals), else no room.
+                        if ( blockers[index].kind == 3 ) {
+                            fightAtExit( title, textType, blockers[index] );
+                            return;
+                        }
+                        const bool oneWay = blockedByArmy[index] && std::string( textType ) == "teleporter_entrance";
+                        const char * key = oneWay && blockers[index].kind == 1 ? "Denied_own_army" : oneWay && blockers[index].kind == 2 ? "Denied_allied_army" : "Denied_no_room";
+                        Game::showAdventureMessage( title, objectTextFor( textType, "", key ), {} );
                         return;
                     }
                     pendingRelocation = Relocation{ *exits[index], levels[index] };
@@ -13584,6 +14916,10 @@ namespace Game
         int32_t scriptRebuild = 0;
         // C16a: a siege's result for the played army - applyBattleResult with the town's first garrison hero as the beaten one.
         std::function<bool( const Game::CombatReport &, int32_t, bool & )> siegeBattleResult;
+        // C16e (COMBAT.md 32a, 30k): FUN_007FDE50 - a siege's beaten heroes are held in the town fought for (its object index; -1 outside a siege),
+        // all of them (the garrison's other heroes besides the one applyBattleResult is given).
+        int32_t siegePrison = -1;
+        std::vector<int32_t> siegeOtherHeroes;
         // M3: the triggerable events of a name, for gosub (set below, once the event runner exists).
         std::function<void( const std::string & )> runTriggerableEvents;
         // M4: the event triggers (map.objects indices) the played army has stepped onto, run by the screen's loop; and the object
@@ -14064,7 +15400,7 @@ namespace Game
                     if ( const char * forced = std::getenv( "H4_TEST_BATTLE_OUTCOME" ) )
                         report.outcome = std::string( forced ) == "won" ? Game::CombatOutcome::WON : Game::CombatOutcome::LOST;
                     else
-                        Game::showCombatScreen( battle, &report );
+                        showBattle( battle, report );
                     clearBattleBonuses();
                     bool handOver = false;
                     if ( scriptBattleResult && report.outcome != Game::CombatOutcome::LEFT && scriptBattleResult( report, handOver ) )
@@ -14739,7 +16075,8 @@ namespace Game
             else if ( object.majorType == "shipwreck_survivor" )
                 artifactHolder = { "shipwreck_survivor", "" }; // t_adv_shipwreck_survivor: the same visit, FUN_00443E20
             const bool wagon = object.majorType == "medicine_wagon";
-            const bool treasure = chest || seaChest || artifactHolder.first != nullptr || wagon;
+            const bool pile = object.majorType == "artifact_pile"; // I10: what fell with two armies (t_adv_artifact_pile)
+            const bool treasure = chest || seaChest || artifactHolder.first != nullptr || wagon || pile;
             if ( ( object.material < 0 && !campfire && !treasure ) || object.level < 0 || heroPlayer >= kingdom.materials.size() )
                 return;
             const auto replace = []( std::string text, const std::string & token, const std::string & value ) {
@@ -14793,6 +16130,19 @@ namespace Game
                     artifacts.push_back( artifact );
                 giveArtifacts( artifacts );
                 visitDialog = [title, text, artifacts]() { Game::showAdventureMessage( title, text, {}, artifacts ); };
+            }
+            else if ( pile ) {
+                // I10 (ARTIFACTS.md 8), heroes4.exe FUN_00432660: a human sees the booty dialog with the pile's name and its "initial" text and
+                // hands its artifacts out (the rest to the first living hero, FUN_007FB560); an empty pile shows "empty". The pile then leaves.
+                const std::string title = adventureObjectText( "artifact_pile", "", "name" );
+                const std::vector<std::string> booty = object.contentArtifacts;
+                const std::string text = adventureObjectText( "artifact_pile", "", booty.empty() ? "empty" : "initial" );
+                std::cout << "Artifact pile at " << object.row + 1 << "," << object.col + 1 << ": " << booty.size() << " artifacts" << std::endl;
+                if ( booty.empty() )
+                    visitDialog = [title, text]() { Game::showAdventureMessage( title, text, {} ); };
+                else
+                    visitDialog = [&handOutBooty, booty, title, text]() { handOutBooty( booty, true, title, text ); };
+                object.contentArtifacts.clear();
             }
             else if ( wagon ) {
                 // heroes4.exe FUN_00446B30: the potions go to the hero, the wagon leaves the map, and a human
@@ -14979,6 +16329,18 @@ namespace Game
                 battle.castleFaction = CombatSiege::factionIndex( towns[static_cast<size_t>( townIndex )].faction );
                 battle.castleLevel = Game::Town::tier( town.townBuilt );
             }
+            // C16e (COMBAT.md 30k), FUN_007E6740: the town's defender cannot retreat ("no_retreat_from_town", status 3); it may surrender to
+            // another town of its owner's. The attacker's way out leaves the town fought for out.
+            battle.attacker.retreatStatus = battle.attacker.surrenderStatus
+                = retreatChoice( heroPlayer, heroLevel, heroRow, heroCol, static_cast<int32_t>( objectIndex ), battle.attacker.retreatTown );
+            if ( town.owner < 6 ) {
+                battle.defender.retreatStatus = 3;
+                std::string elsewhere;
+                battle.defender.surrenderStatus = retreatChoice( town.owner, heroLevel, heroRow, heroCol, static_cast<int32_t>( objectIndex ), elsewhere );
+                battle.defender.retreatTown = elsewhere;
+                if ( town.owner < kingdom.materials.size() )
+                    battle.defender.gold = kingdom.materials[town.owner][H4Map::MATERIAL_GOLD];
+            }
             std::cout << "Siege of " << battle.defender.name << ": " << battle.defender.creatures.size() << " stacks, " << heroes.size() << " heroes, walls "
                       << battle.castleLevel << " (faction " << battle.castleFaction << ")" << std::endl;
             Game::CombatReport report;
@@ -14988,7 +16350,7 @@ namespace Game
                                  : std::string( forced ) == "both" ? Game::CombatOutcome::BOTH_DIED
                                                                    : Game::CombatOutcome::LOST;
             else
-                Game::showCombatScreen( battle, &report );
+                showBattle( battle, report );
             clearBattleBonuses();
             // L5, FUN_00572F90 -> FUN_00652170 for both armies' slots: the garrison's records end with the battle too, and the battle took its
             // Combat-flagged effects (FUN_005EB4A0; Guardian Angel stays).
@@ -15006,10 +16368,15 @@ namespace Game
             // C12b's result for the played army: its survivors, the experience, a lost army gone (the screen built again or handed over -
             // after the dialog). A win that takes the town opens it instead.
             bool handOver = false;
+            // C16e: beaten garrison heroes are held in this town's prison (siegePrison).
+            siegePrison = static_cast<int32_t>( objectIndex );
+            siegeOtherHeroes.assign( heroes.size() > 1 ? heroes.begin() + 1 : heroes.end(), heroes.end() );
             if ( siegeBattleResult && siegeBattleResult( report, heroes.empty() ? -1 : heroes.front(), handOver ) && !won )
                 scriptRebuild = handOver ? -7 : -6;
+            siegePrison = -1;
+            siegeOtherHeroes.clear();
             if ( won || report.outcome == Game::CombatOutcome::BOTH_DIED ) {
-                // Everyone in the garrison fell: its heroes leave the map (🟡 heroes4.exe's prisoners are not modelled), its slots empty.
+                // Everyone in the garrison fell: its heroes are prisoners in this town now (applyBattleResult, siegePrison), its slots empty.
                 for ( size_t i = 0; i < town.townGarrison.size(); ++i ) {
                     if ( town.townGarrison[i].first == H4Map::PlacedObject::TOWN_GARRISON_HERO && town.townGarrison[i].second >= 0 )
                         hideHero( static_cast<size_t>( town.townGarrison[i].second ) );
@@ -15048,6 +16415,58 @@ namespace Game
                 runSiteEvent( objectIndex, 2, town.owner ); // Victorious: the defenders held
             if ( won && scriptRebuild == 0 && !townDefended( town ) && playedArmyHeroes().empty() )
                 scriptRebuild = -6; // won without a hero to take it: no town opens to redraw the army
+            return won;
+        };
+        // C16e (COMBAT.md 30k): a garrison object (t_adv_garrison, FUN_004423F0) is fought for behind its walls - no town (battle +0xC4 0, so a
+        // river may cross the field), castle level 2 (its army's level virtual, FUN_00435C80), the one garrison layout castle.garrison.garrison,
+        // its guards as the computer's side. A loss leaves the survivors in it and runs its Victorious event (FUN_00442710).
+        garrisonBattle = [&]( const size_t objectIndex ) -> bool {
+            H4Map::PlacedObject & garrison = map.objects[objectIndex];
+            Game::CombatSetup battle = guardBattle( "garrison", { garrison.guards.begin(), garrison.guards.end() } );
+            battle.defender.name = "the garrison";
+            battle.defender.player = garrison.owner < 6 ? garrison.owner : 6;
+            battle.castleFaction = -1;
+            battle.castleLevel = 2;
+            battle.attacker.retreatStatus = battle.attacker.surrenderStatus
+                = retreatChoice( heroPlayer, heroLevel, heroRow, heroCol, -1, battle.attacker.retreatTown );
+            if ( garrison.owner < 6 ) {
+                battle.defender.retreatStatus = battle.defender.surrenderStatus
+                    = retreatChoice( garrison.owner, heroLevel, heroRow, heroCol, -1, battle.defender.retreatTown );
+                if ( garrison.owner < kingdom.materials.size() )
+                    battle.defender.gold = kingdom.materials[garrison.owner][H4Map::MATERIAL_GOLD];
+            }
+            std::cout << "Garrison battle: " << battle.defender.creatures.size() << " stacks behind level 2 walls" << std::endl;
+            Game::CombatReport report;
+            if ( const char * forced = std::getenv( "H4_TEST_BATTLE_OUTCOME" ) )
+                report.outcome = std::string( forced ) == "won" ? Game::CombatOutcome::WON : Game::CombatOutcome::LOST;
+            else
+                showBattle( battle, report );
+            clearBattleBonuses();
+            if ( report.outcome == Game::CombatOutcome::LEFT )
+                return false;
+            const bool won = report.outcome == Game::CombatOutcome::WON;
+            bool handOver = false;
+            if ( siegeBattleResult && siegeBattleResult( report, -1, handOver ) && !won )
+                scriptRebuild = handOver ? -7 : -6;
+            if ( won || report.outcome == Game::CombatOutcome::BOTH_DIED )
+                garrison.guards.clear();
+            else if ( std::any_of( report.creature[1].begin(), report.creature[1].end(), []( const int32_t creature ) { return creature >= 0; } ) ) {
+                std::map<int32_t, int32_t> pool;
+                for ( size_t slot = 0; slot < 7; ++slot )
+                    if ( report.creature[1][slot] >= 0 )
+                        pool[report.creature[1][slot]] += report.left[1][slot];
+                std::vector<std::pair<uint16_t, uint16_t>> kept;
+                for ( const auto & [creature, count] : garrison.guards ) {
+                    int32_t & available = pool[creature];
+                    const int32_t take = std::min<int32_t>( count, available );
+                    available -= take;
+                    if ( take > 0 )
+                        kept.emplace_back( creature, static_cast<uint16_t>( take ) );
+                }
+                garrison.guards = kept;
+            }
+            if ( !won && report.outcome != Game::CombatOutcome::BOTH_DIED )
+                runSiteEvent( objectIndex, 2, garrison.owner ); // Victorious: the defenders held
             return won;
         };
         // A town the hero walks into (heroes4.exe t_town, vtable 0x00995F4C, visit FUN_00897230,
@@ -15106,11 +16525,6 @@ namespace Game
                             selectedTown = static_cast<int>( i );
                     drawTownSelections( true );
                 }
-                for ( MinimapMarker & marker : minimapMarkers )
-                    if ( marker.radius == 3 && marker.at.x == tileOnMinimap( object.row, object.col ).x && marker.at.y == tileOnMinimap( object.row, object.col ).y ) {
-                        marker.colour = minimapPlayerColour( heroPlayer );
-                        marker.player = heroPlayer;
-                    }
                 refreshAfterVisit();
                 std::string text = "You have captured " + townName + ".";
                 // Caravans at the town (TOWN_UI_PLAN.md B11d; heroes4.exe FUN_0089E810 and the texts of FUN_0089E1D0 /
@@ -15384,6 +16798,40 @@ namespace Game
             const auto enterObjectIfNext = [&]() {
                 if ( pendingPath.empty() )
                     return false;
+                // G5 (docs/GUARD_PLAN.md, ADVENTURE_MAP.md 64d; FUN_005439E0 trimming the path): the next step enters the zone of a guard
+                // the path finder did not know of - a plain mark with no matching seen one. Its scouting against the walker's stealth:
+                // stealth - scouting below 1, the walk stops before the zone; otherwise (1 - at 2 or more the guard marked nothing, it is
+                // slipped past) the step is taken and the walk ends there, where the guard attacks (G3). 🟡 The guard stays unseen
+                // (nothing in the trace reveals it); a hero guard's scouting counts its escort's creatures.
+                if ( !idle && viewLevel == heroLevel ) {
+                    updateGuardZones();
+                    const TileCoord next = pendingPath.front();
+                    const Game::GuardZones::Cell * cell = guardZones.at( next.row, next.col );
+                    int32_t guardRow = 0, guardCol = 0;
+                    if ( cell != nullptr && cell->plain.on && cell->plain.distance > 0
+                         && !( cell->seen.on && cell->seen.dRow == cell->plain.dRow && cell->seen.dCol == cell->plain.dCol && cell->seen.distance == cell->plain.distance )
+                         && guardZones.guardOf( next.row, next.col, false, guardRow, guardCol ) ) {
+                        int32_t scouting = -1;
+                        for ( const H4Map::ArmyStack & stack : map.armies )
+                            if ( stack.level == heroLevel && stack.row == guardRow && stack.col == guardCol )
+                                for ( const auto & [creature, count] : stack.creatures )
+                                    if ( count > 0 )
+                                        scouting = std::max( scouting, creatureScouting( creature ) );
+                        for ( size_t i = 0; i < map.heroes.size(); ++i )
+                            if ( map.heroes[i].level == heroLevel && map.heroes[i].row == guardRow && map.heroes[i].col == guardCol )
+                                scouting = std::max( scouting, heroScouting( map.heroes[i], i < kingdom.parked.size() && kingdom.parked[i].started ? &kingdom.parked[i] : nullptr ) );
+                        const int32_t margin = playedStealth() - scouting;
+                        std::cout << "The walk meets the zone of an unseen guard at " << guardRow << "," << guardCol << " (stealth - scouting " << margin << "): "
+                                  << ( margin < 1 ? "stops before it" : "steps in and stops" ) << std::endl;
+                        if ( margin < 1 ) {
+                            pendingPath.clear();
+                            buildArrowScene( pendingPath );
+                            return true;
+                        }
+                        pendingPath.erase( pendingPath.begin() + 1, pendingPath.end() );
+                        buildArrowScene( pendingPath );
+                    }
+                }
                 // The next step is onto an army the player could not see: the walk stops in front of it, and it is
                 // shown from now on (heroes4.exe interrupts a move that runs into a hidden army).
                 if ( hiddenArmyAt.count( pendingPath.front() ) != 0 ) {
@@ -15410,6 +16858,7 @@ namespace Game
                 if ( const auto enemy = enemyAt.find( pendingPath.front() ); enemy != enemyAt.end() ) {
                     heroFacing = facingOf( pendingPath.front().row - heroRow, pendingPath.front().col - heroCol );
                     armyToFight = enemy->second;
+                    armyToFightPlane = pendingPath.front().plane;
                     kingdom.continuousPending = true; // M2: after the battle
                     pendingPath.clear();
                     buildArrowScene( pendingPath );
@@ -15821,15 +17270,41 @@ namespace Game
             const int32_t progress = heroStepTo == TileCoord{ heroRow, heroCol } ? 0 : heroStepProgress;
             return { heroRow * 1000 + ( heroStepTo.row - heroRow ) * progress, heroCol * 1000 + ( heroStepTo.col - heroCol ) * progress };
         };
+        // A shroud vertex on the picture, its strength in 1/64ths; and a tile ready to fill, its corners and its
+        // (K + 1) x (K + 1) small-diamond vertices.
+        struct ShroudCorner
+        {
+            int32_t x, y, s;
+        };
+        struct ShroudTile
+        {
+            ShroudCorner top, left, right, bottom;
+            bool clear;
+            std::array<ShroudCorner, ( Kingdom::SIGHT_FINE + 1 ) * ( Kingdom::SIGHT_FINE + 1 )> sub;
+        };
+        std::vector<ShroudTile> shroudTiles;
+        // What fillShroud kept of the map screen's last picture, so a walking frame - the sight circle and the follow
+        // camera move a little every frame - re-fills only what changed: the strengths move with the view, and only the
+        // strip it uncovered and the tiles whose strengths changed are filled again, giving the same picture.
+        struct ShroudCache
+        {
+            int32_t w = -1, h = -1, left = 0, top = 0, level = -1;
+            uint32_t generation = 0;
+            std::vector<uint8_t> strengths; // per tile, its fine vertices' strengths when last filled
+            std::vector<uint32_t> filled; // per tile, the generation that last filled it
+            std::vector<int16_t> topStrip, bottomStrip; // per picture column, the strength laid above / below the cuts; -1 none
+        } shroudCache;
         // The shroud's strengths for a w x h picture of `level` seen through `view`, the walking army's circle at
-        // `walker` (walkerPosition; -1 for none) - the map screen's view, and View World's bands.
+        // `walker` (walkerPosition; -1 for none) - the map screen's view (with `cache`), and View World's bands.
         const auto fillShroud = [&]( std::vector<uint8_t> & alphaOut, const int32_t w, const int32_t h, const TerrainRenderer::Camera & view, const int32_t level,
-                                     const std::pair<int32_t, int32_t> walker ) {
-            alphaOut.assign( static_cast<size_t>( w ) * static_cast<size_t>( h ), 0 );
-            if ( !shroudEnabled() )
+                                     const std::pair<int32_t, int32_t> walker, ShroudCache * cache = nullptr ) {
+            const size_t pixelCount = static_cast<size_t>( w ) * static_cast<size_t>( h );
+            if ( !shroudEnabled() || shroudStarfield().pixels.empty() || level < 0 || static_cast<size_t>( level ) >= map.levels.size() ) {
+                alphaOut.assign( pixelCount, 0 );
+                if ( cache != nullptr )
+                    cache->w = -1;
                 return;
-            if ( shroudStarfield().pixels.empty() || level < 0 || static_cast<size_t>( level ) >= map.levels.size() )
-                return;
+            }
             const H4Map::TileGrid & grid = map.levels[static_cast<size_t>( level )];
             const H4Map::VertexGrid * heights = static_cast<size_t>( level ) < map.vertices.size() ? &map.vertices[static_cast<size_t>( level )] : nullptr;
             const int32_t team = kingdom.teamOf( heroPlayer );
@@ -15876,49 +17351,106 @@ namespace Game
                 }
                 return count == 0 ? 0 : sum / count;
             };
-            struct Corner
-            {
-                int32_t x, y, s; // on the surface; strength in 1/64ths
-            };
+            using Corner = ShroudCorner;
             // A zero-based tile vertex on the surface, lifted by its height.
             const auto corner = [&]( const int32_t vx, const int32_t vy ) {
                 const int32_t height = heights != nullptr ? heights->height( vx, vy ) : 0;
                 return Corner{ TerrainRenderer::tileTopX( origin, n, vx, vy ) - view.viewLeft, TerrainRenderer::tileTopY( origin, n, vx, vy ) - height - view.viewTop, 0 };
             };
-            // One triangle, its strength interpolated between the corners (pixel centres inside, top-left rule).
+            const int32_t size = grid.size() - 2; // zero-based tiles 0 .. dimension - 1
+            constexpr int32_t vertexCount = ( k + 1 ) * ( k + 1 );
+            const size_t tileCount = static_cast<size_t>( std::max( size, 0 ) ) * static_cast<size_t>( std::max( size, 0 ) );
+            // A re-fill of the cached picture (ShroudCache) works in 16 x 16 pixel blocks: `dirty` marks the ones filled
+            // again. The last picture's strengths move with the view by (dx, dy).
+            constexpr int32_t blockShift = 4;
+            const int32_t blocksWide = ( w + ( 1 << blockShift ) - 1 ) >> blockShift, blocksHigh = ( h + ( 1 << blockShift ) - 1 ) >> blockShift;
+            const int32_t dx = cache != nullptr ? view.viewLeft - cache->left : 0, dy = cache != nullptr ? view.viewTop - cache->top : 0;
+            const bool refill = cache != nullptr && cache->w == w && cache->h == h && cache->level == level && alphaOut.size() == pixelCount
+                                && cache->strengths.size() == tileCount * vertexCount && std::abs( dx ) < w && std::abs( dy ) < h;
+            std::vector<uint8_t> dirty;
+            const auto markDirty = [&]( const int32_t left, const int32_t top, const int32_t right, const int32_t bottom ) { // pixels, inclusive
+                const int32_t x0 = std::max( left, 0 ) >> blockShift, x1 = std::min( right, w - 1 ) >> blockShift;
+                const int32_t y0 = std::max( top, 0 ) >> blockShift, y1 = std::min( bottom, h - 1 ) >> blockShift;
+                for ( int32_t by = y0; by <= y1; ++by )
+                    for ( int32_t bx = x0; bx <= x1; ++bx )
+                        dirty[static_cast<size_t>( by ) * blocksWide + bx] = 1;
+            };
+            const auto anyDirty = [&]( const int32_t left, const int32_t top, const int32_t right, const int32_t bottom ) {
+                const int32_t x0 = std::max( left, 0 ) >> blockShift, x1 = std::min( right, w - 1 ) >> blockShift;
+                const int32_t y0 = std::max( top, 0 ) >> blockShift, y1 = std::min( bottom, h - 1 ) >> blockShift;
+                for ( int32_t by = y0; by <= y1; ++by )
+                    for ( int32_t bx = x0; bx <= x1; ++bx )
+                        if ( dirty[static_cast<size_t>( by ) * blocksWide + bx] != 0 )
+                            return true;
+                return false;
+            };
+            if ( refill ) {
+                dirty.assign( static_cast<size_t>( blocksWide ) * static_cast<size_t>( blocksHigh ), 0 );
+                if ( dx != 0 || dy != 0 ) {
+                    const int32_t span = w - std::abs( dx );
+                    for ( int32_t i = 0; i < h; ++i ) {
+                        const int32_t y = dy > 0 ? i : h - 1 - i, from = y + dy;
+                        if ( from >= 0 && from < h )
+                            std::memmove( alphaOut.data() + static_cast<size_t>( y ) * w + std::max( 0, -dx ), alphaOut.data() + static_cast<size_t>( from ) * w + std::max( 0, dx ),
+                                          static_cast<size_t>( span ) );
+                    }
+                }
+                // What the view uncovered, and the picture's top and left edges: a small-diamond corner there rounds
+                // (lround) away from zero on either side of it, so the corners do not all move with the view.
+                if ( dx > 0 )
+                    markDirty( w - dx, 0, w - 1, h - 1 );
+                else if ( dx < 0 )
+                    markDirty( 0, 0, -dx - 1, h - 1 );
+                if ( dy > 0 )
+                    markDirty( 0, h - dy, w - 1, h - 1 );
+                else if ( dy < 0 )
+                    markDirty( 0, 0, w - 1, -dy - 1 );
+                markDirty( 0, 0, w - 1, 0 );
+                markDirty( 0, 0, 0, h - 1 );
+            }
+            else {
+                alphaOut.assign( pixelCount, 0 );
+                if ( cache != nullptr && cache->strengths.size() != tileCount * vertexCount ) {
+                    cache->strengths.assign( tileCount * vertexCount, 0 );
+                    cache->filled.assign( tileCount, 0 );
+                }
+            }
+            // One triangle, its strength interpolated between the corners (pixel centres inside, top-left rule); on a
+            // re-fill only into the dirty blocks.
             const auto fillTriangle = [&]( const Corner & a, const Corner & b, const Corner & c ) {
                 const int64_t area = static_cast<int64_t>( b.x - a.x ) * ( c.y - a.y ) - static_cast<int64_t>( b.y - a.y ) * ( c.x - a.x );
                 if ( area == 0 )
                     return;
                 const int32_t minX = std::max( 0, std::min( { a.x, b.x, c.x } ) ), maxX = std::min( w - 1, std::max( { a.x, b.x, c.x } ) );
                 const int32_t minY = std::max( 0, std::min( { a.y, b.y, c.y } ) ), maxY = std::min( h - 1, std::max( { a.y, b.y, c.y } ) );
+                if ( minX > maxX )
+                    return;
+                // Doubled coordinates: pixel centres at (2x + 1, 2y + 1). The edge functions step along a row; the
+                // weights always sum to 4 |area|, and a triangle of one strength is that strength throughout.
+                const int64_t sign = area < 0 ? -1 : 1, sum = 4 * sign * area;
+                const int64_t ax = 2 * a.x, ay = 2 * a.y, bx = 2 * b.x, by = 2 * b.y, cx = 2 * c.x, cy = 2 * c.y;
+                const int64_t step0 = sign * 2 * ( by - cy ), step1 = sign * 2 * ( cy - ay ), step2 = sign * 2 * ( ay - by );
+                const bool flat = a.s == b.s && a.s == c.s;
+                const uint8_t flatValue = static_cast<uint8_t>( ( a.s + 2 ) / 4 );
                 for ( int32_t y = minY; y <= maxY; ++y ) {
                     uint8_t * out = alphaOut.data() + static_cast<size_t>( y ) * w;
-                    for ( int32_t x = minX; x <= maxX; ++x ) {
-                        // Doubled coordinates: pixel centres at (2x + 1, 2y + 1).
-                        const int64_t px = 2 * x + 1, py = 2 * y + 1;
-                        int64_t w0 = ( 2 * b.x - px ) * ( 2 * c.y - py ) - ( 2 * b.y - py ) * ( 2 * c.x - px );
-                        int64_t w1 = ( 2 * c.x - px ) * ( 2 * a.y - py ) - ( 2 * c.y - py ) * ( 2 * a.x - px );
-                        int64_t w2 = ( 2 * a.x - px ) * ( 2 * b.y - py ) - ( 2 * a.y - py ) * ( 2 * b.x - px );
-                        if ( area < 0 ) {
-                            w0 = -w0;
-                            w1 = -w1;
-                            w2 = -w2;
-                        }
-                        if ( w0 < 0 || w1 < 0 || w2 < 0 )
+                    const uint8_t * rowDirty = refill ? dirty.data() + static_cast<size_t>( y >> blockShift ) * blocksWide : nullptr;
+                    const int64_t px = 2 * minX + 1, py = 2 * y + 1;
+                    int64_t w0 = sign * ( ( bx - px ) * ( cy - py ) - ( by - py ) * ( cx - px ) );
+                    int64_t w1 = sign * ( ( cx - px ) * ( ay - py ) - ( cy - py ) * ( ax - px ) );
+                    int64_t w2 = sign * ( ( ax - px ) * ( by - py ) - ( ay - py ) * ( bx - px ) );
+                    for ( int32_t x = minX; x <= maxX; ++x, w0 += step0, w1 += step1, w2 += step2 ) {
+                        if ( w0 < 0 || w1 < 0 || w2 < 0 || ( rowDirty != nullptr && rowDirty[x >> blockShift] == 0 ) )
                             continue;
-                        const int64_t sum = w0 + w1 + w2;
-                        if ( sum == 0 )
-                            continue;
-                        const int64_t s = ( w0 * a.s + w1 * b.s + w2 * c.s ) / sum; // 1/64ths
-                        out[x] = static_cast<uint8_t>( ( s + 2 ) / 4 );
+                        out[x] = flat ? flatValue : static_cast<uint8_t>( ( ( w0 * a.s + w1 * b.s + w2 * c.s ) / sum + 2 ) / 4 ); // 1/64ths to 1/16ths
                     }
                 }
             };
             // Back to front (x + y), so a hill's near side covers what is behind it. Each tile is split into
             // K x K small diamonds between its corners, shaded between the fine vertices' strengths.
-            const int32_t size = grid.size() - 2; // zero-based tiles 0 .. dimension - 1
-            std::array<Corner, ( k + 1 ) * ( k + 1 )> sub{};
+            // First every tile on the view, its corners and strengths (and on a re-fill, which blocks change)...
+            static_assert( ( k & ( k - 1 ) ) == 0, "the small-diamond corners round as lround did on exact doubles" );
+            shroudTiles.clear();
             for ( int32_t sum = 0; sum <= 2 * ( size - 1 ); ++sum ) {
                 for ( int32_t x = std::max( 0, sum - ( size - 1 ) ); x <= std::min( size - 1, sum ); ++x ) {
                     const int32_t y = sum - x;
@@ -15929,45 +17461,104 @@ namespace Game
                     // Off the view (heights lift a tile by at most 255 px).
                     if ( topX + tileHalfWidth < 0 || topX - tileHalfWidth >= w || topY + tileHeight < 0 || topY - 256 >= h )
                         continue;
-                    const Corner top = corner( x, y ), left = corner( x + 1, y ), right = corner( x, y + 1 ), bottom = corner( x + 1, y + 1 );
-                    bool clear = true;
+                    ShroudTile & tile = shroudTiles.emplace_back();
+                    tile.top = corner( x, y );
+                    tile.left = corner( x + 1, y );
+                    tile.right = corner( x, y + 1 );
+                    tile.bottom = corner( x + 1, y + 1 );
+                    // The fine cells round the tile's fine vertices (vertexStrength's), once each.
+                    std::array<int32_t, ( k + 2 ) * ( k + 2 )> cells;
+                    for ( int32_t i = 0; i < k + 2; ++i )
+                        for ( int32_t j = 0; j < k + 2; ++j )
+                            cells[static_cast<size_t>( i * ( k + 2 ) + j )] = cellStrength( ( x + 1 ) * k + i - 1, ( y + 1 ) * k + j - 1 );
+                    tile.clear = true;
                     for ( int32_t i = 0; i <= k; ++i ) {
                         for ( int32_t j = 0; j <= k; ++j ) {
-                            // i runs towards the left corner (x + 1), j towards the right one (y + 1).
-                            const double u = static_cast<double>( i ) / k, v = static_cast<double>( j ) / k;
-                            const double a = ( 1 - u ) * ( 1 - v ), b = u * ( 1 - v ), c = ( 1 - u ) * v, d = u * v;
-                            Corner & at = sub[static_cast<size_t>( i * ( k + 1 ) + j )];
-                            at.x = static_cast<int32_t>( std::lround( a * top.x + b * left.x + c * right.x + d * bottom.x ) );
-                            at.y = static_cast<int32_t>( std::lround( a * top.y + b * left.y + c * right.y + d * bottom.y ) );
-                            at.s = vertexStrength( ( x + 1 ) * k + i, ( y + 1 ) * k + j );
-                            clear = clear && at.s == 0;
+                            // i runs towards the left corner (x + 1), j towards the right one (y + 1): the corners'
+                            // weights (K - i)(K - j), i (K - j), (K - i) j and i j over K^2, rounded half away from zero.
+                            const auto blend = [&]( const int32_t topValue, const int32_t leftValue, const int32_t rightValue, const int32_t bottomValue ) {
+                                const int64_t value = static_cast<int64_t>( ( k - i ) * ( k - j ) ) * topValue + static_cast<int64_t>( i * ( k - j ) ) * leftValue
+                                                      + static_cast<int64_t>( ( k - i ) * j ) * rightValue + static_cast<int64_t>( i * j ) * bottomValue;
+                                return static_cast<int32_t>( value >= 0 ? ( value + k * k / 2 ) / ( k * k ) : -( ( -value + k * k / 2 ) / ( k * k ) ) );
+                            };
+                            Corner & at = tile.sub[static_cast<size_t>( i * ( k + 1 ) + j )];
+                            at.x = blend( tile.top.x, tile.left.x, tile.right.x, tile.bottom.x );
+                            at.y = blend( tile.top.y, tile.left.y, tile.right.y, tile.bottom.y );
+                            int32_t total = 0, count = 0;
+                            for ( const int32_t s : { cells[static_cast<size_t>( i * ( k + 2 ) + j )], cells[static_cast<size_t>( i * ( k + 2 ) + j + 1 )],
+                                                      cells[static_cast<size_t>( ( i + 1 ) * ( k + 2 ) + j )], cells[static_cast<size_t>( ( i + 1 ) * ( k + 2 ) + j + 1 )] } )
+                                if ( s >= 0 ) {
+                                    total += s;
+                                    ++count;
+                                }
+                            at.s = count == 0 ? 0 : total / count;
+                            tile.clear = tile.clear && at.s == 0;
                         }
                     }
-                    if ( clear ) {
-                        // Seen all round: clear (it may cover a shrouded tile behind it).
-                        fillTriangle( top, left, bottom );
-                        fillTriangle( top, bottom, right );
+                    if ( cache == nullptr )
                         continue;
+                    const size_t index = static_cast<size_t>( x ) * size + y;
+                    uint8_t * stored = cache->strengths.data() + index * vertexCount;
+                    if ( refill ) {
+                        // Filled again when it was not on the last picture, its strengths changed, or its small-diamond
+                        // corners lie on either side of the picture's top or left edge (see above).
+                        const int32_t left = std::min( { tile.top.x, tile.left.x, tile.right.x, tile.bottom.x } ), top = std::min( { tile.top.y, tile.left.y, tile.right.y, tile.bottom.y } );
+                        bool changed = cache->filled[index] != cache->generation || ( !tile.clear && ( left < 0 || left + dx < 0 || top < 0 || top + dy < 0 ) );
+                        for ( int32_t v = 0; v < vertexCount && !changed; ++v )
+                            changed = stored[v] != tile.sub[static_cast<size_t>( v )].s;
+                        if ( changed )
+                            markDirty( left, top, std::max( { tile.top.x, tile.left.x, tile.right.x, tile.bottom.x } ), std::max( { tile.top.y, tile.left.y, tile.right.y, tile.bottom.y } ) );
                     }
-                    for ( int32_t i = 0; i < k; ++i ) {
-                        for ( int32_t j = 0; j < k; ++j ) {
-                            const Corner & a = sub[static_cast<size_t>( i * ( k + 1 ) + j )];
-                            const Corner & b = sub[static_cast<size_t>( ( i + 1 ) * ( k + 1 ) + j )];
-                            const Corner & c = sub[static_cast<size_t>( i * ( k + 1 ) + j + 1 )];
-                            const Corner & d = sub[static_cast<size_t>( ( i + 1 ) * ( k + 1 ) + j + 1 )];
-                            fillTriangle( a, b, d );
-                            fillTriangle( a, d, c );
-                        }
+                    for ( int32_t v = 0; v < vertexCount; ++v )
+                        stored[v] = static_cast<uint8_t>( tile.sub[static_cast<size_t>( v )].s );
+                    cache->filled[index] = cache->generation + 1;
+                }
+            }
+            // ... then the dirty blocks cleared and filled.
+            if ( refill )
+                for ( int32_t by = 0; by < blocksHigh; ++by )
+                    for ( int32_t bx = 0; bx < blocksWide; ++bx )
+                        if ( dirty[static_cast<size_t>( by ) * blocksWide + bx] != 0 )
+                            for ( int32_t y = by << blockShift; y < std::min( h, ( by + 1 ) << blockShift ); ++y )
+                                std::memset( alphaOut.data() + static_cast<size_t>( y ) * w + ( bx << blockShift ), 0,
+                                             static_cast<size_t>( std::min( w, ( bx + 1 ) << blockShift ) - ( bx << blockShift ) ) );
+            for ( const ShroudTile & tile : shroudTiles ) {
+                if ( refill
+                     && !anyDirty( std::min( { tile.top.x, tile.left.x, tile.right.x, tile.bottom.x } ), std::min( { tile.top.y, tile.left.y, tile.right.y, tile.bottom.y } ),
+                                   std::max( { tile.top.x, tile.left.x, tile.right.x, tile.bottom.x } ), std::max( { tile.top.y, tile.left.y, tile.right.y, tile.bottom.y } ) ) )
+                    continue;
+                if ( tile.clear ) {
+                    // Seen all round: clear (it may cover a shrouded tile behind it).
+                    fillTriangle( tile.top, tile.left, tile.bottom );
+                    fillTriangle( tile.top, tile.bottom, tile.right );
+                    continue;
+                }
+                for ( int32_t i = 0; i < k; ++i ) {
+                    for ( int32_t j = 0; j < k; ++j ) {
+                        const Corner & a = tile.sub[static_cast<size_t>( i * ( k + 1 ) + j )];
+                        const Corner & b = tile.sub[static_cast<size_t>( ( i + 1 ) * ( k + 1 ) + j )];
+                        const Corner & c = tile.sub[static_cast<size_t>( i * ( k + 1 ) + j + 1 )];
+                        const Corner & d = tile.sub[static_cast<size_t>( ( i + 1 ) * ( k + 1 ) + j + 1 )];
+                        fillTriangle( a, b, d );
+                        fillTriangle( a, d, c );
                     }
                 }
             }
             // Above the top edge and below the bottom one (the sky gap and what stands on the edge rows rises
             // into it), each column keeps the strength at the cut, as heroes4.exe copies the boundary tile's
             // mask up and down the column (FUN_00781A40 / FUN_0077F470): the starfield lies behind the map.
+            // On a re-fill a column whose strength there is unchanged is written in the dirty blocks only.
+            std::vector<int16_t> topStrip( static_cast<size_t>( w ), -1 ), bottomStrip( static_cast<size_t>( w ), -1 );
             for ( int32_t x = 0; x < w; ++x ) {
                 const int32_t column = x + view.viewLeft - tipLeft;
                 if ( column < 0 || column >= static_cast<int32_t>( topCut.size() ) )
                     continue;
+                const auto stripWrite = [&]( const int32_t y, const uint8_t s, const bool whole ) {
+                    if ( whole || dirty[static_cast<size_t>( y >> blockShift ) * blocksWide + ( x >> blockShift )] != 0 )
+                        alphaOut[static_cast<size_t>( y ) * w + x] = s;
+                };
+                const int32_t from = x + dx; // this column on the last picture
+                const bool known = refill && from >= 0 && from < w;
                 // The cut runs through the boundary tile's left and right corners: the strength along it is that of
                 // the fine vertices on the line between them, interpolated as the small diamonds are shaded.
                 const auto edgeStrength = [&]( const std::pair<int32_t, int32_t> & tile ) -> int32_t {
@@ -15984,15 +17575,29 @@ namespace Game
                 const int32_t topY = topCut[static_cast<size_t>( column )] - view.viewTop;
                 if ( topY > 0 ) {
                     const uint8_t s = static_cast<uint8_t>( edgeStrength( topCutTile[static_cast<size_t>( column )] ) );
+                    topStrip[static_cast<size_t>( x )] = s;
+                    const bool whole = !known || cache->topStrip[static_cast<size_t>( from )] != s;
                     for ( int32_t y = 0; y < std::min( topY, h ); ++y )
-                        alphaOut[static_cast<size_t>( y ) * w + x] = s;
+                        stripWrite( y, s, whole );
                 }
                 const int32_t bottomY = bottomCut[static_cast<size_t>( column )] - view.viewTop;
                 if ( bottomY < h ) {
                     const uint8_t s = static_cast<uint8_t>( edgeStrength( bottomCutTile[static_cast<size_t>( column )] ) );
+                    bottomStrip[static_cast<size_t>( x )] = s;
+                    const bool whole = !known || cache->bottomStrip[static_cast<size_t>( from )] != s;
                     for ( int32_t y = std::max( 0, bottomY ); y < h; ++y )
-                        alphaOut[static_cast<size_t>( y ) * w + x] = s;
+                        stripWrite( y, s, whole );
                 }
+            }
+            if ( cache != nullptr ) {
+                cache->w = w;
+                cache->h = h;
+                cache->left = view.viewLeft;
+                cache->top = view.viewTop;
+                cache->level = level;
+                ++cache->generation;
+                cache->topStrip = std::move( topStrip );
+                cache->bottomStrip = std::move( bottomStrip );
             }
         };
         const auto buildShroud = [&]() {
@@ -16005,7 +17610,7 @@ namespace Game
             shroudVersion = sightVersion;
             shroudLeft = camera.viewLeft;
             shroudTop = camera.viewTop;
-            fillShroud( shroudAlpha, w, h, camera, viewLevel, walker );
+            fillShroud( shroudAlpha, w, h, camera, viewLevel, walker, &shroudCache );
         };
         // Lays the starfield over `r` of a finished picture by `alpha` (fillShroud), seen through `view`.
         const auto applyShroud = [&]( TerrainRaster::Surface & surface, const std::vector<uint8_t> & alpha, const TerrainRenderer::Camera & view,
@@ -16039,6 +17644,9 @@ namespace Game
         };
         // ... over `r` of the map screen's frame.
         const auto drawShroud = [&]( const TerrainRaster::ClipRect & r ) {
+            // Off, it would lay nothing over the picture (fillShroud leaves every strength 0): not a pass over every pixel.
+            if ( !shroudEnabled() )
+                return;
             buildShroud();
             applyShroud( frameSurface, shroudAlpha, camera, r );
         };
@@ -16282,6 +17890,10 @@ namespace Game
                 wanted = cursorAttack;
             else if ( seaMode && boatActivateCursor.valid() && !hoverPath.empty() && visitableAt.count( hoverTile ) != 0 )
                 wanted = cursorBoatActivate;
+            // G1: a path ending in a guard's zone the team sees means a fight - the attack cursor (FUN_004F6780, ADVENTURE_MAP.md 64e:
+            // after an object the last step activates, before the move horses). The threat area is shown only this way.
+            else if ( attackCursor.valid() && !hoverPath.empty() && visitableAt.count( hoverTile ) == 0 && guardZones.seen( hoverTile.row, hoverTile.col ) )
+                wanted = cursorAttack;
             // The anchor over any land tile the ship's path ends on: the path sails to the shore
             // beside it and lands from there, from any distance (ADVENTURE_MAP.md 58d).
             else if ( seaMode && anchorCursor.valid() && !hoverPath.empty() && !seaWater( map, heroLevel, hoverTile.row, hoverTile.col ) )
@@ -16346,6 +17958,13 @@ namespace Game
         int pressedMenuButton = -1;
         drawMenuButtons( hoveredMenuButton, pressedMenuButton );
         redraw();
+        redrawAfterBattle = [&]() {
+            drawFrame();
+            drawArmyList( false );
+            drawArmyInfo( false );
+            drawMenuButtons( hoveredMenuButton, pressedMenuButton );
+            redraw();
+        };
         // Help texts (UI.md 5, "Help texts"). Each panel element has a balloon text - shown after
         // the cursor has rested on it for a second (FUN_0071DBF0 -> FUN_007209E0 -> t_help_balloon)
         // - and a right-click text, shown in a message box while the right button is held
@@ -16570,17 +18189,18 @@ namespace Game
             book.maxSpellPoints = caster.maxSpellPoints();
             book.startFilter = startFilter;
             book.title = []( const std::string & item ) { return interfaceHelp( "spellbook", item ).first; };
-            for ( const int32_t spell : caster.spells ) {
+            // I4: with the worn tomes' and scrolls' spells (castableSpells).
+            for ( const int32_t spell : caster.castableSpells() ) {
                 const Game::Spells::Info & info = Game::Spells::info( spell );
                 // K8: the book lists only the spells the hero's school mastery lets it cast (FUN_00868980 asks vtable +0x6C, FUN_0072DC10).
-                if ( info.level <= 0 || !Game::Spells::masteryAllows( spell, masteryOf( caster.skills, 4 + info.school ) ) )
+                if ( info.level <= 0 )
                     continue;
                 const int32_t percent = Game::Spells::powerPercent( spell, masteryOf( caster.skills, Game::Spells::powerSkill( info.school ) ), masteryOf( caster.skills, 32 ),
-                                                                    ownerSpellBonus( casterHero.player, info.school ) );
+                                                                    ownerSpellBonus( casterHero.player, info.school ) + Game::ArtifactEffects::spellPower( caster.equipped, spell ) ); // I5
                 const int32_t power = Game::Spells::power( spell, casterLevel, percent );
                 Game::SpellBookSpell entry;
                 entry.spell = spell;
-                entry.cost = info.cost;
+                entry.cost = caster.spellCost( spell ); // I5: the worn artifacts' cost changes (FUN_00725300)
                 // FUN_00739CB0: %creatures - a summon's count and creature; "%capitalize_<token>" is the token's text capitalised.
                 entry.line = fillText( info.spellBookText, { { "capitalize_spell_name", info.name },
                                                              { "Spell_Name", info.name },
@@ -16588,7 +18208,7 @@ namespace Game
                                                              { "spell_name", info.name },
                                                              { "creatures", Game::Town::summonedCreaturesText( spell, power ) },
                                                              { "power", std::to_string( power ) } } );
-                entry.castable = canCast && info.adventure && dispatched.count( spell ) != 0 && info.cost <= book.spellPoints;
+                entry.castable = canCast && info.adventure && dispatched.count( spell ) != 0 && entry.cost <= book.spellPoints;
                 book.spells.push_back( std::move( entry ) );
             }
             // L3 (COMBAT.md 17a, "Potions"), FUN_0086A3B0 -> FUN_0086D9F0: then the backpack's potions, one entry a spell with their count,
@@ -17113,34 +18733,19 @@ namespace Game
                             artifactIconIn( worn->equipped[static_cast<size_t>( s )], cell );
                         }
                     }
-                    // The statistics. Hit points and damage as the info area; attack and defense
-                    // are 10 x the skill tables' multipliers (0x009891B8 Melee, 0x009891D0 Archery,
-                    // 0x00989188 Combat - their help texts give the same numbers) plus the
-                    // hero's bonuses; speed is 6 + its bonus (FUN_0072A270); shots 12 with Archery,
-                    // 24 from Master (FUN_0072A2F0). 🟡 That the screen shows 10 x the multiplier,
-                    // and what raises them with level, is not traced.
-                    int32_t melee = -1, archery = -1, combat = -1;
-                    for ( const auto & [skill, mastery] : all ) {
-                        if ( skill == 12 )
-                            melee = mastery;
-                        if ( skill == 13 )
-                            archery = mastery;
-                        if ( skill == 1 )
-                            combat = mastery;
-                    }
-                    static constexpr std::array<int32_t, 6> meleeAttack{ 10, 15, 20, 30, 40, 40 };
-                    static constexpr std::array<int32_t, 6> rangedAttack{ 7, 10, 15, 20, 30, 30 };
-                    static constexpr std::array<int32_t, 6> defense{ 10, 15, 20, 30, 40, 60 };
-                    const int32_t attackBonus = state != nullptr ? state->damage : 0;
-                    const int32_t defenseBonus = state != nullptr ? state->defense : 0;
-                    values["Melee_Attack_Text"] = std::to_string( meleeAttack[static_cast<size_t>( melee + 1 )] + attackBonus );
+                    // The statistics (I3, heroNumbers: the skills' multipliers, the hero's bonuses and its worn artifacts, each shown
+                    // x 10 as FUN_00533C50 does); shots 12 with Archery, 24 from Master (FUN_0072A2F0).
+                    const int32_t archery = masteryOf( all, 13 );
+                    const HeroNumbers numbers = heroNumbers( all, level, state != nullptr ? state->damage : 0, state != nullptr ? state->defense : 0,
+                                                             state != nullptr ? state->speed : 0, state != nullptr ? state->equipped : Game::Inventory::Equipment{} );
+                    values["Melee_Attack_Text"] = std::to_string( numbers.meleeAttack );
                     // Without Archery a hero cannot shoot: Ranged Attack and Shots read "N/A", as in heroes4.exe.
-                    values["Ranged_Attack_Text"] = archery < 0 ? "N/A" : std::to_string( rangedAttack[static_cast<size_t>( archery + 1 )] + attackBonus );
-                    values["Melee_Defense_Text"] = std::to_string( defense[static_cast<size_t>( combat + 1 )] + defenseBonus );
-                    values["Ranged_Defense_Text"] = values["Melee_Defense_Text"];
-                    values["Hit_Points_Text"] = std::to_string( ( 100 * ( ( 100 * level - 100 ) / 10 + 100 ) ) / 100 );
-                    values["Damage_Text"] = std::to_string( 16 + ( 16 * level - 16 ) / 10 ) + "-" + std::to_string( 24 + ( 24 * level - 24 ) / 10 );
-                    values["Speed_Text"] = std::to_string( std::max( 1, 6 + ( state != nullptr ? state->speed : 0 ) ) );
+                    values["Ranged_Attack_Text"] = archery < 0 ? "N/A" : std::to_string( numbers.rangedAttack );
+                    values["Melee_Defense_Text"] = std::to_string( numbers.meleeDefense );
+                    values["Ranged_Defense_Text"] = std::to_string( numbers.rangedDefense );
+                    values["Hit_Points_Text"] = std::to_string( numbers.hitPoints );
+                    values["Damage_Text"] = std::to_string( numbers.damageLow ) + "-" + std::to_string( numbers.damageHigh );
+                    values["Speed_Text"] = std::to_string( numbers.speed );
                     values["Shots_Text"] = archery < 0 ? "N/A" : std::to_string( archery > 3 ? 24 : 12 );
                     values["Experience_Text"] = formatMaterial( state != nullptr ? state->experience : 0 );
                     Kingdom::HeroState shown = state != nullptr ? *state : Kingdom::HeroState{};
@@ -18245,18 +19850,16 @@ namespace Game
                     // 🟡 As the army screen works a hero's statistics out (its skills and bonuses).
                     const std::vector<std::pair<int32_t, int32_t>> all
                         = state != nullptr && state->skillsSet ? state->skills : hero != nullptr ? startingSkills( *hero ) : std::vector<std::pair<int32_t, int32_t>>{};
-                    const int32_t melee = masteryOf( all, 12 ), archery = masteryOf( all, 13 ), combat = masteryOf( all, 1 );
-                    static constexpr std::array<int32_t, 6> meleeAttack{ 10, 15, 20, 30, 40, 40 };
-                    static constexpr std::array<int32_t, 6> rangedAttack{ 7, 10, 15, 20, 30, 30 };
-                    static constexpr std::array<int32_t, 6> defense{ 10, 15, 20, 30, 40, 60 };
-                    const int32_t attackBonus = state != nullptr ? state->damage : 0;
-                    const int32_t defenseBonus = state != nullptr ? state->defense : 0;
-                    values["Melee_Attack_Text"] = std::to_string( meleeAttack[static_cast<size_t>( melee + 1 )] + attackBonus );
-                    values["Ranged_Attack_Text"] = archery < 0 ? "N/A" : std::to_string( rangedAttack[static_cast<size_t>( archery + 1 )] + attackBonus );
-                    values["Melee_Defense_Text"] = values["Ranged_Defense_Text"] = std::to_string( defense[static_cast<size_t>( combat + 1 )] + defenseBonus );
-                    values["Hit_Points_Text"] = std::to_string( ( 100 * ( ( 100 * level - 100 ) / 10 + 100 ) ) / 100 );
-                    values["Damage_Text"] = std::to_string( 16 + ( 16 * level - 16 ) / 10 ) + "-" + std::to_string( 24 + ( 24 * level - 24 ) / 10 );
-                    values["Speed_Text"] = std::to_string( std::max( 1, 6 + ( state != nullptr ? state->speed : 0 ) ) );
+                    const int32_t archery = masteryOf( all, 13 );
+                    const HeroNumbers numbers = heroNumbers( all, level, state != nullptr ? state->damage : 0, state != nullptr ? state->defense : 0,
+                                                             state != nullptr ? state->speed : 0, state != nullptr ? state->equipped : Game::Inventory::Equipment{} );
+                    values["Melee_Attack_Text"] = std::to_string( numbers.meleeAttack );
+                    values["Ranged_Attack_Text"] = archery < 0 ? "N/A" : std::to_string( numbers.rangedAttack );
+                    values["Melee_Defense_Text"] = std::to_string( numbers.meleeDefense );
+                    values["Ranged_Defense_Text"] = std::to_string( numbers.rangedDefense );
+                    values["Hit_Points_Text"] = std::to_string( numbers.hitPoints );
+                    values["Damage_Text"] = std::to_string( numbers.damageLow ) + "-" + std::to_string( numbers.damageHigh );
+                    values["Speed_Text"] = std::to_string( numbers.speed );
                     values["Shots_Text"] = archery < 0 ? "N/A" : std::to_string( archery > 3 ? 24 : 12 );
                     Kingdom::HeroState shown = state != nullptr ? *state : Kingdom::HeroState{};
                     shown.skills = all;
@@ -18856,7 +20459,9 @@ namespace Game
             handOver = false;
             if ( report.outcome == Game::CombatOutcome::LEFT )
                 return false;
-            const bool playedWon = report.outcome == Game::CombatOutcome::WON;
+            // C17e: the enemy retreating or surrendering is the played side's win (its survivors and the experience), without the spoils or a capture.
+            const bool enemyGaveUp = report.outcome == Game::CombatOutcome::ENEMY_RETREATED || report.outcome == Game::CombatOutcome::ENEMY_SURRENDERED;
+            const bool playedWon = report.outcome == Game::CombatOutcome::WON || enemyGaveUp;
             // L3: the potions the played army's heroes drank leave their backpacks (FUN_00612290: member vtable +0x70). 🟡 The other side's
             // heroes cast nothing yet (C13).
             for ( size_t i = 0; i < army.size(); ++i )
@@ -18865,6 +20470,16 @@ namespace Game
                         for ( const std::string & drunk : report.potionsDrunk[0][i] )
                             if ( const auto at = std::find( drinker->artifacts.begin(), drinker->artifacts.end(), drunk ); at != drinker->artifacts.end() )
                                 drinker->artifacts.erase( at );
+            // COMBAT.md 17a: Guardian Angel on the member after the battle - an Immortality cast in it put it on (FUN_00619D10); a member whose
+            // stack it raised from the dead loses it (FUN_005F5100); the others keep it.
+            for ( size_t i = 0; i < army.size() && i < 7; ++i ) {
+                std::vector<int32_t> & effects = army[i].spellEffects;
+                const bool has = std::find( effects.begin(), effects.end(), 0x35 ) != effects.end();
+                if ( report.angelOnMember[0][i] < 0 )
+                    effects.erase( std::remove( effects.begin(), effects.end(), 0x35 ), effects.end() );
+                else if ( report.angelOnMember[0][i] > 0 && !has && !army[i].empty() )
+                    effects.push_back( 0x35 );
+            }
             // The survivors of the played army.
             for ( size_t i = 0; i < army.size(); ++i ) {
                 // A1: the wounds every survivor carries out of the battle, a hero's too.
@@ -19007,15 +20622,18 @@ namespace Game
                             return;
                         }
                 };
-                // Resurrection 0x00989230: 20, 30, 40, 45, 50 % of the friendly creatures that died.
-                if ( const int32_t mastery = testMastery[1] > -2 ? testMastery[1] : masteryOf( hero.skills, 23 ); mastery >= 0 && mastery < 5 ) {
-                    static constexpr std::array<int32_t, 5> percent{ 20, 30, 40, 45, 50 };
+                // Resurrection 0x00989230: 20, 30, 40, 45, 50 % of the friendly creatures that died. I4: FUN_00732250(0x17) adds the worn
+                // artifacts' (the Ankh of Life 10, the Caduceus 20), and FUN_007FBA50 resurrects whenever the sum is above 0.
+                const int32_t resurrectionMastery = std::clamp( testMastery[1] > -2 ? testMastery[1] : masteryOf( hero.skills, 23 ), -1, 4 );
+                if ( const int32_t share = ( resurrectionMastery >= 0 ? std::array<int32_t, 5>{ 20, 30, 40, 45, 50 }[static_cast<size_t>( resurrectionMastery )] : 0 )
+                                           + Game::ArtifactEffects::skillBonus( hero.equipped, 23 );
+                     share > 0 ) {
                     int32_t raised = 0;
                     for ( size_t slot = 0; slot < 7; ++slot ) {
                         const int32_t creature = report.creature[0][slot];
                         if ( creature < 0 || report.lost[0][slot] <= 0 || unliving( creature ) )
                             continue;
-                        const int32_t count = report.lost[0][slot] * percent[static_cast<size_t>( mastery )] / 100;
+                        const int32_t count = report.lost[0][slot] * share / 100;
                         if ( count > 0 ) {
                             addToArmy( creature, count );
                             raised += count;
@@ -19026,20 +20644,24 @@ namespace Game
                 }
                 // Necromancy: 10, 15, 20, 25, 30 % (0x00989200) of the defeated army's strength - the experience values of its fallen creatures - as skeletons,
                 // at most 40, 80, 120, 160, 200 experience points of them (0x0099039C) plus a tenth of that per level above the first, and no more than
-                // there were fallen creatures to raise them from.
-                if ( const int32_t mastery = testMastery[0] > -2 ? testMastery[0] : masteryOf( hero.skills, 29 ); mastery >= 0 && mastery < 5 ) {
-                    static constexpr std::array<int32_t, 5> percent{ 10, 15, 20, 25, 30 };
-                    static constexpr std::array<int32_t, 5> limit{ 40, 80, 120, 160, 200 };
-                    const int32_t cap = limit[static_cast<size_t>( mastery )] + ( level - 1 ) * limit[static_cast<size_t>( mastery )] / 10;
+                // there were fallen creatures to raise them from. I4: FUN_00732250(0x1D) adds the worn artifacts' (the Amulet of the Undertaker 10)
+                // and FUN_007FBB50 raises whenever the sum is above 0; without the skill the limit is 40 (0x00990398, the table's [-1]).
+                const int32_t necromancyMastery = std::clamp( testMastery[0] > -2 ? testMastery[0] : masteryOf( hero.skills, 29 ), -1, 4 );
+                if ( const int32_t share = ( necromancyMastery >= 0 ? std::array<int32_t, 5>{ 10, 15, 20, 25, 30 }[static_cast<size_t>( necromancyMastery )] : 0 )
+                                           + Game::ArtifactEffects::skillBonus( hero.equipped, 29 );
+                     share > 0 ) {
+                    static constexpr std::array<int32_t, 6> limit{ 40, 40, 80, 120, 160, 200 };
+                    const int32_t base = limit[static_cast<size_t>( necromancyMastery + 1 )];
+                    const int32_t cap = base + ( level - 1 ) * base / 10;
                     int64_t strength = 0;
                     int32_t eligible = 0;
                     for ( size_t slot = 0; slot < 7; ++slot ) {
                         const int32_t creature = report.creature[1][slot];
                         if ( creature < 0 || report.lost[1][slot] <= 0 || unliving( creature ) )
                             continue;
-                        const int64_t share = static_cast<int64_t>( report.lost[1][slot] ) * AdvActor::creatureStrength( creature ) * percent[static_cast<size_t>( mastery )] / 100;
-                        if ( share > 0 ) {
-                            strength += share;
+                        const int64_t part = static_cast<int64_t>( report.lost[1][slot] ) * AdvActor::creatureStrength( creature ) * std::min( share, 100 ) / 100;
+                        if ( part > 0 ) {
+                            strength += part;
                             eligible += report.lost[1][slot];
                         }
                     }
@@ -19105,24 +20727,40 @@ namespace Game
                 std::cout << "Battle won: " << gained << " experience, now " << state.experience << " (level " << levelOfExperience( state.experience ) << ")" << std::endl;
             }
             // C12d: the artifacts the beaten hero carried (FUN_007FC1F0 takes each loser's pack and equipment) go to the winner's pack, with the "Spoils of War"
-            // message (post_combat_booty; 🟡 the original has them dragged onto a portrait - here they land in the backpack).
-            if ( playedWon && defenderHero >= 0 && heroPlayer < kingdom.heroes.size() ) {
-                if ( Kingdom::HeroState * beaten = heroStateOf( defenderHero ); beaten != nullptr ) {
+            // message (post_combat_booty). I10: and every beaten stack's pack - its other heroes' and creatures', and what a monster army took
+            // from a beaten player (H4Map::ArmyStack::artifacts).
+            if ( playedWon && !enemyGaveUp && heroPlayer < kingdom.heroes.size() ) {
+                std::vector<std::string> booty;
+                if ( Kingdom::HeroState * beaten = defenderHero >= 0 ? heroStateOf( defenderHero ) : nullptr ) {
                     // I1: its pack and its worn slots.
-                    std::vector<std::string> booty = beaten->artifacts;
+                    booty = beaten->artifacts;
                     for ( std::string & worn : beaten->equipped )
                         if ( !worn.empty() )
                             booty.push_back( std::exchange( worn, std::string() ) );
                     beaten->artifacts.clear();
-                    kingdom.heroes[heroPlayer].artifacts.insert( kingdom.heroes[heroPlayer].artifacts.end(), booty.begin(), booty.end() );
+                    for ( Kingdom::HeroState::ArmySlot & slot : beaten->army ) {
+                        if ( slot.hero && slot.heroIndex >= 0 && slot.heroIndex != defenderHero )
+                            if ( Kingdom::HeroState * rider = heroStateOf( slot.heroIndex ) ) {
+                                booty.insert( booty.end(), rider->artifacts.begin(), rider->artifacts.end() );
+                                rider->artifacts.clear();
+                                for ( std::string & worn : rider->equipped )
+                                    if ( !worn.empty() )
+                                        booty.push_back( std::exchange( worn, std::string() ) );
+                            }
+                        booty.insert( booty.end(), slot.artifacts.begin(), slot.artifacts.end() );
+                        slot.artifacts.clear();
+                    }
+                }
+                if ( defender != nullptr ) {
+                    booty.insert( booty.end(), defender->artifacts.begin(), defender->artifacts.end() );
+                    defender->artifacts.clear();
+                }
+                if ( !booty.empty() ) {
                     std::cout << "Spoils of war: " << booty.size() << " artifacts" << std::endl;
-                    if ( !booty.empty() && std::getenv( "H4_COMBAT_SHOT" ) == nullptr )
-                        Game::showAdventureMessage( Game::Town::stringsText( "post_combat_booty_title" ),
-                                                    Game::Town::stringsText( booty.size() == 1 ? "post_combat_booty_text_singular" : "post_combat_booty_text_plural" ), {}, booty );
-                    // I9: spoils that complete a set of parts join them.
-                    if ( !playingArmy )
-                        Game::Inventory::combineAndAnnounce( kingdom.heroes[heroPlayer].equipped, kingdom.heroes[heroPlayer].artifacts,
-                                                             std::getenv( "H4_COMBAT_SHOT" ) != nullptr );
+                    // I10 (ARTIFACTS.md 8): FUN_007FD530 -> a human winner's booty dialog (FUN_00674E90): each spoil dropped on a ring goes to that
+                    // member (FUN_00642F80: a hero as a find, worn when a slot is free; a creature into its pack's front); OK (FUN_006760D0) and a
+                    // computer's win give the rest to the army's first living hero, else its first hero, else its first stack (FUN_007FB560).
+                    handOutBooty( std::move( booty ), std::getenv( "H4_COMBAT_SHOT" ) == nullptr, {}, {} );
                 }
             }
             // The loser leaves the map.
@@ -19142,6 +20780,84 @@ namespace Game
                     sinkShipAt( defender->level, defender->row, defender->col );
                 if ( defenderHero >= 0 && static_cast<size_t>( defenderHero ) < map.heroes.size() )
                     hideHero( static_cast<size_t>( defenderHero ) );
+                // C17e (COMBAT.md 32): the enemy that retreated or surrendered goes to its town (report.town, its owner's): its heroes into the
+                // garrison, a surrender's creatures too (a retreat's are lost), and the surrender's gold moves to the played player (FUN_00579A30).
+                if ( enemyGaveUp && defenderHero >= 0 && static_cast<size_t>( defenderHero ) < map.heroes.size() ) {
+                    const uint8_t enemyPlayer = map.heroes[static_cast<size_t>( defenderHero )].player;
+                    H4Map::PlacedObject * home = nullptr;
+                    for ( const Town & town : towns )
+                        if ( town.owner == enemyPlayer && ( town.name.empty() ? Game::townName( town.faction ) : town.name ) == report.town )
+                            home = &map.objects[town.object];
+                    const auto intoGarrison = [&]( const std::pair<int32_t, int32_t> & stack ) {
+                        if ( home == nullptr )
+                            return;
+                        for ( auto & slot : home->townGarrison )
+                            if ( stack.first >= 0 && slot.first == stack.first ) {
+                                slot.second += stack.second;
+                                return;
+                            }
+                        for ( auto & slot : home->townGarrison )
+                            if ( slot.first < 0 ) {
+                                slot = stack;
+                                return;
+                            }
+                    };
+                    intoGarrison( { H4Map::PlacedObject::TOWN_GARRISON_HERO, defenderHero } );
+                    if ( report.outcome == Game::CombatOutcome::ENEMY_SURRENDERED ) {
+                        std::map<int32_t, int32_t> survivors;
+                        for ( size_t slot = 0; slot < 7; ++slot )
+                            if ( report.creature[1][slot] >= 0 && report.left[1][slot] > 0 )
+                                survivors[report.creature[1][slot]] += report.left[1][slot];
+                        for ( const auto & [creature, count] : survivors )
+                            intoGarrison( { creature, count } );
+                        if ( heroPlayer < kingdom.materials.size() )
+                            kingdom.materials[heroPlayer][H4Map::MATERIAL_GOLD] += report.goldPaid;
+                        if ( enemyPlayer < kingdom.materials.size() )
+                            kingdom.materials[enemyPlayer][H4Map::MATERIAL_GOLD] = std::max( 0, kingdom.materials[enemyPlayer][H4Map::MATERIAL_GOLD] - report.goldPaid );
+                    }
+                    std::cout << "The enemy " << ( report.outcome == Game::CombatOutcome::ENEMY_SURRENDERED ? "surrendered" : "retreated" ) << " to "
+                              << ( home != nullptr ? report.town : std::string( "nowhere" ) ) << ( report.goldPaid > 0 ? ", paying " + std::to_string( report.goldPaid ) + " gold" : std::string() )
+                              << std::endl;
+                }
+                // C17e (COMBAT.md 32): a beaten enemy hero is captured (FUN_007FDE50): held in the prison of the winner's town nearest the battle (in a
+                // straight line; every town has its prison), told by combat_results_prisoner.misc; a winner without a town captures nobody.
+                if ( report.outcome == Game::CombatOutcome::WON && defenderHero >= 0 && static_cast<size_t>( defenderHero ) < map.heroes.size() ) {
+                    const Town * prison = nullptr;
+                    int64_t nearest = -1;
+                    for ( const Town & town : towns ) {
+                        // A siege: the town fought for, whoever holds it yet (it is taken right after).
+                        if ( siegePrison >= 0 ) {
+                            if ( static_cast<int32_t>( town.object ) == siegePrison ) {
+                                prison = &town;
+                                break;
+                            }
+                            continue;
+                        }
+                        if ( town.owner != heroPlayer )
+                            continue;
+                        const int64_t dr = town.row - heroRow, dc = town.col - heroCol;
+                        if ( nearest < 0 || dr * dr + dc * dc < nearest ) {
+                            nearest = dr * dr + dc * dc;
+                            prison = &town;
+                        }
+                    }
+                    if ( prison != nullptr ) {
+                        map.objects[prison->object].townPrisoners.push_back( defenderHero );
+                        const std::string townName = prison->name.empty() ? Game::townName( prison->faction ) : prison->name;
+                        std::string text = Game::Town::stringsText( "combat_results_prisoner.misc" );
+                        std::string names = heroDisplayName( map.heroes[static_cast<size_t>( defenderHero )], map.gameSeed );
+                        for ( const int32_t other : siegeOtherHeroes )
+                            if ( other >= 0 && static_cast<size_t>( other ) < map.heroes.size() ) {
+                                map.objects[prison->object].townPrisoners.push_back( other );
+                                hideHero( static_cast<size_t>( other ) );
+                                names += ", " + heroDisplayName( map.heroes[static_cast<size_t>( other )], map.gameSeed );
+                            }
+                        text = replaceToken( replaceToken( text, "%town", townName ), "%heroes", names );
+                        std::cout << "Captured: " << text << std::endl;
+                        if ( std::getenv( "H4_COMBAT_SHOT" ) == nullptr && std::getenv( "H4_AUTO_YES" ) == nullptr )
+                            Game::showAdventureMessage( "", text, {} );
+                    }
+                }
                 if ( defender != nullptr ) {
                     defender->creatures.clear();
                     defender->slots.clear();
@@ -19149,6 +20865,70 @@ namespace Game
                 }
             }
             if ( !playedWon ) {
+                // I10 (ARTIFACTS.md 8): beaten in the field, the played army's artifacts - its heroes' worn and carried, its creatures' packs
+                // (FUN_007FC1F0 for every stack) - go to the winner (FUN_007FB560): its first living hero as finds, or a monster army's
+                // stacks carry them (their spoils for whoever beats them). Both sides dead: everything both carried goes into an artifact pile
+                // (FUN_00433750 finds one on the tile or FUN_004324C0 makes "Internal Artifact Pile Land" / "Ocean", FUN_00432A00 fills it).
+                if ( report.outcome == Game::CombatOutcome::LOST || report.outcome == Game::CombatOutcome::BOTH_DIED ) {
+                    std::vector<std::string> lost;
+                    for ( ArmySlotInfo & slot : army ) {
+                        if ( slot.hero )
+                            if ( Kingdom::HeroState * fallen = heroStateOf( slotHero( slot ) ) ) {
+                                lost.insert( lost.end(), fallen->artifacts.begin(), fallen->artifacts.end() );
+                                fallen->artifacts.clear();
+                                for ( std::string & worn : fallen->equipped )
+                                    if ( !worn.empty() )
+                                        lost.push_back( std::exchange( worn, std::string() ) );
+                            }
+                        lost.insert( lost.end(), slot.artifacts.begin(), slot.artifacts.end() );
+                        slot.artifacts.clear();
+                    }
+                    Kingdom::HeroState * victor = defenderHero >= 0 ? heroStateOf( defenderHero ) : nullptr;
+                    if ( report.outcome == Game::CombatOutcome::BOTH_DIED ) {
+                        if ( victor != nullptr ) {
+                            lost.insert( lost.end(), victor->artifacts.begin(), victor->artifacts.end() );
+                            victor->artifacts.clear();
+                            for ( std::string & worn : victor->equipped )
+                                if ( !worn.empty() )
+                                    lost.push_back( std::exchange( worn, std::string() ) );
+                            for ( Kingdom::HeroState::ArmySlot & slot : victor->army ) {
+                                lost.insert( lost.end(), slot.artifacts.begin(), slot.artifacts.end() );
+                                slot.artifacts.clear();
+                            }
+                        }
+                        if ( defender != nullptr ) {
+                            lost.insert( lost.end(), defender->artifacts.begin(), defender->artifacts.end() );
+                            defender->artifacts.clear();
+                        }
+                        if ( !lost.empty() ) {
+                            const bool atSea = heroPlayer < kingdom.heroes.size() && kingdom.heroes[heroPlayer].aboard();
+                            const auto existing = std::find_if( map.objects.begin(), map.objects.end(), [&]( const H4Map::PlacedObject & object ) {
+                                return object.majorType == "artifact_pile" && object.level == viewLevel && object.row == heroRow - 1 && object.col == heroCol - 1;
+                            } );
+                            if ( existing != map.objects.end() )
+                                existing->contentArtifacts.insert( existing->contentArtifacts.end(), lost.begin(), lost.end() );
+                            else {
+                                H4Map::PlacedObject pile;
+                                pile.name = atSea ? "Internal.Artifact Pile Ocean" : "Internal.Artifact Pile Land";
+                                pile.majorType = "artifact_pile";
+                                pile.row = heroRow - 1;
+                                pile.col = heroCol - 1;
+                                pile.level = viewLevel;
+                                pile.contentArtifacts = lost;
+                                map.objects.push_back( std::move( pile ) );
+                            }
+                            std::cout << "Both sides fell: " << lost.size() << " artifacts left in a pile at " << heroRow << "," << heroCol << std::endl;
+                        }
+                        lost.clear();
+                    }
+                    if ( victor != nullptr && !victor->dead )
+                        for ( const std::string & artifact : lost )
+                            Game::Inventory::give( victor->equipped, victor->artifacts, artifact, !Game::Inventory::isPotion( artifact ) );
+                    else if ( defender != nullptr )
+                        defender->artifacts.insert( defender->artifacts.end(), lost.begin(), lost.end() );
+                    if ( !lost.empty() )
+                        std::cout << "The winner takes " << lost.size() << " artifacts" << std::endl;
+                }
                 // The played army lost everything (its hero fell, or all its creatures did).
                 if ( heroPlayed )
                     hideHero( kingdom.activeHero );
@@ -19450,6 +21230,7 @@ namespace Game
             armyScreenPick.reset();
             if ( armySplit ) {
                 savedViewCenter = viewCenter;
+                guardCheckOnBuild = true; // G6: FUN_00529050 asks the zones for the army
                 return splitArmy(); // the new army joins the map
             }
             if ( pick && *pick < ownHeroes.size() + ownArmies.size() ) {
@@ -19470,8 +21251,10 @@ namespace Game
             }
             if ( playedLeaderChanged() ) {
                 savedViewCenter = viewCenter;
+                guardCheckOnBuild = true; // G6
                 return -6;
             }
+            guardCheckPending = true; // G6: FUN_00529050 - the army screen closed, the zones are asked for the army
             drawFrame();
             drawArmyList( false );
             drawArmyInfo( false );
@@ -19601,6 +21384,13 @@ namespace Game
                 const char * spec = captureCorner.c_str() + colon + 1;
                 const char * comma = std::strchr( spec, ',' );
                 const TileCoord target{ std::atoi( spec ), comma != nullptr ? std::atoi( comma + 1 ) : 1 };
+                // H4_TEST_PATH_FROM=<row>,<col>: the hero is put on that tile first and the shroud lifted (a path over a bridge
+                // the starting hero cannot see).
+                if ( const char * from = std::getenv( "H4_TEST_PATH_FROM" ) ) {
+                    occupied.erase( TileCoord{ heroRow, heroCol } );
+                    std::sscanf( from, "%d,%d", &heroRow, &heroCol );
+                    pathSight = nullptr;
+                }
                 const std::vector<TileCoord> path = planPath( target );
                 shownPath.assign( path.begin(), path.end() );
                 shownDestination = target;
@@ -19608,8 +21398,17 @@ namespace Game
                 std::cout << "path from " << heroRow << "," << heroCol << " to " << target.row << "," << target.col << ": " << path.size() << " tiles, "
                           << arrowScene.entries.size() << " arrows:";
                 for ( const TileCoord & step : path )
-                    std::cout << " " << step.row << "," << step.col;
+                    std::cout << " " << step.row << "," << step.col << ( step.plane != 0 ? "^deck" : "" );
                 std::cout << std::endl;
+                // G3b: the tiles whose arrow is yellow (a seen enemy army reaches them).
+                {
+                    const size_t reachSize = static_cast<size_t>( map.levels[static_cast<size_t>( heroLevel )].size() );
+                    std::cout << "  yellow:";
+                    for ( const TileCoord & step : path )
+                        if ( guardReach.size() == reachSize * reachSize && guardReach[static_cast<size_t>( step.row ) * reachSize + static_cast<size_t>( step.col )] != 0 )
+                            std::cout << " " << step.row << "," << step.col;
+                    std::cout << std::endl;
+                }
                 viewCenter = tileTopPixel( heroRow, heroCol );
                 // "path:<row>,<col>@<row>,<col>" centres on that tile instead (a stretch of the path
                 // far from the hero, such as a bridge).
@@ -19646,6 +21445,19 @@ namespace Game
                           << shownDestination.row << "," << shownDestination.col << ", " << arrowScene.entries.size() << " arrows, army speed "
                           << Configuration::instance().armySpeedPercent() << "% (position " << Configuration::instance().getArmySpeed() << ") = " << heroFrameMs << " ms a frame, " << tileWalkMs << " ms a tile" << std::endl;
                 viewCenter = tileTopPixel( heroRow, heroCol );
+                // G3: the walk ended in a guard's zone - the guard steps up and attacks (reported, then as an attack below).
+                if ( !armyToFight )
+                    if ( std::optional<GuardWalk> attack = attackingGuard() ) {
+                        std::cout << "a guard attacks: the " << ( attack->enemy.hero ? "hero " + std::to_string( *attack->enemy.hero ) : "army " + std::to_string( *attack->enemy.army ) )
+                                  << ", " << attack->steps.size() << " steps" << std::endl;
+                        if ( attack->enemy.army ) // G4: its post
+                            guardTrail = std::pair<size_t, std::vector<TileCoord>>{ *attack->enemy.army,
+                                                                                   { TileCoord{ map.armies[*attack->enemy.army].row, map.armies[*attack->enemy.army].col } } };
+                        while ( !attack->steps.empty() )
+                            stepGuard( *attack );
+                        armyToFight = attack->enemy;
+                        guardAttacks = true;
+                    }
                 // The walk ended in front of an enemy army: the attack (C1), reported; with H4_COMBAT_SHOT the battle
                 // screen opens, is saved there and left.
                 if ( armyToFight ) {
@@ -19654,11 +21466,33 @@ namespace Game
                     if ( std::getenv( "H4_COMBAT_SHOT" ) != nullptr ) {
                         Game::CombatSetup battle;
                         battle.attacker = playedCombatArmy();
-                        if ( armyToFight->army )
-                            for ( const auto & [creature, count] : map.armies[*armyToFight->army].creatures )
+                        // C17e: an enemy hero as the game's own battle below takes it - its army record on its tile, its player, its way out.
+                        H4Map::ArmyStack * record = armyToFight->army ? &map.armies[*armyToFight->army] : nullptr;
+                        const int32_t foeHero = armyToFight->hero ? static_cast<int32_t>( *armyToFight->hero ) : -1;
+                        if ( foeHero >= 0 ) {
+                            const H4Map::Hero & hero = map.heroes[static_cast<size_t>( foeHero )];
+                            battle.defender.name = "hero " + hero.keyword;
+                            battle.defender.player = hero.player;
+                            battle.defender.hero = true;
+                            for ( H4Map::ArmyStack & stack : map.armies )
+                                if ( stack.hasHero && stack.level == hero.level && stack.row == hero.row && stack.col == hero.col )
+                                    record = &stack;
+                        }
+                        else if ( record != nullptr )
+                            battle.defender.player = record->player;
+                        if ( record != nullptr )
+                            for ( const auto & [creature, count] : record->creatures )
                                 battle.defender.creatures.emplace_back( creature, count );
-                        if ( armyToFight->army )
-                            mapCombatArmy( battle.defender, &map.armies[*armyToFight->army], -1 );
+                        mapCombatArmy( battle.defender, record, foeHero );
+                        if ( battle.defender.player < 6 ) {
+                            // C16e: the original's choice and refusals (retreatChoice).
+                            battle.defender.retreatStatus = battle.defender.surrenderStatus
+                                = retreatChoice( battle.defender.player, heroLevel, heroRow, heroCol, -1, battle.defender.retreatTown );
+                            if ( battle.defender.player < kingdom.materials.size() )
+                                battle.defender.gold = kingdom.materials[battle.defender.player][H4Map::MATERIAL_GOLD];
+                            std::cout << "  the enemy's way out: " << ( battle.defender.retreatTown.empty() ? std::string( "none" ) : battle.defender.retreatTown ) << ", "
+                                      << battle.defender.gold << " gold" << std::endl;
+                        }
                         battle.terrain = map.levels[static_cast<size_t>( heroLevel )].at( heroRow, heroCol ).terrainCode & 0x1F;
                         battle.map = &map;
                         battle.level = heroLevel;
@@ -19673,17 +21507,32 @@ namespace Game
                         Game::CombatReport report;
                         // K6: Charm and Diplomacy first, as in the game's own battle below.
                         // C17: then the enemy may turn to flee, as in the game's own battle below.
-                        const bool allJoined = charmAndDiplomacy( *armyToFight, armyToFight->army ? &map.armies[*armyToFight->army] : nullptr, battle );
-                        if ( enemyRuns( *armyToFight, battle ) )
+                        // G3: not when a guard attacks.
+                        const bool attackedByGuard = std::exchange( guardAttacks, false );
+                        const bool allJoined = !attackedByGuard && charmAndDiplomacy( *armyToFight, armyToFight->army ? &map.armies[*armyToFight->army] : nullptr, battle );
+                        if ( !attackedByGuard && enemyRuns( *armyToFight, battle ) )
                             report.outcome = Game::CombatOutcome::WON;
+                        else if ( const char * forced = std::getenv( "H4_TEST_BATTLE_OUTCOME" ); forced != nullptr && !allJoined ) {
+                            report.outcome = std::string( forced ) == "won" ? Game::CombatOutcome::WON : Game::CombatOutcome::LOST;
+                            // G4 (tests only): a lost battle leaves the enemy whole, so a guard survives to walk back.
+                            if ( report.outcome == Game::CombatOutcome::LOST && record != nullptr )
+                                for ( size_t k = 0; k < record->creatures.size() && k < 7; ++k ) {
+                                    report.creature[1][k] = record->creatures[k].first;
+                                    report.left[1][k] = record->creatures[k].second;
+                                }
+                        }
                         else if ( !allJoined ) {
-                            Game::showCombatScreen( battle, &report );
+                            showBattle( battle, report );
                             clearBattleBonuses();
                         }
                         // C12b headless: H4_COMBAT_END makes the battle's result apply, and the map's state is reported.
                         bool handOver = false;
-                        H4Map::ArmyStack * fought = armyToFight->army ? &map.armies[*armyToFight->army] : nullptr;
-                        const bool applied = applyBattleResult( report, fought, -1, handOver );
+                        H4Map::ArmyStack * fought = record;
+                        const bool applied = applyBattleResult( report, fought, foeHero, handOver );
+                        if ( attackedByGuard ) { // G4 headless: the walk back at once
+                            queueGuardReturn();
+                            returnGuardNow();
+                        }
                         takePendingLevelUps(); // K1
                         if ( applied ) {
                             std::cout << "Result applied (" << ( handOver ? "the played army is gone" : "the played army stays" ) << "): army slots";
@@ -20245,6 +22094,11 @@ namespace Game
                     if ( id == skill )
                         return mastery;
                 return -1;
+            };
+            // I4: a hero's recruiting discount, its worn artifacts' best (FUN_007266D0).
+            context.heroRecruitDiscount = [&]( const int32_t index ) {
+                const Kingdom::HeroState * state = heroStateOf( index );
+                return state != nullptr && !state->dead ? Game::ArtifactEffects::creatureDiscount( state->equipped ) : 0;
             };
             // K5 (SKILLS.md 12): governors. The rows' heroes join the town by themselves (FUN_006420B0 over both rows).
             // The rows' heroes are kept as the screen's (kingdom.townScreenHeroes) so they stay in play while they change rows.
@@ -21028,12 +22882,12 @@ namespace Game
                 for ( const int32_t index : townHeroes() ) {
                     const Kingdom::HeroState * state = casterState( index );
                     // K8: vtable +0x6C (FUN_0072DC10) - known and within the school mastery.
-                    if ( state == nullptr || state->spells.count( spell ) == 0 || !Game::Spells::masteryAllows( spell, masteryOf( state->skills, 4 + info.school ) ) )
+                    if ( state == nullptr || !state->canCast( spell ) ) // I4: a worn tome or scroll counts (FUN_0072DC10)
                         continue;
                     const H4Map::Hero & hero = map.heroes[static_cast<size_t>( index )];
                     const int32_t level = levelOfExperience( std::max( state->experience, experienceForLevel( hero.startLevel ) ) );
                     const int32_t percent = Game::Spells::powerPercent( spell, masteryOf( state->skills, Game::Spells::powerSkill( info.school ) ), masteryOf( state->skills, 32 ),
-                                                                        ownerSpellBonus( hero.player, info.school ) );
+                                                                        ownerSpellBonus( hero.player, info.school ) + Game::ArtifactEffects::spellPower( state->equipped, spell ) ); // I5
                     const int32_t power = Game::Spells::power( spell, level, percent );
                     // A summoning spell's power buys its creature at its experience value, at least one
                     // (FUN_00865200); otherwise %creatures and %lives are the power counted in them.
@@ -22038,11 +23892,19 @@ namespace Game
                         }
                         // C16a: H4_TEST_SIEGE=<creature id>,<count>[,<tier 0-3>] puts that stack in a town's garrison first (and builds
                         // its walls up to that tier: 1 Fort, 2 Citadel, 3 Castle).
-                        if ( const char * siege = std::getenv( "H4_TEST_SIEGE" ); siege != nullptr && map.objects[objectIndex].townReady ) {
+                        if ( const char * siege = std::getenv( "H4_TEST_SIEGE" ); siege != nullptr && map.objects[objectIndex].majorType == "garrison" ) {
+                            int32_t creature = -1, count = 0;
+                            std::sscanf( siege, "%d,%d", &creature, &count );
+                            map.objects[objectIndex].guards = { { static_cast<uint16_t>( creature ), static_cast<uint16_t>( count ) } };
+                        }
+                        else if ( const char * townSiege = std::getenv( "H4_TEST_SIEGE" ); townSiege != nullptr && map.objects[objectIndex].townReady ) {
                             int32_t creature = -1, count = 0, tier = -1;
-                            std::sscanf( siege, "%d,%d,%d", &creature, &count, &tier );
+                            std::sscanf( townSiege, "%d,%d,%d", &creature, &count, &tier );
                             map.objects[objectIndex].townGarrison[0] = { creature, count };
                             static constexpr std::array<int32_t, 3> walls{ Game::Town::FORT, Game::Town::CITADEL, Game::Town::CASTLE };
+                            if ( tier == 0 ) // no walls at all
+                                for ( const int32_t wall : walls )
+                                    map.objects[objectIndex].townBuilt &= ~Game::Town::bit( wall );
                             for ( int32_t level = 0; level < tier && level < 3; ++level )
                                 Game::Town::markBuilt( map.objects[objectIndex], walls[static_cast<size_t>( level )] );
                         }
@@ -22531,13 +24393,14 @@ namespace Game
                         if ( visitDialog
                              && ( ( before.majorType == "creature_bank" && std::getenv( "H4_TEST_BANK" ) != nullptr )
                                   || ( !before.guards.empty() && ( before.majorType == "mine" || before.majorType == "abandoned_mine" || before.majorType == "creature_dwelling" )
-                                       && std::getenv( "H4_TEST_GUARDED" ) != nullptr && std::string( std::getenv( "H4_TEST_GUARDED" ) ) != "3" )
-                                  || ( before.majorType == "coliseum" && std::getenv( "H4_TEST_GUARDED" ) != nullptr ) ) ) {
+                                       && std::getenv( "H4_TEST_GUARDED" ) != nullptr && std::string( std::getenv( "H4_TEST_GUARDED" ) ) < "3" )
+                                  || ( before.majorType == "coliseum" && std::getenv( "H4_TEST_GUARDED" ) != nullptr && std::string( std::getenv( "H4_TEST_GUARDED" ) ) != "4" )
+                                  || ( before.majorType == "subterranean_gate" && std::getenv( "H4_TEST_GUARDED" ) != nullptr && std::string( std::getenv( "H4_TEST_GUARDED" ) ) == "4" ) ) ) {
                             const std::function<void()> dialog = std::move( visitDialog );
                             visitDialog = nullptr;
                             dialog();
                             std::cout << "Visit test: after the fight - owner " << static_cast<int32_t>( map.objects[objectIndex].owner ) << ", guards "
-                                      << map.objects[objectIndex].guards.size() << std::endl;
+                                      << map.objects[objectIndex].guards.size() << ( armyToFight ? ", a fight is next" : "" ) << std::endl;
                         }
                         const H4Map::PlacedObject & after = map.objects[objectIndex];
                         const Kingdom::HeroState & heroAfter = kingdom.heroes[heroPlayer];
@@ -22980,6 +24843,7 @@ namespace Game
                         hoverTile = hovered;
                         hoverPath.clear();
                         if ( onMap ) {
+                            updateGuardZones(); // G1: the threat area the cursor shows
                             const std::vector<TileCoord> path = planPath( hovered );
                             hoverPath.assign( path.begin(), path.end() );
                         }
@@ -22995,6 +24859,100 @@ namespace Game
                 updateCursor( pan.step );
 
                 const bool heroChanged = advanceHero( now, viewMoved );
+                // G3: a walk that has just ended asks the zones (the move's end, FUN_00546D50 -> FUN_004F81E0); a guard that attacks
+                // steps up beside the army a tile at a time, then the battle (armyToFight, with guardAttacks).
+                if ( heroPhase == HeroPhase::Stand && lastHeroPhase != HeroPhase::Stand )
+                    guardCheckPending = true;
+                lastHeroPhase = heroPhase;
+                guardClock = now;
+                // G3b: the guard faces where it goes - its next step, then the army it attacks - and holds that a moment before the
+                // battle (two tiles' walking time).
+                const auto faceArmy = [&]( GuardWalk & walk ) {
+                    walk.facing = facingOf( heroRow - walk.at.row, heroCol - walk.at.col );
+                    walk.nextMs = now + static_cast<uint32_t>( tileWalkMs ) * 2;
+                };
+                const auto startStep = [&]( GuardWalk & walk ) {
+                    walk.to = walk.steps.front();
+                    walk.facing = facingOf( walk.to.row - walk.at.row, walk.to.col - walk.at.col );
+                    walk.walking = true;
+                    walk.stepStart = now;
+                };
+                // G4: a guard to walk back after the battle (pendingGuardReturn), drawn walking like the attack; off this level at once.
+                if ( !guardWalk && pendingGuardReturn && heroPhase == HeroPhase::Stand ) {
+                    const size_t index = pendingGuardReturn->army;
+                    if ( index < map.armies.size() && map.armies[index].level == viewLevel && !pendingGuardReturn->steps.empty() ) {
+                        const H4Map::ArmyStack & stack = map.armies[index];
+                        GuardWalk walk;
+                        walk.enemy = { std::nullopt, index };
+                        walk.steps = pendingGuardReturn->steps;
+                        walk.returning = true;
+                        walk.resource = AdvActor::creatureResource( AdvActor::leaderCreature( stack.creatures, stack.slots ) );
+                        walk.at = TileCoord{ stack.row, stack.col };
+                        pendingGuardReturn.reset();
+                        startStep( walk );
+                        guardWalk = std::move( walk );
+                        armiesSeenChanged = true;
+                    }
+                    else
+                        returnGuardNow();
+                }
+                if ( guardWalk ) {
+                    pendingPath.clear(); // the army waits for the attack
+                    GuardWalk & walk = *guardWalk;
+                    if ( heroPhase == HeroPhase::Stand ) {
+                        if ( walk.walking ) {
+                            sceneChanged = true;
+                            if ( now - walk.stepStart >= static_cast<uint32_t>( tileWalkMs ) ) {
+                                stepGuard( walk );
+                                walk.at = walk.to;
+                                walk.walking = false;
+                                if ( !walk.steps.empty() )
+                                    startStep( walk );
+                                else if ( walk.returning ) {
+                                    // G4: home - FUN_00547230 turns it to SE / SW; no battle.
+                                    guardHome( *walk.enemy.army, walk.facing );
+                                    guardWalk.reset();
+                                    armiesSeenChanged = true;
+                                }
+                                else
+                                    faceArmy( walk );
+                            }
+                        }
+                        else if ( now >= walk.nextMs ) {
+                            armyToFight = walk.enemy;
+                            guardAttacks = true;
+                            guardWalk.reset();
+                            armiesSeenChanged = true; // back into the scene where it stands
+                        }
+                    }
+                }
+                else if ( guardCheckPending && heroPhase == HeroPhase::Stand && pendingPath.empty() && !armyToFight && !armyToMeet && !visitDialog && townToOpen < 0 ) {
+                    guardCheckPending = false;
+                    if ( std::optional<GuardWalk> attack = attackingGuard() ) {
+                        if ( attack->enemy.army ) {
+                            const H4Map::ArmyStack & stack = map.armies[*attack->enemy.army];
+                            attack->resource = AdvActor::creatureResource( AdvActor::leaderCreature( stack.creatures, stack.slots ) );
+                            attack->at = TileCoord{ stack.row, stack.col };
+                            const std::vector<int32_t> facings = ObjectRenderer::placementFacings( map );
+                            if ( *attack->enemy.army < facings.size() )
+                                attack->facing = facings[*attack->enemy.army];
+                            if ( const auto turned = kingdom.armyFacings.find( static_cast<uint32_t>( *attack->enemy.army ) ); turned != kingdom.armyFacings.end() )
+                                attack->facing = turned->second;
+                            guardTrail = std::pair<size_t, std::vector<TileCoord>>{ *attack->enemy.army, { attack->at } };
+                        }
+                        if ( !attack->steps.empty() && attack->enemy.army )
+                            startStep( *attack );
+                        else {
+                            attack->steps.clear();
+                            faceArmy( *attack );
+                        }
+                        guardWalk = std::move( attack );
+                        armiesSeenChanged = true; // drawn on its own while it moves (addGuardEntries)
+                        shownPath.clear();
+                        shownDestination = TileCoord{ -1, -1 };
+                        buildArrowScene( shownPath );
+                    }
+                }
                 // An army came into sight or left it: the scene is built again (FOG_OF_WAR_PLAN.md F3).
                 if ( armiesSeenChanged ) {
                     armiesSeenChanged = false;
@@ -23113,6 +25071,7 @@ namespace Game
                     const EnemyArmy enemy = *armyToFight;
                     armyToFight.reset();
                     Game::CombatSetup battle;
+                    battle.bridge = std::exchange( armyToFightPlane, uint8_t{ 0 } ) == 1; // C16f: on a bridge's deck
                     battle.attacker = playedCombatArmy();
                     const H4Map::ArmyStack * defender = nullptr;
                     TileCoord enemyTile{ -1, -1 };
@@ -23136,6 +25095,15 @@ namespace Game
                         for ( const auto & [creature, count] : defender->creatures )
                             battle.defender.creatures.emplace_back( creature, count );
                     mapCombatArmy( battle.defender, defender, enemy.hero ? static_cast<int32_t>( *enemy.hero ) : -1 );
+                    // C17e: an enemy player's army knows its way out - its nearest town (in a straight line, as the played side's) and its gold, for
+                    // its retreat or surrender (COMBAT.md 32).
+                    if ( battle.defender.player < 6 ) {
+                        // C16e: the original's choice and refusals (retreatChoice).
+                        battle.defender.retreatStatus = battle.defender.surrenderStatus
+                            = retreatChoice( battle.defender.player, heroLevel, enemyTile.row, enemyTile.col, -1, battle.defender.retreatTown );
+                        if ( battle.defender.player < kingdom.materials.size() )
+                            battle.defender.gold = kingdom.materials[battle.defender.player][H4Map::MATERIAL_GOLD];
+                    }
                     if ( enemyTile.row >= 0 ) {
                         battle.terrain = map.levels[static_cast<size_t>( heroLevel )].at( enemyTile.row, enemyTile.col ).terrainCode & 0x1F;
                         battle.map = &map;
@@ -23187,10 +25155,14 @@ namespace Game
                         if ( const Kingdom::HeroState * state = enemy.hero ? heroStateOf( static_cast<int32_t>( *enemy.hero ) ) : nullptr )
                             std::cout << "Level-ups taken before the battle: the enemy hero is level " << state->level << std::endl;
                     }
+                    // G3: a guard attacking (FUN_00522560 with the guard as the attacker): Charm and Diplomacy need an attacker with an
+                    // owner and the flee question a defender without one, so neither is offered (ADVENTURE_MAP.md 64f). 🟡 The battle
+                    // still sets the played army out on the attacker's side.
+                    const bool attackedByGuard = std::exchange( guardAttacks, false );
                     // K6: Charm and Diplomacy before the fight (charmAndDiplomacy, SKILLS.md 16).
-                    const bool allJoined = charmAndDiplomacy( enemy, defender, battle );
+                    const bool allJoined = !attackedByGuard && charmAndDiplomacy( enemy, defender, battle );
                     // C17: the enemy may turn to flee (enemyRuns); letting it run is a won battle with nothing lost.
-                    const bool ran = enemyRuns( enemy, battle );
+                    const bool ran = !attackedByGuard && enemyRuns( enemy, battle );
                     Game::CombatReport report;
                     if ( ran )
                         report.outcome = Game::CombatOutcome::WON;
@@ -23204,14 +25176,15 @@ namespace Game
                                              : std::string( forced ) == "both" ? Game::CombatOutcome::BOTH_DIED
                                                                                : Game::CombatOutcome::LOST;
                         else
-                            Game::showCombatScreen( battle, &report );
+                            showBattle( battle, report );
                         clearBattleBonuses();
                     }
                     // M5a: the result's events - the heroes' (FUN_00809C20), then the armies' (FUN_00522E20): the winner's Victorious,
                     // the loser's Defeated, both Defeated when everyone died. 🟡 The heroes' attacker first; none after the enemy
                     // fled, joined or a battle left without a result.
                     const bool wasFought = !ran && !allJoined && report.outcome != Game::CombatOutcome::LEFT;
-                    const bool attackerWon = report.outcome == Game::CombatOutcome::WON;
+                    const bool attackerWon = report.outcome == Game::CombatOutcome::WON || report.outcome == Game::CombatOutcome::ENEMY_RETREATED
+                                             || report.outcome == Game::CombatOutcome::ENEMY_SURRENDERED;
                     const bool bothLost = report.outcome == Game::CombatOutcome::BOTH_DIED;
                     const size_t attackerEvent = attackerWon ? 2 : 1, defenderEvent = attackerWon || bothLost ? 1 : 2;
                     // C12b: the battle's result on the map (the survivors, the experience, the loser leaving).
@@ -23219,6 +25192,8 @@ namespace Game
                         bool handOver = false;
                         H4Map::ArmyStack * fought = enemy.army ? &map.armies[*enemy.army] : const_cast<H4Map::ArmyStack *>( defender );
                         const bool rebuild = applyBattleResult( report, fought, enemy.hero ? static_cast<int32_t>( *enemy.hero ) : -1, handOver );
+                        if ( attackedByGuard )
+                            queueGuardReturn(); // G4: walked back when the screen is up again
                         if ( wasFought ) {
                             heroEvents( true, attackerEvent );
                             heroEvents( false, defenderEvent );
@@ -23232,6 +25207,29 @@ namespace Game
                             std::_Exit( EXIT_SUCCESS ); // no teardown: a test run
                         }
                         takePendingLevelUps(); // K1: the battle's experience
+                        // C17g (FUN_00723E70 after FUN_00522560): a fight for a taken exit won - the army comes out where the enemy stood.
+                        if ( exitAfterFight ) {
+                            const Relocation to = *exitAfterFight;
+                            exitAfterFight.reset();
+                            if ( attackerWon && ( playingArmy || ( heroPlayed && kingdom.activeHero < map.heroes.size() && map.heroes[kingdom.activeHero].level >= 0 ) ) ) {
+                                AudioManager::PlaySound( AudioId::MISCELLANEOUS_TELEPORT_OUT );
+                                if ( playingArmy ) {
+                                    H4Map::ArmyStack & stack = map.armies[*kingdom.activeArmy];
+                                    stack.row = to.tile.row;
+                                    stack.col = to.tile.col;
+                                    stack.level = to.level;
+                                }
+                                else
+                                    placeHero( kingdom.activeHero, to.tile.row, to.tile.col, to.level );
+                                heroRow = to.tile.row;
+                                heroCol = to.tile.col;
+                                savedViewCenter.reset();
+                                AudioManager::PlaySound( AudioId::MISCELLANEOUS_TELEPORT_IN );
+                                std::cout << "Through the exit to " << to.tile.row << "," << to.tile.col << " on level " << to.level << std::endl;
+                                Cursor::Get().SetThemes( Cursor::POINTER, true );
+                                return to.level;
+                            }
+                        }
                         if ( rebuild ) {
                             Cursor::Get().SetThemes( Cursor::POINTER, true );
                             savedViewCenter = viewCenter;
@@ -23653,7 +25651,7 @@ namespace Game
                                 if ( !gate || caster.aboard() )
                                     refuse( gate || !blocked ? "no_town.spells" : "town_blocked_by_enemy.spells" );
                                 else {
-                                    caster.spellPointsLeft = caster.currentSpellPoints() - info.cost;
+                                    caster.spellPointsLeft = caster.currentSpellPoints() - caster.spellCost( spell );
                                     std::cout << heroDisplayName( casterHero, map.gameSeed ) << " casts " << info.name << " to " << gate->second.row << "," << gate->second.col
                                               << " (level " << gate->first << ")" << std::endl;
                                     AudioManager::PlaySound( AudioId::MISCELLANEOUS_TELEPORT_OUT );
@@ -23675,7 +25673,7 @@ namespace Game
                                 }
                             }
                             else if ( cast )
-                                caster.spellPointsLeft = caster.currentSpellPoints() - info.cost;
+                                caster.spellPointsLeft = caster.currentSpellPoints() - caster.spellCost( spell );
                             castFromPotion = false;
                             if ( cast ) {
                                 std::cout << heroDisplayName( casterHero, map.gameSeed ) << " casts " << info.name << " (spell points " << caster.currentSpellPoints()
@@ -24339,7 +26337,7 @@ namespace Game
                     // A3: the click casts the waiting spell on a valid army and spends its cost; elsewhere it does nothing.
                     if ( ( viewport & events.getMouseCursorPos() ) && heroPlayer < kingdom.heroes.size() && castMire( screenToTile( events.getMouseCursorPos() ) ) >= 0 ) {
                         Kingdom::HeroState & mireCaster = kingdom.heroes[heroPlayer];
-                        mireCaster.spellPointsLeft = mireCaster.currentSpellPoints() - Game::Spells::info( mapSpellTargeting ).cost;
+                        mireCaster.spellPointsLeft = mireCaster.currentSpellPoints() - mireCaster.spellCost( mapSpellTargeting );
                         mapSpellTargeting = -1;
                         shownCursor = -2;
                         drawArmyInfo( true );
@@ -25441,6 +27439,13 @@ namespace Game
                               { "artifacts.potions.Potion of Luck", "artifacts.potions.Potion of Healing", "artifacts.potions.Holy Water", "artifacts.potions.Vial of Acid",
                                 "artifacts.potions.Potion of Mana" },
                               gold, army, [&]( int32_t ) { return &face52; }, [&]( int32_t ) { return &face82; }, {} );
+        // I10: the spoils of a won battle (FUN_00674E90), six of them so the arrows scroll.
+        {
+            std::vector<std::string> booty{ "artifacts.weapons.Axe", "artifacts.armor.Chain Mail", "artifacts.potions.Potion of Luck", "artifacts.shields.Shield",
+                                            "artifacts.weapons.LongSword", "artifacts.potions.Holy Water" };
+            setObjectDialogPreview( "booty-dialog-preview.png" );
+            showBootyDialog( booty, army, [&]( int32_t ) { return &face52; }, {} );
+        }
         // A Conservatory of Chaos (its parchments, ADVENTURE_MAP.md 56e).
         {
             const auto parchment = []( const char * spellName ) {
@@ -25544,5 +27549,13 @@ namespace Game
         if ( !alignment.empty() )
             alignment[0] = static_cast<char>( std::toupper( static_cast<unsigned char>( alignment[0] ) ) );
         return alignment;
+    }
+}
+
+namespace Game
+{
+    std::string skillName( const int32_t skill, const int32_t mastery )
+    {
+        return skillDisplayName( skill, mastery );
     }
 }

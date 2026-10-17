@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <vector>
 
 #include "terrain_raster.h"
@@ -126,6 +127,11 @@ namespace ObjectRenderer
     // The facing each of map.armies stands in when placed: SE or SW, from one step of the game's
     // LCG per army (heroes4.exe FUN_005243A0, ADVENTURE_MAP.md 43q).
     std::vector<int32_t> placementFacings( const H4Map::MapData & map );
+
+    // G4 (docs/GUARD_PLAN.md): armies turned since placement - a guard back on its post faces the nearer of SE / SW (FUN_00547230,
+    // ADVENTURE_MAP.md 43q) - by map.armies index; addArmies uses these over the placement roll. The adventure screen keeps it in step
+    // with Kingdom::armyFacings (saved).
+    std::map<uint32_t, int32_t> & armyFacings();
 
     // `timeMs` is the animation clock (the game uses timeGetTime()): every object shows frame
     // (uint32)((phase + timeMs) * speed) / 1000 % frameCount. Objects outside the surface are culled.

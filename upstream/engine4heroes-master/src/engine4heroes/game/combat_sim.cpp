@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "combat_effects.h"
+#include "game_artifact_effects.h"
 #include "combat_melee.h"
 #include "game_spells.h"
 #include "game_town.h"
@@ -109,7 +110,7 @@ namespace
         else if ( !ranged && !attacker.figure.stack.hero && attacker.has( "ranged" ) && !attacker.has( "normal_melee" ) )
             attack *= 0.5; // 0x00970A90
         const double y = ranged ? a.rangedMultiplier : a.meleeMultiplier;
-        double z = t.defenseMultiplier;
+        double z = ranged && t.rangedDefenseMultiplier > 0 ? t.rangedDefenseMultiplier : t.defenseMultiplier; // I3
         if ( target.has( "insubstantial" ) )
             z *= 2;
         if ( ranged && target.has( "skeletal" ) )
@@ -202,6 +203,13 @@ namespace
             return;
         }
         unit.figure.wounds += back * hitPoints;
+    }
+
+    // A spell's cost for the caster: a hero's through its worn artifacts (FUN_00725300, ARTIFACTS.md 6a), a creature's the table's.
+    int32_t costOf( const Unit & caster, const int32_t spell )
+    {
+        const int32_t table = Game::Spells::info( spell ).cost;
+        return caster.figure.stack.hero ? Game::ArtifactEffects::spellCost( caster.figure.stack.equipped, spell, table ) : table;
     }
 
     // The caster's power with a spell it knows (FUN_0040CCD0); -1 when it does not know it.
@@ -302,7 +310,7 @@ namespace
         for ( const auto & [spell, power] : caster.figure.stack.spells ) {
             const Game::Spells::Info & info = Game::Spells::info( spell );
             // 🟡 The member's vtable +0 (may it cast the spell) taken as: it knows it and has the points.
-            if ( info.aiType < 0 || info.cost > caster.spellPoints )
+            if ( info.aiType < 0 || costOf( caster, spell ) > caster.spellPoints )
                 continue;
             Choice choice;
             choice.spell = spell;
@@ -455,7 +463,7 @@ namespace
     {
         const Game::Spells::Info & info = Game::Spells::info( choice.spell );
         const int32_t power = std::max( 0, powerOf( sim.units[casterIndex], choice.spell ) );
-        sim.units[casterIndex].spellPoints -= info.cost;
+        sim.units[casterIndex].spellPoints -= costOf( sim.units[casterIndex], choice.spell );
         const Unit caster = sim.units[casterIndex];
         // The value FUN_00845F40 passes on: power x spell strength for healing and resurrection, nothing for blessings and curses.
         const int32_t value = info.aiType == 0 || info.aiType == 1 ? 0 : static_cast<int32_t>( power * caster.spellStrength );
@@ -676,6 +684,10 @@ namespace CombatSim
                 unit.figure.slot = static_cast<int32_t>( slot );
                 unit.figure.stack = stack;
                 unit.figure.startCount = stack.count;
+                // ARTIFACTS.md 8b: a hero's own abilities include its worn artifacts' (t_hero vtable +0x68, FUN_00730DC0 -> FUN_00726870); the
+                // simulation has no battle effects, so the influences, lasting spells and the rest do not come in.
+                if ( stack.hero )
+                    unit.figure.stack.artifactAbilities = Game::ArtifactEffects::ownGrants( stack.equipped ).abilities;
                 if ( stack.hero )
                     unit.figure.shots = stack.archery >= 0 ? ( stack.archery > 3 ? 24 : 12 ) : 0; // FUN_0072A2F0
                 else if ( const Game::Town::CreatureInfo * creature = Game::Town::creatureInfoById( stack.creature ) )

@@ -220,6 +220,12 @@ namespace ObjectRenderer
         return facings;
     }
 
+    std::map<uint32_t, int32_t> & armyFacings()
+    {
+        static std::map<uint32_t, int32_t> facings;
+        return facings;
+    }
+
     void addArmies( Scene & scene, const H4Map::MapData & map, const int32_t level, const int32_t skipRow, const int32_t skipCol, const ArmyFilter & shown )
     {
         if ( level < 0 || level >= static_cast<int32_t>( map.levels.size() ) )
@@ -261,7 +267,8 @@ namespace ObjectRenderer
             }
             // Facing: SE or SW, rolled at placement (heroes4.exe FUN_005243A0, heroes included;
             // ADVENTURE_MAP.md 43q).
-            const int32_t facing = facings[index];
+            const auto turned = armyFacings().find( static_cast<uint32_t>( index ) );
+            const int32_t facing = turned != armyFacings().end() ? turned->second : facings[index];
             const AdvObject::Model * model = resource.empty() ? nullptr : AdvActor::objectModel( resource, {}, facing );
             if ( model == nullptr ) {
                 ++scene.missingModels;

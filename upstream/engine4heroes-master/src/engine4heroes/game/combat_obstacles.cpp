@@ -284,6 +284,12 @@ namespace
         static std::vector<uint8_t> cells;
         return cells;
     }
+    // C16f: the current battle is on a bridge (untouched cells blocked).
+    bool & bridgeNow()
+    {
+        static bool bridge = false;
+        return bridge;
+    }
 
     // The armies' formation slots (FUN_006246F0, DAT_00AAE8B8): seven {row, column} a side, then each
     // side's hero.
@@ -326,8 +332,10 @@ namespace
                     const uint8_t mask = field.presetCells[at];
                     if ( mask == 1 || mask == 2 )
                         _terrain[at] = 1;
-                    _offArea[at] = mask == 2 || mask == 0xFF;
-                    if ( mask == 0xFF )
+                    // C16f: on a bridge the deck (1) is off the battle area too (no obstacles on it) and the untouched cells (0) are blocked
+                    // (0x1C) - obstacles may still stand there as scenery.
+                    _offArea[at] = mask == 2 || mask == 0xFF || ( field.bridge && mask == 1 );
+                    if ( mask == 0xFF || ( field.bridge && mask == 0 ) )
                         _edge[at] = true;
                 }
             // C16a (COMBAT.md 30c), FUN_00562620: a siege's castle pieces stand first and are never removed; the cells under each
@@ -996,6 +1004,7 @@ namespace CombatObstacles
     {
         // K9: the battle's deck mask, for every later question about blocked cells (edgeCell).
         presetCellsNow() = field.presetCells;
+        bridgeNow() = field.bridge;
         if ( field.map.levels.empty() || catalog().empty() )
             return {};
         Placer placer( field, seed );
@@ -1025,7 +1034,7 @@ namespace CombatObstacles
         static const Grid grid;
         const std::vector<uint8_t> & preset = presetCellsNow();
         const size_t at = grid.index( row, col );
-        return at < preset.size() && preset[at] == 0xFF;
+        return at < preset.size() && ( preset[at] == 0xFF || ( bridgeNow() && preset[at] == 0 ) );
     }
 
     std::vector<uint8_t> footprint( const int32_t size )

@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -50,6 +51,7 @@ namespace CombatMelee
         double meleeMultiplier{ 1 };
         double rangedMultiplier{ 1 };
         double defenseMultiplier{ 1 };
+        double rangedDefenseMultiplier{ 0 }; // I3: a hero's against shots (its worn ranged defense), 0: the same as `defenseMultiplier`
     };
 
     // C10a: whether the figure's creature has the ability (its table keyword: "first_strike", "long_weapon", ...).
@@ -134,7 +136,15 @@ namespace CombatMelee
     bool canShoot( const CombatArmies::Armies & armies, size_t figure );
 
     // FUN_00570960: what a shot's damage is divided by - 2 beyond 39 cells, x2 through obstacles (13b).
+    // C16c (COMBAT.md 30i), FUN_0056FF60's wall part: the castle walls on the line from a stack's centre to a point (1/16 cell) - 0 clear,
+    // 1 obstructed, 2 blocked. `target`: the stack aimed at (a friend there is not passed), -1 for a point.
+    // `firstStack`: the first stack on the line that is not passed (FUN_0056FF60's return) - the first enemy, or the target - or -1.
+    int32_t wallState( const CombatArmies::Armies & armies, size_t shooter, int32_t toX16, int32_t toY16, int32_t target, int32_t * firstStack = nullptr );
+
     int32_t shotDivisor( const CombatArmies::Armies & armies, const std::vector<CombatObstacles::Obstacle> & obstacles, size_t shooter, size_t target );
+
+    // S4e (COMBAT.md 28k): the Smoke clouds' centre cells (row, col) - a shot whose line crosses one is halved.
+    void setSmokeClouds( const std::vector<std::pair<int32_t, int32_t>> & centres );
 
     // C10b (COMBAT.md 18d): the stacks a blow hits besides its target - FUN_0056CDA0's arc for arc_breath_attack (11 cells, 135
     // degrees, friends too, not fire_resistance), 3_headed_attack (4 cells, 135 degrees) and hydra_strike (4 cells, all round),
@@ -174,6 +184,13 @@ namespace CombatMelee
         // C10d, FUN_005679F0 at the start of the stack's turn: it regenerates `healed` hit points of its wounds -
         // combat_action.regenerate_ability, the number shown.
         static Exchange regenerate( CombatArmies::Armies & armies, size_t figure, int32_t healed, Battlefield::BattleRandom & random, uint32_t startMs );
+        // S5 (COMBAT.md 28i): a spell's heal from `caster` - Heal's `hitPoints` off the top creature's wounds, or with `raise` Resurrection's: the wounds,
+        // then the dead back (a dead stack stands again). Its name, art and the "+n" number.
+        static Exchange spellHeal( CombatArmies::Armies & armies, size_t caster, size_t figure, int32_t spell, int32_t hitPoints, bool raise,
+                                   Battlefield::BattleRandom & random, uint32_t startMs );
+        // The same for several stacks at once (Mass Healing, Divine Intervention): (figure, hit points, raise) each.
+        static Exchange spellHeals( CombatArmies::Armies & armies, size_t caster, const std::vector<std::tuple<size_t, int32_t, bool>> & targets, int32_t spell,
+                                    Battlefield::BattleRandom & random, uint32_t startMs );
         // C16b (COMBAT.md 30h): a blow on the castle gate - only the striker's swing (melee, or melee_up over the wall) facing it; the gate
         // takes its damage at the swing's key frame (swingKey), which the battle screen applies.
         static Exchange swing( CombatArmies::Armies & armies, size_t figure, const std::string & action, int32_t facing, Battlefield::BattleRandom & random,
@@ -187,6 +204,13 @@ namespace CombatMelee
         static Exchange spellDamages( CombatArmies::Armies & armies, const std::vector<std::pair<size_t, int32_t>> & targets, int32_t spell, Battlefield::BattleRandom & random,
                                       uint32_t startMs, bool together = false, const std::string & impactArt = {},
                                       const std::vector<std::pair<int32_t, int32_t>> & impacts = {} );
+
+        // S6 (COMBAT.md 28h): a spell's damage brought by missiles - t_missile_spell's bolt from the caster (FUN_0061A750: Fire Bolt fire_bolt, Ice Bolt
+        // ice_bolt, Magic Arrow magic_arrow, Magic Fist magic_fist), Chain Lightning's leaps (chain_lightning, each from the stack struck before),
+        // Armageddon's fall (`fromSky`). Each target's damage lands when its missile arrives; `together`: all launched at once.
+        static Exchange spellMissiles( CombatArmies::Armies & armies, const std::vector<std::pair<size_t, int32_t>> & targets, int32_t spell,
+                                       Battlefield::BattleRandom & random, uint32_t startMs, const std::string & missile, int32_t source, bool chain,
+                                       bool together = false, bool fromSky = false );
 
         // The missiles in flight at `timeMs`, and the impacts playing (C10b: the boulder puff, the catapult's fireball), as sprites.
         std::vector<CombatObstacles::Sprite> missiles( const Battlefield::Field & field, uint32_t timeMs ) const;
@@ -256,6 +280,7 @@ namespace CombatMelee
             int32_t frameMs{ 100 };
             int32_t keyFrame{ 0 };
             bool hold{ false }; // die: stays on its last frame
+            bool sounded{ false }; // S6: its sound played (FUN_007DCC40 with the sound flag)
 
             uint32_t end() const
             {
@@ -321,6 +346,8 @@ namespace CombatMelee
         // C10d, FUN_005F62E0: a blocked stack's reaction - block (0) facing the striker, flinch when it has no block art.
         static Animation blockReaction( const CombatArmies::Figure & figure, int32_t facing, uint32_t start );
         // The shooter's animation and its missile to (toX, toY) - 1/16 cell, toZ px up; returns when the missile arrives.
+        // S6: a missile (combat_actor.missile.<name>.h4d) from one point to another (1/16 cell, px up) leaving at `start`; returns when it arrives.
+        uint32_t launch( const std::string & name, int32_t fromX, int32_t fromY, int32_t fromZ, int32_t toX, int32_t toY, int32_t toZ, uint32_t start );
         uint32_t shoot( const CombatArmies::Figure & shooter, int32_t shooterIndex, int32_t facing, int32_t toX, int32_t toY, int32_t toZ, uint32_t start );
 
         // C10a: the exchange as a queue of blows (FUN_0056EF40 / FUN_0056EBC0 / FUN_0056F290): each phase is rolled when it
@@ -336,7 +363,10 @@ namespace CombatMelee
             RESISTED, // C10d: the victim's magic resistance stopped `spell` (combat_action.magic_resistance, FUN_00575DC0)
             REBIRTH, // C10d: a phoenix stack that died casts Rebirth on itself (FUN_005F53C0 -> FUN_00804020)
             HEAL, // C10d: the victim regenerates `damage` hit points (FUN_005679F0)
-            SWING // C16b: the striker swings `action` facing `facing` at the castle gate (no stack is hit)
+            RAISE, // S5: `damage` hit points of the victim healed and its dead raised (Resurrection, FUN_005F38F0)
+            ANGEL, // COMBAT.md 17a: Guardian Angel brings back the `damage` creatures the victim has just lost (FUN_005F4F20 / FUN_005F5100)
+            SWING, // C16b: the striker swings `action` facing `facing` at the castle gate (no stack is hit)
+            ROBE // ARTIFACTS.md 8b: the Robe of the Guardian cancelled the victim's losses (FUN_005F3D20)
         };
         struct Phase
         {
@@ -352,6 +382,10 @@ namespace CombatMelee
             bool withPrevious{ false }; // S4b: starts at the same moment as the phase before it (a blast's victims all take their damage at once)
             std::string action; // C16b: SWING's animation and facing
             int32_t facing{ 0 };
+            // S6: a SPELL_DAMAGE brought by a missile (combat_actor.missile.<name>) from that figure (-1: from the sky over the victim),
+            // the damage landing when it arrives.
+            std::string missile;
+            int32_t missileFrom{ -1 };
         };
         // C10c: a hit, for FUN_00553440's effects once its damage is resolved.
         struct Hit
@@ -365,6 +399,10 @@ namespace CombatMelee
         // C10b / S4b: an impact's art (combat_actor.<...>) played once at the point from `arrives`; returns when it is over.
         uint32_t addImpact( const std::string & resource, int32_t x16, int32_t y16, uint32_t arrives );
         uint32_t startPhase( CombatArmies::Armies & armies, const Phase & phase, uint32_t start );
+        // S5: the damage a stack takes after the absorbing effects (Heavenly Shield, Life Drain) - or its martyr takes it (Martyr); and Pain Mirror's.
+        int32_t takeOrPass( CombatArmies::Armies & armies, CombatArmies::Figure & target, int32_t damage );
+        void painMirror( const CombatArmies::Figure & hit, int32_t hitIndex, int32_t striker, int32_t dealt );
+        std::vector<std::pair<int32_t, int32_t>> _martyrs; // (figure, damage) the martyrs took this exchange
         void endPhase( CombatArmies::Armies & armies );
         // One stack's blow at `victimIndex` and whoever else its area takes (C10b): each rolled on its own, the reactions at the
         // blow's key frame (after `ownSwing` for the main victim striking back at the same time). Fire shields and lightning go

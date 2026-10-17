@@ -73,6 +73,7 @@ namespace Game::Spells
         bool mind{ false };
         bool resisted{ false };
         bool resistedIfEnemy{ false };
+        bool lineOfSight{ false }; // column 28 (flag 0x80000): the caster must see its target (FUN_005707F0)
         bool teachable{ false }; // column 32 (flag 0x10000000): guilds and shrines teach it
         bool highPriority{ false }; // column 37 (flag 0x40000): a guild offers one of these first
         // D6c (COMBAT.md 31g): the AI columns - 38 Type (record +0x80, by the keyword list 0x00995190: 0 blessing, 1 curse, 2 damage,

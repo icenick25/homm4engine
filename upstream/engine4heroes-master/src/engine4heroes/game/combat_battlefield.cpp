@@ -513,8 +513,16 @@ namespace Battlefield
         // FUN_0062AF00 loads are the field - painted ship decks (their "backdrop") with a combat-grid mask each. FUN_00561BC0 levels the
         // ground under the images at the base height (30) and FUN_00561C60 makes the rows between two ships river water; here the whole
         // ground is that flat water, showing only where no deck is painted.
-        field.sea = !site.presets.empty();
-        if ( field.sea ) {
+        // C16f (COMBAT.md 30l, 8c): a bridge battle (the defender on a deck) over water (the battle tile water 0 or river 9) is that flat water
+        // under the bridge preset; over land the ground is made as usual without a river or hills, the preset laid over it.
+        bool waterBridge = false;
+        if ( site.bridge && site.map != nullptr && static_cast<size_t>( site.level ) < site.map->levels.size() ) {
+            const H4Map::Tile & under = site.map->levels[static_cast<size_t>( site.level )].at( site.x + 1, site.y + 1 );
+            waterBridge = under.exists && ( ( under.terrainCode & 0x1F ) == 0 || ( under.terrainCode & 0x1F ) == 9 );
+        }
+        field.sea = !site.presets.empty() && !site.bridge;
+        field.bridge = site.bridge;
+        if ( field.sea || waterBridge ) {
             b.fill( 0, 0, n, n, 9, 0 );
             std::fill( b.heights.begin(), b.heights.end(), 30 );
             loadPresets( site.presets, field );
@@ -564,7 +572,7 @@ namespace Battlefield
             // first cell to another's last (the second row at least a quarter of the field away
             // from the edge the first is near).
             // C16a: never in a battle against a town (FUN_0062BF60's third argument, battle +0xC4).
-            for ( int32_t dx = -1; dx <= 1 && !field.river && !site.town; ++dx )
+            for ( int32_t dx = -1; dx <= 1 && !field.river && !site.town && !site.bridge; ++dx )
                 for ( int32_t dy = -1; dy <= 1 && !field.river; ++dy )
                     field.river = world.exists( site.x + dx, site.y + dy ) && isRiverCrossing( world, site.x + dx, site.y + dy );
             if ( field.river ) {
@@ -578,13 +586,18 @@ namespace Battlefield
                     to = random( 0, 0, 0x29 ) % n;
                 b.river( { from, b.rows[static_cast<size_t>( from )].first }, { to, b.rows[static_cast<size_t>( to )].second }, random );
             }
-            b.hills( random );
+            if ( !site.bridge )
+                b.hills( random );
             if ( field.river )
                 b.riverBanks();
         }
         else {
             b.hills( random );
         }
+
+        // C16f: a bridge over land - the bridge preset over the generated ground.
+        if ( site.bridge && !waterBridge )
+            loadPresets( site.presets, field );
 
         // C16a (COMBAT.md 30c), FUN_005617C0 with a layout, before the borders (FUN_00585C80): the ground cells under and around
         // every castle piece take the first cell of row 0's terrain (battlefield +0x50, FUN_00561BC0: the cells from x >> 5 to

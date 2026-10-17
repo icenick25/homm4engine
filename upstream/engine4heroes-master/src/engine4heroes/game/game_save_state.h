@@ -313,6 +313,9 @@ namespace GameState
         io( archive, stack.heroSlot );
         io( archive, stack.giveStartingTroops );
         io( archive, stack.events );
+        io( archive, stack.patrolType ); // G7
+        io( archive, stack.patrolRadius );
+        io( archive, stack.artifacts );
     }
 
     inline void io( Archive & archive, H4Map::Ship & ship )
@@ -384,6 +387,8 @@ namespace GameState
         io( archive, object.linkTown );
         io( archive, object.minStrength );
         io( archive, object.maxStrength );
+        io( archive, object.patrolType ); // G7
+        io( archive, object.patrolRadius );
         io( archive, object.spellMask );
         io( archive, object.skillMask );
         io( archive, object.offeredSkills );

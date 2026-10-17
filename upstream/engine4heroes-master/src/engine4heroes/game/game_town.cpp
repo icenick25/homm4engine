@@ -1383,6 +1383,7 @@ namespace Game::Town
                 info.speed = number( 13 );
                 info.shots = number( 14 );
                 info.spellPoints = number( 15 ); // C10d: Spell Points (traits +0x68, the stack's vtable +0x60)
+                info.spellPower = number( 16 ); // S7: Spell Power (traits +0x6C, FUN_0063DD90)
                 info.growth = number( 17 );
                 for ( size_t m = 0; m < info.cost.size(); ++m )
                     info.cost[m] = number( 18 + m );

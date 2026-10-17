@@ -273,6 +273,7 @@ namespace Game::Town
         int32_t speed{ 0 };
         int32_t shots{ 0 };
         int32_t spellPoints{ 0 }; // Spell Points (column 15)
+        int32_t spellPower{ 0 }; // S7: Spell Power (column 16) - a creature caster's power in percent per creature (FUN_0063DD90)
         int32_t growth{ 0 }; // Weekly Growth
         Materials cost{};
         // Long Help Text (column 27, heroes4.exe's creature record +0xA4): a stack's right-click help.

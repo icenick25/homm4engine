@@ -152,6 +152,7 @@ namespace Game::Spells
                 entry.cold = !cell( cells, 24 ).empty();
                 entry.fear = !cell( cells, 25 ).empty();
                 entry.fire = !cell( cells, 26 ).empty();
+                entry.lineOfSight = !cell( cells, 28 ).empty();
                 entry.mind = !cell( cells, 29 ).empty();
                 entry.resisted = !cell( cells, 30 ).empty();
                 entry.resistedIfEnemy = !cell( cells, 31 ).empty();

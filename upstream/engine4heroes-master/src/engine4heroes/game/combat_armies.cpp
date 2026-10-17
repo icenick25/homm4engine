@@ -30,6 +30,7 @@
 
 #include "adv_actor_model.h"
 #include "adv_object_model.h"
+#include "combat_effects.h"
 #include "combat_melee.h"
 #include "combat_siege.h"
 #include "game_assets.h"
@@ -358,7 +359,8 @@ namespace CombatArmies
             // FUN_0062D930: formation 5 is the bridge battle's (the site on a bridge deck, battle +0x20), not a ship battle's (K9). C16a: the
             // defender of a town with walls stands in formation 3 (fort, citadel) or 4 (castle) - the castle level is its army's (vtable +0x14).
             const int32_t own = std::clamp( army.formation, 0, 2 );
-            const int32_t formation = side == 1 ? CombatSiege::defenderFormation( setup.castleLevel, own ) : own;
+            // C16f: a bridge battle (battle kind 0 with the site on a deck) puts both sides in formation 5.
+            const int32_t formation = setup.bridge && !setup.atSea ? 5 : side == 1 ? CombatSiege::defenderFormation( setup.castleLevel, own ) : own;
             const auto & places = formationSlots[static_cast<size_t>( formation )][static_cast<size_t>( side )];
             for ( size_t slot = 0; slot < army.slots.size(); ++slot ) {
                 const Stack & stack = army.slots[slot];
@@ -371,8 +373,9 @@ namespace CombatArmies
                 figure.startCount = stack.count; // C10f: the stack's own count at the start (+0xA4), for resurrection
                 figure.wounds = std::max( 0, stack.wounds );
                 // A2: the boosts cast on the map last the whole battle (turns -1: never counted down).
+                // COMBAT.md 17a: each with the member's power for it (FUN_0040CCD0) - what Guardian Angel can bring back.
                 for ( const int32_t effect : stack.effects )
-                    figure.effects.push_back( { effect, -1, 0 } );
+                    figure.effects.push_back( { effect, -1, effect == CombatEffects::GUARDIAN_ANGEL ? CombatEffects::guardianAngelPower( figure ) : 0 } );
                 if ( const AdvActor::Model * actor = stack.figure.empty() ? nullptr : AdvActor::combatModel( stack.figure ) ) {
                     figure.size = std::max( actor->combatSize, 1 );
                     figure.height = actor->combatHeight;
@@ -406,6 +409,9 @@ namespace CombatArmies
                     placer.closeIn( result.figures, side, mover, target, 100 );
             }
         }
+        // C16d, FUN_0062DF10's castle check (FUN_00577960 -> FUN_005F6C00): a stack placed on an archer tower stands on it, raised.
+        for ( Figure & figure : result.figures )
+            CombatSiege::settle( figure );
         return result;
     }
 
@@ -424,6 +430,7 @@ namespace CombatArmies
                 if ( marker != nullptr ) {
                     CombatObstacles::Sprite sprite = CombatObstacles::standingAt( field, marker, figure.positionX(), figure.positionY(), figure.size );
                     sprite.flat = true;
+                    sprite.y -= figure.raise; // C16d: on its tower
                     result.push_back( sprite );
                 }
             }
@@ -432,6 +439,10 @@ namespace CombatArmies
                 continue;
             CombatObstacles::Sprite sprite = CombatObstacles::standingAt( field, model, figure.positionX(), figure.positionY(), figure.size );
             sprite.phase = figure.phase;
+            // C16d: a stack on a tower stands its height up, drawn after it by its centre (settle puts it a step in front of the tower's).
+            if ( figure.raised ) {
+                sprite.y -= figure.raise;
+            }
             sprite.frame = figure.frame;
             sprite.owner = static_cast<int32_t>( index );
             result.push_back( sprite );
@@ -452,7 +463,7 @@ namespace CombatArmies
             if ( art.frame.width() <= 0 )
                 continue;
             const int32_t centreX = figure.positionX() + figure.size * 8, centreY = figure.positionY() + figure.size * 8;
-            const int32_t z = CombatObstacles::heightAt( field, centreX, centreY ) + 52 + figure.height;
+            const int32_t z = CombatObstacles::heightAt( field, centreX, centreY ) + 52 + figure.height + figure.raise;
             const int32_t fieldX = centreY - centreX + Battlefield::fieldWidth / 2;
             const int32_t fieldY = ( centreX + centreY ) / 2 - ( CombatObstacles::gridRowCount * 16 - Battlefield::fieldHeight ) / 2 - z + field.viewRaise;
             engine4heroes::Rect box{ left + static_cast<int32_t>( std::lround( fieldX * scaleX ) ) - art.frame.width() / 2,

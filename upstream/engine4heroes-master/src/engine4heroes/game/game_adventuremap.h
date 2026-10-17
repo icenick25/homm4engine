@@ -131,4 +131,7 @@ namespace Game
     // A creature's alignment as table.creatures writes it
     // ("Order"), for the battle's stack dialog (COMBAT.md 16).
     std::string creatureAlignmentName( int32_t creatureId );
+
+    // A skill's name at a mastery from table.skills ("Advanced Diplomacy"; skill ids as SKILLS.md 1), for the battle's texts.
+    std::string skillName( int32_t skill, int32_t mastery );
 }

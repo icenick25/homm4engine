@@ -167,6 +167,7 @@ namespace File
         }
 
         const uint32_t fileOffset = entry.offset;
+        const std::scoped_lock<std::mutex> lock( _streamMutex );
         _stream.seek( fileOffset );
         return _stream.getRaw( entry.size );
     }

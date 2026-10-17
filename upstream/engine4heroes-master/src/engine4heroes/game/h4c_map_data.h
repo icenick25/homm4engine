@@ -276,6 +276,12 @@ namespace H4Map
         bool giveStartingTroops{ false };
         // M5: the army object's own events (Encountered, Defeated, Victorious, ...).
         ObjectEvents events;
+        // I10 (ARTIFACTS.md 8): the artifacts its stacks carry - what it took from a player it beat (FUN_007FB560 hands them to the first
+        // stack with a backpack), the spoils of the one that beats it.
+        std::vector<std::string> artifacts;
+        // G7 (docs/GUARD_PLAN.md, ADVENTURE_MAP.md 64i): the map's patrol settings as the file has them - type (-1 none) and radius.
+        int16_t patrolType{ -1 };
+        uint8_t patrolRadius{ 0 };
     };
 
     // A placed ship: an H4ArmyObject whose "ship alignment" byte is not -1 (ADVENTURE_MAP.md 58).
@@ -420,6 +426,8 @@ namespace H4Map
         // any number of heroes fit. A hero is off the map (level -1) while it is in there.
         std::array<std::pair<int32_t, int32_t>, 7> townGarrison{ { { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 }, { -1, 0 } } };
         static constexpr int32_t TOWN_GARRISON_HERO = -2;
+        // C17e (COMBAT.md 32): the heroes held in its prison (MapData::heroes indices) - beaten in battle by its owner (FUN_007FDE50 -> FUN_0089DEB0).
+        std::vector<int32_t> townPrisoners;
         // Each garrison creature stack's pack: artifacts it bought in the town's equipment shop.
         std::array<std::vector<std::string>, 7> townGarrisonArtifacts{};
         // Each garrison creature stack's bonuses and spell effects until its next battle (TownArmySlot's).
@@ -436,6 +444,9 @@ namespace H4Map
         // in the game's own "strength" units (SKILLS.md 6c). Both 0 means "no limit given".
         uint32_t minStrength{ 0 };
         uint32_t maxStrength{ 0 };
+        // G7: H4RandomCreature's patrol settings (type -1 none, radius), handed to the army it becomes.
+        int16_t patrolType{ -1 };
+        uint8_t patrolRadius{ 0 };
 
         // H4MagicShrine's allowed-spell mask: bit i (LSB first) is spell id i. All 0xFF - the
         // editor's default - means any spell (SKILLS.md 6e). Empty unless the object is a shrine.

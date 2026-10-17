@@ -27,7 +27,9 @@
     <ClCompile Include="src\engine4heroes\game\game_assets.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_charm.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_enemy_runs.cpp" />
+    <ClCompile Include="src\engine4heroes\game\game_guard_zones.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_inventory.cpp" />
+    <ClCompile Include="src\engine4heroes\game\game_artifact_effects.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_adventuremap.cpp" />
     <ClCompile Include="src\engine4heroes\game\game_hotkeys.cpp" />
     <ClCompile Include="src\engine4heroes\game\h4c_map_data.cpp" />
@@ -57,6 +59,7 @@
     <ClCompile Include="src\engine4heroes\game\combat_obstacles.cpp" />
     <ClCompile Include="src\engine4heroes\game\combat_siege.cpp" />
     <ClCompile Include="src\engine4heroes\game\combat_turns.cpp" />
+    <ClCompile Include="src\engine4heroes\game\combat_sounds.cpp" />
     <ClCompile Include="src\engine4heroes\game\adv_actor_model.cpp" />
     <ClCompile Include="src\engine4heroes\game\adv_object_model.cpp" />
     <ClCompile Include="src\engine4heroes\game\object_renderer.cpp" />
@@ -96,7 +99,9 @@
     <ClInclude Include="src\engine4heroes\game\game_assets.h" />
     <ClInclude Include="src\engine4heroes\game\game_charm.h" />
     <ClInclude Include="src\engine4heroes\game\game_enemy_runs.h" />
+    <ClInclude Include="src\engine4heroes\game\game_guard_zones.h" />
     <ClInclude Include="src\engine4heroes\game\game_inventory.h" />
+    <ClInclude Include="src\engine4heroes\game\game_artifact_effects.h" />
     <ClInclude Include="src\engine4heroes\game\game_adventuremap.h" />
     <ClInclude Include="src\engine4heroes\game\game_hotkeys.h" />
     <ClInclude Include="src\engine4heroes\game\h4c_map_data.h" />
@@ -128,6 +133,7 @@
     <ClInclude Include="src\engine4heroes\game\combat_obstacles.h" />
     <ClInclude Include="src\engine4heroes\game\combat_siege.h" />
     <ClInclude Include="src\engine4heroes\game\combat_turns.h" />
+    <ClInclude Include="src\engine4heroes\game\combat_sounds.h" />
     <ClInclude Include="src\engine4heroes\game\adv_actor_model.h" />
     <ClInclude Include="src\engine4heroes\game\adv_object_model.h" />
     <ClInclude Include="src\engine4heroes\game\object_renderer.h" />

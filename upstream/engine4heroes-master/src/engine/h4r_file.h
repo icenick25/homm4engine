@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -87,6 +88,8 @@ namespace File
 
     private:
         StreamFile _stream;
+        // getFileEntryData's seek and read: the audio thread reads music while the game thread reads art.
+        std::mutex _streamMutex;
         std::map<std::string, H4DFileEntry, std::less<>> _files;
     };
 }

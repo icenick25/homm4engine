@@ -80,14 +80,37 @@ namespace
         return sound;
     }
 
+    // musicCache's lock, held while a track is read and unpacked (loadMusic). A track's entry never changes once it is there.
+    std::mutex musicLoadMutex;
+
+    // Counts the game thread's own music changes (PlayMusic, ResetAudio). The worker reads a requested track before it takes the
+    // resource lock, so one of them can come in between; the request taken before it is then dropped - it would have played first
+    // and been replaced at once when the game thread waited for the lock.
+    std::atomic<uint32_t> musicOverrides{ 0 };
+
+    // Reads and unpacks a track not played before into musicCache. PlayMusicImpl does it before taking the resource lock: a new
+    // terrain's track (14 MB for grass) took ~40 ms, and the adventure map's step - the objects' ambient loops, the army's move
+    // sound - waited all that time for the lock (a stutter on the first step onto new ground, 2026-10-17).
+    void loadMusic( const int trackId )
+    {
+        const std::scoped_lock<std::mutex> lock( musicLoadMutex );
+        if ( musicCache.count( trackId ) != 0 ) {
+            return;
+        }
+        std::vector<uint8_t> music = Assets::getAudioStream( trackId );
+        if ( !music.empty() ) {
+            musicCache.emplace( trackId, std::move( music ) );
+        }
+    }
+
     const std::vector<uint8_t> & getMusic( const int trackId )
     {
-        std::vector<uint8_t> & music = musicCache[trackId];
-        if ( music.empty() ) {
-            music = Assets::getAudioStream( trackId );
-        }
+        loadMusic( trackId );
 
-        return music;
+        static const std::vector<uint8_t> noMusic;
+        const std::scoped_lock<std::mutex> lock( musicLoadMutex );
+        const auto music = musicCache.find( trackId );
+        return music != musicCache.end() ? music->second : noMusic;
     }
 
     // Returns the ID of the channel occupied by the sound being played, or a negative value (-1) in case of failure.
@@ -253,6 +276,7 @@ namespace
         std::optional<LoopSoundTask> _loopSoundTask;
 
         MusicTask _currentMusicTask;
+        uint32_t _currentMusicOverrides{ 0 }; // musicOverrides when it was taken
         SoundTask _currentSoundTask;
         LoopSoundTask _currentLoopSoundTask;
 
@@ -266,6 +290,7 @@ namespace
             if ( _musicTask ) {
                 std::swap( _currentMusicTask, *_musicTask );
                 _musicTask.reset();
+                _currentMusicOverrides = musicOverrides;
 
                 _taskToExecute = TaskType::PlayMusic;
 
@@ -298,6 +323,10 @@ namespace
         // This method is called by the worker thread, but is not protected by _mutex
         void executeTask() override
         {
+            // A track not played before is read and unpacked first, without the lock (loadMusic).
+            if ( _taskToExecute == TaskType::PlayMusic )
+                loadMusic( _currentMusicTask.musicId );
+
             // Do not allow the main thread to acquire this mutex in the interval between the
             // _taskToExecute was checked and the task was started executing. Release it only
             // when the task is fully completed.
@@ -308,6 +337,8 @@ namespace
                 // Nothing to do.
                 return;
             case TaskType::PlayMusic:
+                if ( musicOverrides != _currentMusicOverrides )
+                    return; // the game thread played or stopped music meanwhile (musicOverrides)
                 PlayMusicImpl( _currentMusicTask.musicId, _currentMusicTask.playbackMode, _currentMusicTask.fadeInMs, _currentMusicTask.crossfadeMs );
                 return;
             case TaskType::PlaySound:
@@ -372,6 +403,9 @@ namespace
     {
         // Make sure that the music track is valid.
         assert( trackId > AudioId::NONE && trackId < AudioId::COUNT );
+
+        // Its data first, without the resource lock (loadMusic).
+        loadMusic( trackId );
 
         const std::scoped_lock<std::recursive_mutex> lock( g_asyncSoundManager.resourceMutex() );
 
@@ -695,6 +729,7 @@ namespace AudioManager
         }
 
         g_asyncSoundManager.removeMusicTask();
+        ++musicOverrides;
 
         PlayMusicImpl( trackId, playbackMode );
     }
@@ -848,6 +883,7 @@ namespace AudioManager
         }
 
         g_asyncSoundManager.removeAllTasks();
+        ++musicOverrides;
 
         const std::scoped_lock<std::recursive_mutex> lock( g_asyncSoundManager.resourceMutex() );
 

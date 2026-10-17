@@ -41,6 +41,8 @@ namespace CombatEffects
     constexpr int32_t BLIND = 0xB;
     constexpr int32_t BLOODLUST = 0xD;
     constexpr int32_t CANCELLATION = 0xF;
+    constexpr int32_t DISPEL = 0x1B; // S5
+    constexpr int32_t MANA = 0x4C; // S5
     constexpr int32_t CONFUSION = 0x15;
     constexpr int32_t COWARDICE = 0x16;
     constexpr int32_t CURSE = 0x17;
@@ -65,6 +67,15 @@ namespace CombatEffects
     constexpr int32_t SORROW = 0x91;
     constexpr int32_t MIRTH = 0x94;
     constexpr int32_t STONE_SKIN = 0x97;
+    // The "until the next battle" boosts a member brings (COMBAT.md 17a, "The boosts in battle") and their kin.
+    constexpr int32_t PHANTOM_IMAGE = 0x12;
+    constexpr int32_t DRAGON_STRENGTH = 0x21;
+    constexpr int32_t FREEZING_ATTACK = 0x31;
+    constexpr int32_t GIANT_STRENGTH = 0x33;
+    constexpr int32_t GUARDIAN_ANGEL = 0x35;
+    constexpr int32_t HEALTH_BOOST = 0x39;
+    constexpr int32_t SPEED_POTION = 0x92;
+    constexpr int32_t STRENGTH = 0x99;
     constexpr int32_t HYPNOTIZE = 0x3E;
     constexpr int32_t PANIC = 0x6B;
     constexpr int32_t CHARM = 0x8A;
@@ -120,6 +131,23 @@ namespace CombatEffects
     int32_t movement( const CombatArmies::Figure & figure );
     int32_t luck( const CombatArmies::Figure & figure, bool & fixed );
     int32_t morale( const CombatArmies::Figure & figure, bool & fixed );
+
+    // COMBAT.md 17a, "The boosts in battle": FUN_005EFEA0 (combat creature +0x98 vtable +0x30), the hit points of one creature from
+    // `base` - + 25% ((hp + 2) >> 2) each for Giant Strength, Health Boost and Prayer, then x 2 for Dragon Strength; FUN_005EE020, a
+    // damage end from `base` - x 2 for Dragon Strength, then + 25% each for Strength and Giant Strength, rounded down for the low end
+    // and up for the high (`high`).
+    int32_t hitPoints( const CombatArmies::Figure & figure, int32_t base );
+    int32_t damage( const CombatArmies::Figure & figure, int32_t base, bool high );
+
+    // FUN_005EB4A0 -> FUN_0040CCD0 -> FUN_0063DD90: the power Guardian Angel gets on the battle creature - the creatures it can bring
+    // back (slot +0x354) - FUN_00865200(0x35, 0, 100 + the owner's school bonus); 🟡 a hero's own (its vtable +0x5C) and the grail's
+    // bonus are taken as level and 100.
+    int32_t guardianAngelPower( const CombatArmies::Figure & figure );
+
+    // FUN_005F4F20: Guardian Angel brings back the stack's creatures `killed` has just cost it - at most its power and the dead that
+    // can come back (the start count - those lost for good - the count); the power goes down by them and the effect goes at 0.
+    // Returns how many came back.
+    int32_t guardianAngel( CombatArmies::Figure & figure, int32_t killed );
 
     // FUN_005F5740: under Cowardice the stack cannot attack (strike or shoot) a stack with at least its own total hit points.
     bool cowardBlocks( const CombatArmies::Figure & attacker, const CombatArmies::Figure & target );
