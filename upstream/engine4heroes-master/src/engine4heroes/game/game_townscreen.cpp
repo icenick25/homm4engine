@@ -8962,6 +8962,344 @@ namespace Game
         display.render();
     }
 
+    std::string showScoreDialog( const ScoreInfo & score )
+    {
+        // DIFFICULTY_PLAN D8c, UI.md "The score dialog": t_score_dialog (FUN_006F7BC0) on layers.dialog.win - the titles, pictures and
+        // texts of FUN_006F6530 / FUN_006F57A0, the rank's creature, the box for the player's name, Close.
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        Game::WindowLayer windowLayer( false );
+        DialogView view;
+        std::string name = score.playerName;
+        if ( !prepareDialog( view, "", "win", display.width(), display.height() ) )
+            return name;
+        static constexpr std::array<const char *, 6> townPictures{ "life_town", "order_town", "death_town", "chaos_town", "nature_town", "might_town" };
+        // The text places and the pictures the code fills (not drawn as art): FUN_006F6530's texts, the difficulty icons, the hero's
+        // portrait, the rank's icon, and the five town pictures but the player's.
+        static const std::set<std::string> filled{ "title", "player_difficulty", "map_difficulty", "hero_portrait", "rank_icon", "rank", "score", "name",
+                                                    "player", "close_button" };
+        const std::string ownTown = townPictures[static_cast<size_t>( std::clamp( score.alignment, 0, 5 ) )];
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(),
+                                               [&]( const size_t i ) {
+                                                   const std::string & piece = view.layout.pieces[i].name;
+                                                   const bool text = piece.size() > 5
+                                                                     && ( piece.compare( piece.size() - 5, 5, "_text" ) == 0 || piece.compare( piece.size() - 6, 6, "_title" ) == 0 );
+                                                   const bool town = piece.size() > 5 && piece.compare( piece.size() - 5, 5, "_town" ) == 0 && piece != ownTown;
+                                                   return text || town || filled.count( piece ) != 0;
+                                               } ),
+                               view.layout.art.end() );
+        view.layout.buttons.clear();
+        const auto areaOf = [&view]( const std::string & piece ) -> std::optional<engine4heroes::Rect> {
+            const Piece * found = findPiece( view.layout.pieces, piece );
+            if ( found == nullptr || found->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = found->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        static const std::vector<Piece> difficulties = loadPieces( "layers.icons.difficulty_60.h4d" );
+        static const std::vector<Piece> creatureIcons = loadPieces( "layers.icons.creatures.52.h4d" );
+        static const std::vector<Piece> closeArt = loadPieces( "layers.button.close.h4d" );
+        static constexpr std::array<const char *, 5> difficultyNames{ "easy", "normal", "hard", "expert", "impossible" };
+        const auto text = []( const std::string & key ) { return Town::stringsText( key + ".score" ); };
+        const auto difficultyText = [&]( const int32_t difficulty ) { return text( difficultyNames[static_cast<size_t>( std::clamp( difficulty, 0, 4 ) )] ); };
+        const auto blitIn = [&]( const engine4heroes::Sprite & sprite, const engine4heroes::Rect & area ) {
+            if ( !sprite.empty() )
+                engine4heroes::Blit( sprite, display, area.x + ( area.width - sprite.width() ) / 2, area.y + ( area.height - sprite.height() ) / 2 );
+        };
+        const Town::CreatureInfo * rank = Town::creatureInfoById( score.rank );
+        const std::string rankName = rank != nullptr ? rank->name : std::string();
+        // FUN_006F6530's texts: "%s\n%i" and the like - the count over the points.
+        const std::vector<std::pair<std::string, std::string>> texts{
+            { "player_difficulty_text", difficultyText( score.playerDifficulty ) + "\n" + std::to_string( score.difficultyPoints ) },
+            { "map_difficulty_text", difficultyText( score.mapDifficulty ) + "\n" + std::to_string( score.mapPercent ) + "%" },
+            { "time_text", text( "week" ) + " " + std::to_string( score.day / 7 + 1 ) + "\n" + std::to_string( score.timePoints ) },
+            { "battles_won_text", text( "battle_won" ) + " " + std::to_string( score.battlesWon ) + "\n" + std::to_string( score.battlePoints ) },
+            { "army_size_text", text( "army_value" ) + " " + std::to_string( score.armyValue ) + "\n" + std::to_string( score.armyPoints ) },
+            { "wealth_text", text( "resource_value" ) + " " + std::to_string( score.wealth ) + "\n" + std::to_string( score.wealthPoints ) },
+            { "quests_text", text( "quests_completed" ) + " " + std::to_string( score.quests ) + "\n" + std::to_string( score.questPoints ) },
+            { "artifacts_text", text( "artifacts_collected" ) + " " + std::to_string( score.artifacts ) + "\n" + std::to_string( score.artifactPoints ) },
+            { "exploration_text", std::to_string( static_cast<int32_t>( score.explored * 100 ) ) + " " + text( "explored" ) + "\n" + std::to_string( score.explorationPoints ) },
+            { "hero_text", score.heroName + "\n" + std::to_string( score.heroPoints ) },
+            { "town_text", text( "towns_owned" ) + " " + std::to_string( score.towns ) + "\n" + std::to_string( score.townPoints ) },
+            { "player_difficulty_title", text( "player_difficulty_title" ) },
+            { "map_difficulty_title", text( "map_difficulty_title" ) },
+            { "time_title", text( "time_title" ) },
+            { "battles_won_title", text( "battles_won_title" ) },
+            { "army_size_title", text( "army_size_title" ) },
+            { "wealth_title", text( "wealth_title" ) },
+            { "quests_title", text( "quests_title" ) },
+            { "artifacts_title", text( "artifacts_title" ) },
+            { "exploration_title", text( "exploration_title" ) },
+            { "hero_title", text( "hero_title" ) },
+            { "town_title", text( "town_title" ) },
+            { "title", Town::stringsText( "title.score" ) },
+            { "score", text( "total" ) + ": " + std::to_string( score.total ) },
+            { "rank", text( "rank" ) + ": " + rankName },
+            { "name", text( "name" ) } };
+        const std::optional<engine4heroes::Rect> closeArea = areaOf( "close_button" );
+        size_t cursor = name.size();
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            for ( const auto & [piece, value] : texts )
+                if ( const auto area = areaOf( piece ) ) {
+                    // Two lines (the count, the points) or one, centred in the box.
+                    const size_t split = value.find( '\n' );
+                    const engine4heroes::FontSize size = piece == "title" ? engine4heroes::FontSize::LARGE : engine4heroes::FontSize::SMALL;
+                    if ( split == std::string::npos )
+                        drawCentred( value, *area, size, engine4heroes::FontColor::GRAY, display );
+                    else {
+                        const int32_t half = area->height / 2;
+                        drawCentred( value.substr( 0, split ), { area->x, area->y, area->width, half }, size, engine4heroes::FontColor::GRAY, display );
+                        drawCentred( value.substr( split + 1 ), { area->x, area->y + half, area->width, area->height - half }, size, engine4heroes::FontColor::GRAY,
+                                     display );
+                    }
+                }
+            if ( const auto area = areaOf( "player_difficulty" ) )
+                if ( const Piece * icon = findPiece( difficulties, difficultyNames[static_cast<size_t>( std::clamp( score.playerDifficulty, 0, 4 ) )] ) )
+                    blitIn( icon->sprite, *area );
+            if ( const auto area = areaOf( "map_difficulty" ) )
+                if ( const Piece * icon = findPiece( difficulties, difficultyNames[static_cast<size_t>( std::clamp( score.mapDifficulty, 0, 4 ) )] ) )
+                    blitIn( icon->sprite, *area );
+            // The town picture of the player's alignment (FUN_006F57A0: "<alignment>_town", the names at 0x00996634).
+            if ( const auto area = areaOf( ownTown ) )
+                if ( const Piece * town = findPiece( view.layout.pieces, ownTown ) )
+                    engine4heroes::Blit( town->sprite, display, area->x, area->y );
+            if ( const auto area = areaOf( "hero_portrait" ); area && score.heroPortrait )
+                blitIn( *score.heroPortrait, *area );
+            if ( const auto area = areaOf( "rank_icon" ); area && rank != nullptr )
+                for ( const std::string & wanted : { rank->keyword, rank->name } ) {
+                    std::string lowered = wanted;
+                    std::transform( lowered.begin(), lowered.end(), lowered.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                    if ( const Piece * icon = findPiece( creatureIcons, lowered ) ) {
+                        blitIn( icon->sprite, *area );
+                        break;
+                    }
+                }
+            if ( const auto area = areaOf( "player" ) ) {
+                std::string shown = name;
+                shown.insert( std::min( cursor, shown.size() ), "|" );
+                drawCentred( shown, *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            }
+            if ( closeArea ) {
+                const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( *closeArea );
+                if ( const Piece * look = findPiece( closeArt, pressed ? "pressed" : "released" ) )
+                    blitIn( look->sprite, *closeArea );
+            }
+            display.render();
+        };
+        redraw();
+        std::cout << "Score: total " << score.total << ", rank " << rankName << " (difficulty " << score.difficultyPoints << " -> time " << score.timePoints << ", battles "
+                  << score.battlePoints << ", army " << score.armyPoints << ", wealth " << score.wealthPoints << ", quests " << score.questPoints << ", artifacts "
+                  << score.artifactPoints << ", exploration " << score.explorationPoints << ", hero " << score.heroPoints << ", towns " << score.townPoints << ")" << std::endl;
+        if ( savedObjectDialogPreview( display, under ) )
+            return name;
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER )
+                 || ( closeArea && clickSound( events, *closeArea ) ) )
+                break;
+            if ( events.isAnyKeyPressed() ) {
+                const std::string before = name;
+                const size_t beforeCursor = cursor;
+                cursor = engine4heroes::InsertKeySym( name, cursor, events.getPressedKeyValue(), LocalEvent::getCurrentKeyModifiers() );
+                if ( name.size() > 32 ) {
+                    name = before;
+                    cursor = beforeCursor;
+                }
+                redraw();
+                continue;
+            }
+            const bool held = closeArea && events.isMouseLeftButtonPressedAndHeldInArea( *closeArea );
+            if ( held != lastHeld ) {
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+        return name;
+    }
+
+    void showHighScoreDialog( HighScores::Tables & tables, bool campaign )
+    {
+        // D8d, UI.md "The high scores": t_high_score_dialog (FUN_006B9B00) on layers.dialog.high_score. The first row's places
+        // (Position_1, Rank_Text, Creature_Ring / _Portrait, Days_Text, Score_Text, Player_Text, Map_Text) repeat 88 px apart.
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        Game::WindowLayer windowLayer( false );
+        DialogView view;
+        if ( !prepareDialog( view, "", "high_score", display.width(), display.height() ) )
+            return;
+        static const std::set<std::string> filled{ "title_text", "rank_text", "creature_ring", "creature_portrait", "days_text", "score_text", "player_text",
+                                                    "map_text", "position_1", "position_2", "position_3", "position_4", "position_5", "scrollbar",
+                                                    "reset_button", "standard_button", "campaign_button", "ok_button" };
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(),
+                                               [&]( const size_t i ) { return filled.count( view.layout.pieces[i].name ) != 0; } ),
+                               view.layout.art.end() );
+        view.layout.buttons.clear();
+        const auto areaOf = [&view]( const std::string & piece ) -> std::optional<engine4heroes::Rect> {
+            const Piece * found = findPiece( view.layout.pieces, piece );
+            if ( found == nullptr || found->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = found->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        const auto pieceOf = [&view]( const std::string & piece ) { return findPiece( view.layout.pieces, piece ); };
+        static const std::vector<Piece> creatureIcons = loadPieces( "layers.icons.creatures.52.h4d" );
+        static const std::vector<Piece> buttonArt = loadPieces( "layers.button.large.h4d" );
+        static const std::vector<Piece> okArt = loadPieces( "layers.button.ok.h4d" );
+        const auto text = []( const std::string & key ) { return Town::stringsText( key + ".high_score" ); };
+        constexpr int32_t rowStep = 88; // Position_n at y 78 + 88 (n - 1)
+        int32_t first = 0; // the first of the five rows shown (+0x98)
+        bool changed = false;
+        size_t cursor = 0;
+        const auto table = [&]() -> std::array<HighScores::Entry, 10> & { return campaign ? tables.campaign : tables.standard; };
+        for ( size_t i = 0; i < table().size(); ++i )
+            if ( table()[i].fresh ) {
+                first = std::clamp( static_cast<int32_t>( i ) - 2, 0, 5 );
+                cursor = table()[i].playerName.size();
+            }
+        const auto shifted = [&]( const std::optional<engine4heroes::Rect> & area, const int32_t row ) -> std::optional<engine4heroes::Rect> {
+            if ( !area )
+                return std::nullopt;
+            return engine4heroes::Rect{ area->x, area->y + row * rowStep, area->width, area->height };
+        };
+        const auto blitAt = [&]( const Piece * piece, const int32_t dx, const int32_t dy ) {
+            if ( piece != nullptr && !piece->sprite.empty() )
+                engine4heroes::Blit( piece->sprite, display, view.offsetX + piece->sprite.x() + dx, view.offsetY + piece->sprite.y() + dy );
+        };
+        const auto blitIn = [&]( const engine4heroes::Sprite & sprite, const engine4heroes::Rect & area ) {
+            if ( !sprite.empty() )
+                engine4heroes::Blit( sprite, display, area.x + ( area.width - sprite.width() ) / 2, area.y + ( area.height - sprite.height() ) / 2 );
+        };
+        // The text buttons (FUN_005A0010: the layer's place, the large button's art, the caption) and OK.
+        const std::array<std::pair<const char *, std::string>, 3> textButtons{
+            { { "reset_button", text( "reset" ) }, { "standard_button", text( "standard" ) }, { "campaign_button", text( "campaign" ) } } };
+        const std::optional<engine4heroes::Rect> okArea = areaOf( "ok_button" );
+        const std::optional<engine4heroes::Rect> rail = areaOf( "scrollbar" );
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            if ( const auto area = areaOf( "title_text" ) )
+                drawCentred( text( "title" ), *area, engine4heroes::FontSize::LARGE,
+                             engine4heroes::FontColor::GRAY, display );
+            for ( int32_t row = 0; row < 5 && first + row < 10; ++row ) {
+                const HighScores::Entry & entry = table()[static_cast<size_t>( first + row )];
+                blitAt( pieceOf( "position_1" ), 0, row * rowStep );
+                blitAt( pieceOf( "creature_ring" ), 0, row * rowStep );
+                if ( const auto area = shifted( areaOf( "creature_portrait" ), row ) )
+                    if ( const Town::CreatureInfo * rank = Town::creatureInfoById( entry.rank ) )
+                        for ( const std::string & wanted : { rank->keyword, rank->name } ) {
+                            std::string lowered = wanted;
+                            std::transform( lowered.begin(), lowered.end(), lowered.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
+                            if ( const Piece * icon = findPiece( creatureIcons, lowered ) ) {
+                                blitIn( icon->sprite, *area );
+                                break;
+                            }
+                        }
+                const engine4heroes::FontColor color = entry.fresh ? engine4heroes::FontColor::WHITE : engine4heroes::FontColor::GRAY;
+                if ( const auto area = shifted( areaOf( "rank_text" ), row ) )
+                    drawCentred( std::to_string( first + row + 1 ), *area, engine4heroes::FontSize::LARGE, color, display );
+                if ( const auto area = shifted( areaOf( "days_text" ), row ) )
+                    drawCentred( text( "days" ) + ": " + entry.days, *area, engine4heroes::FontSize::NORMAL, color, display );
+                if ( const auto area = shifted( areaOf( "score_text" ), row ) )
+                    drawCentred( text( "score" ) + ": " + entry.score, *area, engine4heroes::FontSize::NORMAL, color, display );
+                if ( const auto area = shifted( areaOf( "player_text" ), row ) ) {
+                    std::string shown = entry.playerName;
+                    if ( entry.fresh )
+                        shown.insert( std::min( cursor, shown.size() ), "|" );
+                    drawCentred( shown, *area, engine4heroes::FontSize::NORMAL, color, display );
+                }
+                if ( const auto area = shifted( areaOf( "map_text" ), row ) )
+                    drawCentred( entry.mapName, *area, engine4heroes::FontSize::NORMAL, color, display );
+            }
+            if ( rail ) {
+                const auto & middle = Assets::getImage( ImageId::LAYERS_VERTICAL_SCROLL, 0 );
+                for ( int32_t y = rail->y + 50; middle.height() > 0 && y < rail->y + rail->height - 56; y += middle.height() )
+                    engine4heroes::Blit( middle, 0, 0, display, rail->x, y, middle.width(), std::min( middle.height(), rail->y + rail->height - 56 - y ) );
+                engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_VERTICAL_SCROLL, 5 ), display, rail->x, rail->y );
+                engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_VERTICAL_SCROLL, 2 ), display, rail->x, rail->y + rail->height - 56 );
+                engine4heroes::Blit( Assets::getImage( ImageId::LAYERS_VERTICAL_SCROLL, 3 ), display, rail->x + 8, rail->y + 50 + first * ( rail->height - 133 ) / 5 );
+            }
+            for ( const auto & [piece, caption] : textButtons )
+                if ( const auto area = areaOf( piece ) ) {
+                    const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( *area );
+                    if ( const Piece * look = findPiece( buttonArt, pressed ? "pressed" : "released" ) )
+                        blitIn( look->sprite, *area );
+                    drawCentred( caption, *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                }
+            if ( okArea ) {
+                const bool pressed = events.isMouseLeftButtonPressedAndHeldInArea( *okArea );
+                if ( const Piece * look = findPiece( okArt, pressed ? "pressed" : "released" ) )
+                    blitIn( look->sprite, *okArea );
+            }
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) ) {
+            if ( changed )
+                HighScores::save( tables );
+            return;
+        }
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) || ( okArea && clickSound( events, *okArea ) ) )
+                break;
+            if ( const auto area = areaOf( "standard_button" ); area && clickSound( events, *area ) ) {
+                campaign = false;
+                first = 0;
+                redraw();
+                continue;
+            }
+            if ( const auto area = areaOf( "campaign_button" ); area && clickSound( events, *area ) ) {
+                campaign = true;
+                first = 0;
+                redraw();
+                continue;
+            }
+            if ( const auto area = areaOf( "reset_button" ); area && clickSound( events, *area ) ) {
+                if ( askAdventureQuestion( "", text( "confirm_reset" ) ) ) {
+                    tables = HighScores::defaults();
+                    changed = true;
+                    if ( !HighScores::save( tables ) )
+                        showAdventureMessage( "", Town::stringsText( "high_score_save_problem.misc" ), {} );
+                    changed = false;
+                }
+                redraw();
+                continue;
+            }
+            const int32_t scroll = events.isMouseWheelUp() || ( rail && events.MouseClickLeft( { rail->x, rail->y, rail->width, 50 } ) ) ? -1
+                                   : events.isMouseWheelDown() || ( rail && events.MouseClickLeft( { rail->x, rail->y + rail->height - 56, rail->width, 56 } ) ) ? 1
+                                                                                                                                                                   : 0;
+            if ( scroll != 0 ) {
+                first = std::clamp( first + scroll, 0, 5 );
+                redraw();
+                continue;
+            }
+            // The fresh entry's name is typed in place (its text box, +0x138).
+            for ( HighScores::Entry & entry : table() )
+                if ( entry.fresh && events.isAnyKeyPressed() ) {
+                    const std::string before = entry.playerName;
+                    const size_t beforeCursor = cursor;
+                    cursor = engine4heroes::InsertKeySym( entry.playerName, cursor, events.getPressedKeyValue(), LocalEvent::getCurrentKeyModifiers() );
+                    if ( entry.playerName.size() > 32 ) {
+                        entry.playerName = before;
+                        cursor = beforeCursor;
+                    }
+                    changed = changed || entry.playerName != before;
+                    redraw();
+                }
+        }
+        if ( changed && !HighScores::save( tables ) )
+            showAdventureMessage( "", Town::stringsText( "high_score_save_problem.misc" ), {} );
+        engine4heroes::Copy( under, display );
+        display.render();
+    }
+
     void showBlacksmithDialog( const std::string & title, const std::vector<std::string> & gear, const std::vector<std::string> & potions, int32_t & gold,
                                const TownArmy & army, const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52,
                                const std::function<const engine4heroes::Sprite *( int32_t )> & portrait82,

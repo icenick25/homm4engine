@@ -50,6 +50,7 @@
 #include "combat_battlefield.h"
 #include "combat_effects.h"
 #include "combat_melee.h"
+#include "combat_sim.h"
 #include "combat_obstacles.h"
 #include "combat_siege.h"
 #include "combat_turns.h"
@@ -3369,6 +3370,29 @@ namespace Game
             }
             return t;
         };
+        // D6 (COMBAT.md 31): heroes4.exe's Quick Combat is not fought - the simulator on a line (FUN_008462F0 / FUN_00848660) settles it,
+        // with a neutral side's 1.0 .. 1.5 by the difficulty; the results window, then the losses as after a battle.
+        // H4_COMBAT_QUICK_STANDIN=1 keeps the old stand-in (the battle fought out by the computer's rule) for comparison.
+        if ( quick && std::getenv( "H4_COMBAT_QUICK_STANDIN" ) == nullptr ) {
+            const CombatSim::Result sim = CombatSim::run( setup, scene.seed, CombatAi::difficulty() );
+            showCombatResults( sim.armies, sim.winner );
+            const CombatOutcome outcome = sim.winner < 0 ? CombatOutcome::BOTH_DIED : sim.winner == 0 ? CombatOutcome::WON : CombatOutcome::LOST;
+            if ( report != nullptr ) {
+                *report = CombatReport{};
+                report->outcome = outcome;
+                report->town = scene.armies.sides[0].retreatTown;
+                for ( const CombatArmies::Figure & figure : sim.armies.figures ) {
+                    if ( figure.slot < 0 || figure.slot >= 7 )
+                        continue;
+                    const size_t side = static_cast<size_t>( figure.side ), slot = static_cast<size_t>( figure.slot );
+                    report->left[side][slot] = std::max( 0, figure.stack.count );
+                    report->creature[side][slot] = figure.stack.hero ? -1 : figure.stack.creature;
+                    report->lost[side][slot] = std::max( 0, figure.startCount - figure.stack.count );
+                    report->wounds[side][slot] = std::max( 0, figure.wounds );
+                }
+            }
+            return outcome;
+        }
         if ( quick ) {
             // Quick Combat: no screen - the battle is fought out and the results dialog shown (the original's quick combat resolves "immediately and without going to the
             // Combat Screen").

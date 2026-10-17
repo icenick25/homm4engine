@@ -28,6 +28,7 @@
 #include "cursor.h"
 #include "game_assets.h"
 #include "game_charm.h"
+#include "game_highscores.h"
 #include "game_enemy_runs.h"
 #include "game_inventory.h"
 #include "combat_ai.h"
@@ -2049,6 +2050,9 @@ namespace
         // (game +0x64C, 0 easy .. 4 impossible) and each colour's team (player +0x2B8; -1 for a colour
         // not in the game, one team per colour without a setup).
         int32_t playerDifficulty{ 1 };
+        // D8 (UI.md "The score"): each player's battles won (player +0x70) and their score points (+0x6C, FUN_00809C20 -> FUN_007E4940).
+        std::array<int32_t, 6> battlesWon{};
+        std::array<int32_t, 6> battleScore{};
         std::array<int32_t, 6> teamOfColor{ -1, -1, -1, -1, -1, -1 };
         // The played hero of each colour (the engine plays one hero per player): what the map's
         // objects have given it, in heroes4.exe's t_hero fields (ADVENTURE_MAP.md 45).
@@ -2143,6 +2147,9 @@ namespace
             // The objects this hero has used, where each hero may use one only once (their
             // map.objects index): heroes4.exe's per-hero visited set, FUN_0072C480 / FUN_0072C4E0.
             std::set<size_t> visited;
+            // D5: the neutral armies (map.armies index) this hero has slipped past with Stealth - each pays its experience once (t_hero +0x624,
+            // FUN_00733E20, keyed by the army's id +0x2C).
+            std::set<size_t> eluded;
             bool started{ false }; // set from the map's hero once (its level and bonuses)
             // Movement points left today where the army is (ashore its land pool, aboard its sea pool). On land it is its
             // slowest member's rest (K3d, SKILLS.md 10b: refreshLand from the slots' landShare); 1500 until its members are filled in.
@@ -2596,6 +2603,7 @@ namespace
         io( archive, hero.lighthouse );
         io( archive, hero.skills );
         io( archive, hero.skillsSet );
+        io( archive, hero.eluded );
     }
 
     void io( GameState::Archive & archive, Kingdom::Governing & governing )
@@ -2641,6 +2649,8 @@ namespace
         io( archive, kingdom.governing );
         io( archive, kingdom.townScreenHeroes );
         io( archive, kingdom.playerDifficulty );
+        io( archive, kingdom.battlesWon );
+        io( archive, kingdom.battleScore );
         io( archive, kingdom.teamOfColor );
         io( archive, kingdom.heroes );
         io( archive, kingdom.activeHero );
@@ -4364,6 +4374,159 @@ namespace Game
         return heroProduction( known && state->skillsSet ? state->skills : startingSkills( hero ), level, day );
     }
 
+    // DIFFICULTY_PLAN D8c (UI.md "The score"): heroes4.exe's FUN_0081AD30 - a won game's score for `player`, every part with its cap.
+    Game::ScoreInfo scoreOf( const H4Map::MapData & map, const Kingdom & kingdom, const uint8_t player, const int32_t mapDifficulty, const std::string & playerName )
+    {
+        Game::ScoreInfo score;
+        score.playerName = playerName;
+        if ( player >= 6 )
+            return score;
+        const size_t size = map.dimension < 0x4D ? 0 : map.dimension < 0x99 ? 1 : map.dimension < 0xE5 ? 2 : 3;
+        const int32_t difficulty = std::clamp( kingdom.playerDifficulty, 0, 4 );
+        score.playerDifficulty = difficulty;
+        score.mapDifficulty = std::clamp( mapDifficulty, 0, 4 );
+        score.day = kingdom.day;
+        // The creatures' gold cost (traits +0x78) and the artifacts by level (1 treasure, 2 minor, 3 major, 5 relic, 6 divine; the engine's
+        // levels 1-3 and 4 relic) - 0x0099113C.
+        int64_t armyGold = 0;
+        const auto addCreatures = [&]( const int32_t creature, const int32_t count ) {
+            if ( const Game::Town::CreatureInfo * info = count > 0 ? Game::Town::creatureInfoById( creature ) : nullptr )
+                armyGold += static_cast<int64_t>( info->cost[H4Map::MATERIAL_GOLD] ) * count;
+        };
+        static constexpr std::array<std::array<int32_t, 5>, 4> artifactPoints{ { { 10, 20, 40, 76, 76 }, { 5, 10, 20, 45, 45 }, { 1, 5, 10, 45, 45 }, { 0, 3, 8, 30, 30 } } };
+        const auto addArtifact = [&]( const std::string & artifact ) {
+            const int32_t level = artifact.empty() ? -1 : H4Map::artifactLevel( artifact );
+            if ( level < 1 || level > 4 )
+                return; // items, potions and none
+            ++score.artifacts;
+            score.artifactPoints += artifactPoints[size][static_cast<size_t>( level - 1 )];
+        };
+        int32_t bestLevel = -1;
+        const auto armyOf = [&]( const Kingdom::HeroState & state ) {
+            for ( const Kingdom::HeroState::ArmySlot & slot : state.army )
+                if ( !slot.hero )
+                    addCreatures( slot.creature, slot.count );
+        };
+        // The player's heroes still in play: their armies, their artifacts, the best one's level.
+        for ( size_t i = 0; i < map.heroes.size(); ++i ) {
+            const H4Map::Hero & hero = map.heroes[i];
+            if ( hero.player != player || !heroInPlay( map, kingdom, i ) )
+                continue;
+            const Kingdom::HeroState * state = i < kingdom.parked.size() && kingdom.parked[i].started ? &kingdom.parked[i] : nullptr;
+            if ( i == kingdom.activeHero && !kingdom.activeArmy && kingdom.heroes[player].started )
+                state = &kingdom.heroes[player];
+            if ( state != nullptr && state->dead )
+                continue;
+            const int32_t level = state != nullptr ? levelOfExperience( std::max( state->experience, experienceForLevel( hero.startLevel ) ) ) : std::max<int32_t>( 1, hero.startLevel );
+            if ( state != nullptr ) {
+                if ( state->armyFilled )
+                    armyOf( *state );
+                else
+                    for ( const H4Map::ArmyStack & escort : map.armies )
+                        if ( escort.hasHero && escort.level == hero.level && escort.row == hero.row && escort.col == hero.col )
+                            for ( const auto & [creature, count] : escort.creatures )
+                                addCreatures( creature, count );
+                for ( const std::string & worn : state->equipped )
+                    addArtifact( worn );
+                for ( const std::string & carried : state->artifacts )
+                    addArtifact( carried );
+            }
+            if ( level > bestLevel ) {
+                bestLevel = level;
+                score.heroName = heroDisplayName( hero, map.gameSeed );
+                score.heroPortrait = std::make_shared<const engine4heroes::Sprite>( heroPortrait52( heroKeyword( hero, map.gameSeed ), 52 ) );
+            }
+        }
+        // Armies without a hero, and the towns' garrisons; the towns themselves.
+        for ( size_t i = 0; i < map.armies.size(); ++i ) {
+            const H4Map::ArmyStack & army = map.armies[i];
+            if ( army.player != player || army.hasHero || army.level < 0 )
+                continue;
+            const auto parked = kingdom.parkedArmies.find( i );
+            if ( parked != kingdom.parkedArmies.end() && parked->second.armyFilled )
+                armyOf( parked->second );
+            else
+                for ( const auto & [creature, count] : army.creatures )
+                    addCreatures( creature, count );
+        }
+        for ( const H4Map::PlacedObject & object : map.objects ) {
+            if ( object.townReady && object.owner == player && object.level >= 0 ) {
+                ++score.towns;
+                for ( const auto & [creature, count] : object.townGarrison )
+                    if ( creature >= 0 )
+                        addCreatures( creature, count );
+            }
+            if ( object.quest && ( object.quest->completed & ( 1u << player ) ) != 0 )
+                ++score.quests;
+        }
+        score.armyValue = static_cast<int32_t>( armyGold );
+        static constexpr std::array<float, 4> armyFactor{ 0.001f, 0.0005f, 0.00025f, 0.000125f }; // 0x009911D4
+        score.armyPoints = std::min( 24, static_cast<int32_t>( armyGold * armyFactor[size] ) );
+        score.artifactPoints = std::min( score.artifactPoints, 76 );
+        // The best hero's levels over the size's threshold (0x00991190 / 0x009911A4; XL with one level: the fifth column).
+        if ( bestLevel >= 0 ) {
+            static constexpr std::array<int32_t, 5> threshold{ 3, 4, 5, 6, 7 }, perLevel{ 10, 6, 5, 3, 2 };
+            const size_t column = size == 3 && map.numLevels < 2 ? 4 : size;
+            const int32_t over = bestLevel - threshold[column];
+            if ( over > 0 )
+                score.heroPoints = std::min( 76, over * perLevel[column] );
+        }
+        score.battlesWon = kingdom.battlesWon[player];
+        score.battlePoints = std::min( 72, kingdom.battleScore[player] );
+        static constexpr std::array<int32_t, 4> questFactor{ 48, 24, 12, 8 }, townFactor{ 30, 15, 10, 10 };
+        score.questPoints = std::min( 96, score.quests * questFactor[size] );
+        score.townPoints = std::min( 120, score.towns * townFactor[size] );
+        // Wealth: the materials gained since the start (FUN_007DF600), the six others at 125 / 250 halved (0x0098C3A0).
+        static constexpr std::array<int32_t, H4Map::MATERIAL_COUNT> materialValue{ 1, 125, 125, 250, 250, 250, 250 };
+        int64_t wealth = 0;
+        for ( size_t m = 0; m < H4Map::MATERIAL_COUNT; ++m ) {
+            const int64_t gained = static_cast<int64_t>( kingdom.materials[player][m] ) - startingMaterials[0][static_cast<size_t>( difficulty )][m];
+            wealth += m == H4Map::MATERIAL_GOLD ? gained : materialValue[m] * gained / 2;
+        }
+        score.wealth = static_cast<int32_t>( std::max<int64_t>( 0, wealth ) );
+        static constexpr std::array<float, 4> wealthFactor{ 0.002f, 0.001f, 0.0005f, 0.00025f }; // 0x009911C0
+        score.wealthPoints = std::min( 48, static_cast<int32_t>( score.wealth * wealthFactor[size] ) );
+        // Exploration (FUN_004CDF40): the share of every level's tiles the player's team has seen, x 12.
+        int64_t tiles = 0, seen = 0;
+        const int32_t team = kingdom.teamOf( player );
+        for ( size_t level = 0; level < map.levels.size(); ++level ) {
+            const H4Map::TileGrid & grid = map.levels[level];
+            for ( int32_t row = 1; row <= grid.size(); ++row )
+                for ( int32_t col = 1; col <= grid.size(); ++col )
+                    if ( grid.at( row, col ).exists ) {
+                        ++tiles;
+                        seen += kingdom.sightAt( team, static_cast<int32_t>( level ), row, col ) != Kingdom::SIGHT_UNSEEN ? 1 : 0;
+                    }
+        }
+        score.explored = tiles > 0 ? static_cast<float>( seen ) / static_cast<float>( tiles ) : 0.0;
+        score.explorationPoints = static_cast<int32_t>( static_cast<float>( score.explored ) * 12.0f );
+        // The difficulty and the time (0x009910C0, 0x009911F0, 0x009911E4), x the map difficulty's percent (0x00A7A2A8).
+        static constexpr std::array<std::array<int32_t, 5>, 4> base{
+            { { 50, 100, 200, 400, 750 }, { 75, 125, 225, 420, 700 }, { 90, 150, 250, 440, 650 }, { 100, 200, 300, 450, 600 } } };
+        static constexpr std::array<int32_t, 4> weekDivisor{ 1, 2, 4, 6 };
+        static constexpr std::array<int32_t, 3> early{ 250, 100, 50 };
+        static constexpr std::array<int32_t, 5> mapPercent{ 50, 75, 100, 125, 150 };
+        score.difficultyPoints = base[size][static_cast<size_t>( difficulty )];
+        score.mapPercent = mapPercent[static_cast<size_t>( score.mapDifficulty )];
+        const uint32_t weeks = static_cast<uint32_t>( score.day / 7 ) / static_cast<uint32_t>( weekDivisor[size] );
+        int32_t time = score.difficultyPoints;
+        if ( weeks < 3 )
+            time += early[weeks];
+        else if ( weeks + 1 >= 9 )
+            time = time * std::max( 30, ( 27 - static_cast<int32_t>( weeks ) ) * 5 ) / 100;
+        score.timePoints = time * score.mapPercent / 100;
+        score.total = std::max( 0, score.timePoints + score.battlePoints + score.questPoints + score.wealthPoints + score.explorationPoints + score.armyPoints
+                                       + score.artifactPoints + score.heroPoints + score.townPoints );
+        // The rank (FUN_0081B560): the creatures of the installed expansion (FUN_00435C80; the Complete edition: 2) by experience value, then id.
+        score.rank = HighScores::rankCreature( score.total );
+        // The town picture follows the player's alignment (H4Map's order: life, order, might, nature, chaos, death; the dialog's: life,
+        // order, death, chaos, nature, might).
+        static constexpr std::array<int32_t, 6> picture{ 0, 1, 5, 4, 3, 2 };
+        const int32_t alignment = map.playerAlignment[player];
+        score.alignment = alignment >= 0 && alignment < 6 ? picture[static_cast<size_t>( alignment )] : 0;
+        return score;
+    }
+
     // A kingdom's income a day (FUN_007E10F0, the Kingdom Overview's "/day" figures): its mines' production,
     // its towns' gold (FUN_0089A2B0) and what its heroes produce (vtable +0x60, K4: Estates, Mining).
     // 🟡 Not here: the creatures that produce (+0x60 of creature type 0x2F) and the artifacts.
@@ -5997,6 +6160,8 @@ namespace Game
         // The town the hero is on its way into: set when a path ends with the step through a
         // gate (that step is not walked - the hero stops in front of the gate and the town opens).
         int32_t townToOpen = -1;
+        // D5: the experience the played hero gained this move by slipping past neutral armies (army_mover.cpp), told when it stops.
+        int64_t elusionGained = 0;
         // The player's other armies on this level, by tile: a hero (map.heroes index) or an army
         // without one (map.armies index). A path may end on one: the played army stops next to it,
         // facing it, and the two meet (armyToMeet) - both armies in the army screen's two rows.
@@ -10926,6 +11091,15 @@ namespace Game
                 std::cout << "Test skill: " << skillDisplayName( skill, mastery ) << ", movement " << kingdom.heroes[heroPlayer].movement << std::endl;
             }
         }
+        // D5 headless: H4_TEST_ALONE=1 sends the played hero's creatures away when the screen opens (so its Stealth counts alone).
+        if ( std::getenv( "H4_TEST_ALONE" ) != nullptr && heroPlayer < kingdom.heroes.size() && !playingArmy && kingdom.heroes[heroPlayer].armyFilled ) {
+            for ( Kingdom::HeroState::ArmySlot & slot : kingdom.heroes[heroPlayer].army )
+                if ( !slot.hero ) {
+                    slot.creature = -1;
+                    slot.count = 0;
+                }
+            std::cout << "Test: the played hero is alone" << std::endl;
+        }
         // Headless: H4_PRINT_STRINGS=<key>,... prints those strings.text entries.
         if ( const char * keys = std::getenv( "H4_PRINT_STRINGS" ) ) {
             std::string list = keys;
@@ -15088,6 +15262,60 @@ namespace Game
                 }
             };
 
+            // D5, heroes4.exe army_mover.cpp FUN_00546300 (on each new square): a moving army that has an owner and a living hero, and
+            // whose stealth (FUN_006428A0: its members' lowest - a hero's Stealth mastery, a creature's 1 or -1) is at least 1, slips
+            // past every unowned army (t_army) within 2 tiles whose scouting level (FUN_00642860 via t_army +0xC vtable +0x24: its
+            // members' highest - a creature's level - 2) + 1 is below that stealth. "mark eluded armies" (FUN_00546050) then gives
+            // each living hero of the moving army that has not slipped past that army before (FUN_00733E20, unowned armies only) the
+            // army's value (FUN_006411D0: count x experience value) / (difficulty factor x 4) + 0.5 experience; the move's end
+            // (FUN_005469D0 -> FUN_00546720) tells it with stealth_use_singular / _plural. AI.md 4a, DIFFICULTY_PLAN D5.
+            // 🟡 Only the played hero is paid (riders not), as with a battle's experience.
+            const auto noteEluded = [&]() {
+                if ( !heroPlayed || heroPlayer >= kingdom.heroes.size() )
+                    return;
+                Kingdom::HeroState & state = kingdom.heroes[heroPlayer];
+                int32_t stealth = heroMastery( startingHero, &state, 17 );
+                if ( state.armyFilled )
+                    for ( const Kingdom::HeroState::ArmySlot & slot : state.army ) {
+                        if ( slot.hero && slot.heroIndex >= 0 && static_cast<size_t>( slot.heroIndex ) < map.heroes.size() && slot.heroIndex != static_cast<int32_t>( kingdom.activeHero ) ) {
+                            const size_t rider = static_cast<size_t>( slot.heroIndex );
+                            stealth = std::min( stealth, heroMastery( map.heroes[rider], rider < kingdom.parked.size() && kingdom.parked[rider].started ? &kingdom.parked[rider] : nullptr, 17 ) );
+                        }
+                        else if ( !slot.hero && slot.count > 0 )
+                            stealth = std::min( stealth, creatureStealth( slot.creature ) );
+                    }
+                else
+                    for ( const H4Map::ArmyStack & escort : map.armies )
+                        if ( escort.hasHero && escort.level == startingHero.level && escort.row == startingHero.row && escort.col == startingHero.col )
+                            for ( const auto & [creature, count] : escort.creatures )
+                                if ( count > 0 )
+                                    stealth = std::min( stealth, creatureStealth( creature ) );
+                if ( stealth < 1 )
+                    return;
+                const double factor = H4Map::difficultyFactor( kingdom.playerDifficulty );
+                for ( size_t i = 0; i < map.armies.size(); ++i ) {
+                    const H4Map::ArmyStack & other = map.armies[i];
+                    if ( other.player < 6 || other.level != heroLevel || std::abs( other.row - heroRow ) > 2 || std::abs( other.col - heroCol ) > 2 )
+                        continue;
+                    int32_t scouting = -1, value = 0;
+                    bool alive = false;
+                    for ( const auto & [creature, count] : other.creatures )
+                        if ( count > 0 ) {
+                            alive = true;
+                            scouting = std::max( scouting, creatureScouting( creature ) );
+                            value += count * AdvActor::creatureStrength( creature );
+                        }
+                    // 🟡 A neutral army led by a hero: its hero's Scouting and value are not counted.
+                    if ( !alive || scouting + 1 >= stealth || !state.eluded.insert( i ).second )
+                        continue;
+                    const int64_t gained = static_cast<int64_t>( value / ( factor * 4.0 ) + 0.5 );
+                    state.experience = static_cast<int32_t>( std::min<int64_t>( experienceForLevel( 70 ), state.experience + gained ) );
+                    elusionGained += gained;
+                    std::cout << "Slipped past the army at " << other.row << "," << other.col << " (scouting " << scouting << ", stealth " << stealth << "): " << gained
+                              << " experience, now " << state.experience << std::endl;
+                }
+            };
+
             // The hero's tile, and the camera if it is following it, after a step lands.
             const auto finishStep = [&]() {
                 // The step's cost comes off today's movement (FUN_004FF180: cost < left ? left - cost
@@ -15124,6 +15352,8 @@ namespace Game
                 updateAmbientSounds();
                 // The army sees from its new tile (FUN_004F98C0 on the move).
                 refreshSight();
+                noteEluded(); // D5: Stealth
+
                 heroPixelX = 0;
                 heroPixelY = 0;
                 heroStepProgress = 0;
@@ -18825,6 +19055,31 @@ namespace Game
                 if ( std::getenv( "H4_COMBAT_SHOT" ) == nullptr )
                     Game::showAdventureMessage( "", note, {} );
             }
+            // D8 (UI.md "The score"): a won battle counts for the score - FUN_00809C20 -> FUN_007E4940: the winner's armies' value over the
+            // loser's as they came (FUN_006411D0: count x experience value; a hero (level + 1) x 100), in five steps, points by the map's
+            // size (0x0098EB00). 🟡 Every hero is counted as level 1 (200).
+            if ( playedWon && heroPlayer < kingdom.battlesWon.size() ) {
+                std::array<int64_t, 2> value{};
+                for ( size_t side = 0; side < 2; ++side )
+                    for ( size_t slot = 0; slot < 7; ++slot ) {
+                        const int32_t count = report.left[side][slot] + report.lost[side][slot];
+                        if ( count <= 0 )
+                            continue;
+                        const Game::Town::CreatureInfo * info = Game::Town::creatureInfoById( report.creature[side][slot] );
+                        value[side] += info != nullptr ? static_cast<int64_t>( info->experience ) * count : 200;
+                    }
+                static constexpr std::array<std::array<int32_t, 5>, 4> points{ { { 60, 40, 30, 20, 10 }, { 45, 30, 25, 15, 8 }, { 30, 20, 15, 10, 5 }, { 30, 20, 10, 8, 3 } } };
+                int32_t gained = 0;
+                if ( value[1] > 0 ) {
+                    const float ratio = static_cast<float>( value[0] ) / static_cast<float>( value[1] );
+                    const int32_t step = ratio <= 0.333f ? 0 : ratio <= 0.5f ? 1 : ratio <= 0.666f ? 2 : ratio <= 1.0f ? 3 : ratio <= 1.5f ? 4 : -1;
+                    const size_t size = map.dimension < 0x4D ? 0 : map.dimension < 0x99 ? 1 : map.dimension < 0xE5 ? 2 : 3;
+                    gained = step < 0 ? 0 : points[size][static_cast<size_t>( step )];
+                }
+                ++kingdom.battlesWon[heroPlayer];
+                kingdom.battleScore[heroPlayer] += gained;
+                std::cout << "Battle won for the score: +" << gained << " (" << value[0] << " against " << value[1] << ")" << std::endl;
+            }
             // The experience.
             if ( playedWon && heroPlayed && heroPlayer < kingdom.heroes.size() ) {
                 int64_t gained = 0;
@@ -21843,6 +22098,41 @@ namespace Game
                     AudioManager::setAmbientSounds( {} );
                     Game::playGameOverVideo( won );
                 }
+                // D8 (UI.md "The score dialog"): FUN_004C5850 - a won game that is not a campaign shows t_score_dialog (the engine has no campaigns).
+                if ( won ) {
+                    const Game::ScenarioTexts texts = Game::scenarioTexts( h4cPath.string() );
+                    const Game::ScoreInfo score = scoreOf( map, kingdom, heroPlayer, texts.difficulty, "Player" );
+                    // Headless: H4_SCORE_SHOT=<image> saves the dialog as it opens and goes on; H4_HIGHSCORE_SHOT=<image> then the high
+                    // scores with the entry put in (nothing is written).
+                    if ( const char * shot = std::getenv( "H4_SCORE_SHOT" ) ) {
+                        Game::setObjectDialogPreview( shot );
+                        const std::string name = Game::showScoreDialog( score );
+                        if ( const char * tableShot = std::getenv( "H4_HIGHSCORE_SHOT" ) ) {
+                            HighScores::Tables tables = HighScores::load();
+                            const int32_t place = HighScores::insert( tables, false, score.day, score.total, name, texts.name, score.rank );
+                            std::cout << "High scores: place " << place << std::endl;
+                            Game::setObjectDialogPreview( tableShot );
+                            Game::showHighScoreDialog( tables, false );
+                        }
+                        Game::setObjectDialogPreview( "" );
+                    }
+                    else if ( std::getenv( "H4_TEST_NO_DIALOGS" ) == nullptr && std::getenv( "H4_AUTO_YES" ) == nullptr ) {
+                        // D8d, FUN_006F51D0 (Close): the score goes in the standard table; when it made the ten, the file is written and
+                        // the high scores shown.
+                        const std::string name = Game::showScoreDialog( score );
+                        HighScores::Tables tables = HighScores::load();
+                        if ( HighScores::insert( tables, false, score.day, score.total, name, texts.name, score.rank ) >= 0 ) {
+                            if ( !HighScores::save( tables ) )
+                                Game::showAdventureMessage( "", Game::Town::stringsText( "high_score_save_problem.misc" ), {} );
+                            Game::showHighScoreDialog( tables, false );
+                        }
+                    }
+                    else
+                        std::cout << "Score: total " << score.total << ", rank creature " << score.rank << " (time " << score.timePoints << ", battles " << score.battlePoints
+                                  << ", army " << score.armyPoints << ", wealth " << score.wealthPoints << ", quests " << score.questPoints << ", artifacts "
+                                  << score.artifactPoints << ", exploration " << score.explorationPoints << ", hero " << score.heroPoints << ", towns " << score.townPoints
+                                  << ")" << std::endl;
+                }
                 return -2; // to the main menu
             }
             // M9: a script's battle or owner change asked for the screen to be built again.
@@ -22197,7 +22487,7 @@ namespace Game
                 size_t differ = 0;
                 while ( differ < first.size() && differ < second.size() && first[differ] == second[differ] )
                     ++differ;
-                std::cout << "Roundtrip: after the load " << second.size() << " bytes, day " << kingdom.day + 1 << ", hero at " << heroRow << "," << heroCol
+                std::cout << "Roundtrip: after the load " << second.size() << " bytes, day " << kingdom.day + 1 << ", difficulty " << kingdom.playerDifficulty << " (setup " << map.start.difficulty << ", battle AI " << CombatAi::difficulty() << ")" << ", hero at " << heroRow << "," << heroCol
                           << ( first == second ? ": identical" : ": DIFFERENT from byte " + std::to_string( differ ) ) << std::endl;
                 std::_Exit( first == second ? EXIT_SUCCESS : EXIT_FAILURE );
             }
@@ -22759,6 +23049,18 @@ namespace Game
                         display.render( drawFps() );
                 }
 
+                // D5: the move is over - what Stealth earned on it (FUN_00546720: stealth_use_singular for one hero, else _plural).
+                if ( elusionGained > 0 && heroPhase == HeroPhase::Stand && !visitDialog ) {
+                    const std::string heroName = heroDisplayName( startingHero, map.gameSeed );
+                    std::string text = Game::Town::stringsText( "stealth_use_singular.misc" );
+                    for ( const auto & [token, value] : std::vector<std::pair<std::string, std::string>>{
+                              { "%hero_name", heroName }, { "%Hero_name", heroName }, { "%his", startingHero.gender == 0 ? "her" : "his" } } )
+                        text = replaceToken( text, token, value );
+                    elusionGained = 0;
+                    std::cout << "Stealth: " << text << std::endl;
+                    if ( std::getenv( "H4_TEST_NO_DIALOGS" ) == nullptr )
+                        Game::showAdventureMessage( "", text, {} );
+                }
                 // The hero has stopped in front of a town gate (enterObjectIfNext): open the town,
                 // then bring the map back as it was.
                 // M5b: the town's Entered event first (FUN_00897170), for its owner; the screen opens if it is still the player's.

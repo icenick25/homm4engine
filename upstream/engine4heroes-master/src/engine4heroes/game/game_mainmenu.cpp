@@ -45,8 +45,10 @@
 #include "configuration.h"
 #include "game_adventuremap.h"
 #include "game_assets.h"
+#include "game_highscores.h"
 #include "game_mainmenu_ui.h"
 #include "game_scrollbar.h"
+#include "game_townscreen.h"
 #include "game_spells.h"
 #include "game_town.h"
 #include "game_window_layer.h"
@@ -4082,6 +4084,11 @@ namespace Game
                     // Rebuild the menu for the newly allocated display surface.
                     openMainMenu();
                     return;
+                }
+                else if ( selection == 1 ) {
+                    // D8d (UI.md "The high scores"): the main menu's High Scores (FUN_00773FC0 -> t_high_score_dialog).
+                    HighScores::Tables tables = HighScores::load();
+                    Game::showHighScoreDialog( tables, false );
                 }
                 else if ( selection > 0 )
                     showMessageDialog( "Work in progress", false );

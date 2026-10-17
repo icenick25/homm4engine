@@ -76,8 +76,15 @@ namespace
                     const uint16_t length = stream.getLE16();
                     cells.push_back( length == 0 ? std::string() : stream.getString( length ) );
                 }
+                // Headless: H4_SPELL_ROWS=2 prints every row whole, its cells numbered.
+                if ( const char * mode = std::getenv( "H4_SPELL_ROWS" ); mode != nullptr && std::string( mode ) == "2" ) {
+                    std::cout << "  spell table row " << row << ":";
+                    for ( size_t i = 0; i < cells.size(); ++i )
+                        std::cout << " [" << i << "]" << cells[i];
+                    std::cout << std::endl;
+                }
                 // Headless: H4_SPELL_ROWS=1 prints every row: keyword, name, level, the Adventure (10) and Combat (12) columns.
-                if ( std::getenv( "H4_SPELL_ROWS" ) != nullptr && cells.size() > 12 )
+                else if ( std::getenv( "H4_SPELL_ROWS" ) != nullptr && cells.size() > 12 )
                     std::cout << "  spell row \"" << cells[0] << "\" \"" << cells[1] << "\" L" << cells[3] << ( cells[10].empty() ? "" : " ADV" ) << ( cells[12].empty() ? "" : " CMB" ) << std::endl;
                 if ( cells.size() >= 2 && !cells[0].empty() && !cells[1].empty() )
                     result.emplace( lowered( cells[0] ), std::move( cells ) );
@@ -154,6 +161,16 @@ namespace Game::Spells
                 entry.guildHeroText = cell( cells, 35 );
                 entry.spellBookText = cell( cells, 36 );
                 entry.highPriority = !cell( cells, 37 ).empty();
+                static constexpr std::array<const char *, 8> aiTypes{ "blessing", "curse", "damage", "hand_of_death", "healing", "resurrection", "sacrifice", "summoning" };
+                const std::string type = lowered( cell( cells, 38 ) );
+                for ( size_t t = 0; t < aiTypes.size(); ++t )
+                    if ( type == aiTypes[t] )
+                        entry.aiType = static_cast<int32_t>( t );
+                entry.aiDefense = !cell( cells, 39 ).empty();
+                entry.aiMagic = !cell( cells, 40 ).empty();
+                entry.aiMass = !cell( cells, 41 ).empty();
+                entry.aiOffense = !cell( cells, 42 ).empty();
+                entry.aiValue = std::atoi( cell( cells, 43 ).c_str() );
             }
             return result;
         }();

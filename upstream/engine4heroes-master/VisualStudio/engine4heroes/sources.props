@@ -48,6 +48,8 @@
     <ClCompile Include="src\engine4heroes\game\terrain_renderer.cpp" />
     <ClCompile Include="src\engine4heroes\game\terrain_transition_builder.cpp" />
     <ClCompile Include="src\engine4heroes\game\combat_ai.cpp" />
+    <ClCompile Include="src\engine4heroes\game\combat_sim.cpp" />
+    <ClCompile Include="src\engine4heroes\game\game_highscores.cpp" />
     <ClCompile Include="src\engine4heroes\game\combat_armies.cpp" />
     <ClCompile Include="src\engine4heroes\game\combat_battlefield.cpp" />
     <ClCompile Include="src\engine4heroes\game\combat_effects.cpp" />
@@ -117,6 +119,8 @@
     <ClInclude Include="src\engine4heroes\game\terrain_renderer.h" />
     <ClInclude Include="src\engine4heroes\game\terrain_transition_builder.h" />
     <ClInclude Include="src\engine4heroes\game\combat_ai.h" />
+    <ClInclude Include="src\engine4heroes\game\combat_sim.h" />
+    <ClInclude Include="src\engine4heroes\game\game_highscores.h" />
     <ClInclude Include="src\engine4heroes\game\combat_armies.h" />
     <ClInclude Include="src\engine4heroes\game\combat_battlefield.h" />
     <ClInclude Include="src\engine4heroes\game\combat_effects.h" />

@@ -75,6 +75,15 @@ namespace Game::Spells
         bool resistedIfEnemy{ false };
         bool teachable{ false }; // column 32 (flag 0x10000000): guilds and shrines teach it
         bool highPriority{ false }; // column 37 (flag 0x40000): a guild offers one of these first
+        // D6c (COMBAT.md 31g): the AI columns - 38 Type (record +0x80, by the keyword list 0x00995190: 0 blessing, 1 curse, 2 damage,
+        // 3 hand_of_death, 4 healing, 5 resurrection, 6 sacrifice, 7 summoning; -1 empty or another word), 39 Defense (flag 0x40),
+        // 40 Magic (0x80), 41 Mass Effect (0x100000), 42 Offense (0x100), 43 Value (+0x84).
+        int32_t aiType{ -1 };
+        bool aiDefense{ false };
+        bool aiMagic{ false };
+        bool aiMass{ false };
+        bool aiOffense{ false };
+        int32_t aiValue{ 0 };
     };
 
     // A spell's row; an empty Info (level 0, school -1) for an id the table does not have.

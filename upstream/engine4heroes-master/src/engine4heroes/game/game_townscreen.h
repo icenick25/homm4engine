@@ -24,9 +24,11 @@
 #include <array>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "game_highscores.h"
 #include "game_mainmenu.h"
 #include "h4c_map_data.h"
 #include "image.h"
@@ -648,6 +650,48 @@ namespace Game
 
     // The Game Menu's Scenario Information window; Okay, Escape or Enter close it.
     void showScenarioInformation( const ScenarioInformation & info );
+
+    // DIFFICULTY_PLAN D8 (UI.md "The score and the high scores"): heroes4.exe's score of a won game (FUN_0081AD30) - each part's
+    // count and points as t_score_dialog shows them (layers.dialog.win).
+    struct ScoreInfo
+    {
+        int32_t playerDifficulty{ 1 };
+        int32_t mapDifficulty{ 1 };
+        int32_t difficultyPoints{ 0 }; // out +0x44: the base by map size and player difficulty
+        int32_t mapPercent{ 100 }; // out +0x3C
+        int32_t day{ 0 }; // out +0x18 (game +0xEC)
+        int32_t timePoints{ 0 }; // out +0x68: the base for the weeks taken, x the map percent
+        int32_t battlesWon{ 0 }; // out +0x10
+        int32_t battlePoints{ 0 }; // out +0x0C
+        int32_t armyValue{ 0 }; // out +0x6C: the creatures' gold cost
+        int32_t armyPoints{ 0 }; // out +0x00
+        int32_t wealth{ 0 }; // out +0x60
+        int32_t wealthPoints{ 0 }; // out +0x78
+        int32_t quests{ 0 }; // out +0x4C
+        int32_t questPoints{ 0 }; // out +0x48
+        int32_t artifacts{ 0 }; // out +0x08
+        int32_t artifactPoints{ 0 }; // out +0x04
+        double explored{ 0 }; // out +0x40: the share of tiles explored
+        int32_t explorationPoints{ 0 }; // out +0x1C
+        std::string heroName; // the best hero (out +0x64)
+        std::shared_ptr<const engine4heroes::Sprite> heroPortrait; // its 52 px portrait
+        int32_t heroPoints{ 0 }; // out +0x38
+        int32_t towns{ 0 }; // out +0x70
+        int32_t townPoints{ 0 }; // out +0x74
+        int32_t alignment{ 0 }; // the player's (0 life .. 5 might): the town picture
+        int32_t total{ 0 }; // out +0x20
+        int32_t rank{ -1 }; // out +0x14: a creature id
+        std::string playerName;
+    };
+
+    // t_score_dialog (FUN_006F7BC0): the parts, the total and the rank, a box for the player's name; Close (or Enter / Escape) returns
+    // the name as typed.
+    std::string showScoreDialog( const ScoreInfo & score );
+
+    // D8d (UI.md "The high scores"): t_high_score_dialog (FUN_006B9B00, layers.dialog.high_score) - five of the ten entries at a time
+    // (the scroll bar, the wheel), Standard / Campaign switch the table, Reset (confirm_reset.high_score) brings back the defaults,
+    // OK closes. The entry just put in ("fresh") has its player name typed in place. The tables are saved when they changed.
+    void showHighScoreDialog( HighScores::Tables & tables, bool campaign );
 
     // The adventure map's Blacksmith (heroes4.exe FUN_00435A50 -> FUN_00670D90; ADVENTURE_MAP.md 56a):
     // layers.dialog.blacksmith.layout around the blacksmith.generic shelves, `gear` on the top row
