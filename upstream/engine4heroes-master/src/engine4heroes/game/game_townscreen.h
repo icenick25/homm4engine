@@ -20,11 +20,14 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
 
+#include "game_mainmenu.h"
 #include "h4c_map_data.h"
 #include "image.h"
 #include "math_base.h"
@@ -84,12 +87,62 @@ namespace Game
         int32_t wounds{ 0 }; // A1: the top creature's wounds (a hero's own), carried through the army screen
         std::vector<int32_t> spellEffects; // A2: the boosts it carries until its next battle
         float landShare{ 1.0f }; // K3d: its share of the day's land movement left, kept through the town screen
+        std::vector<H4Map::StackBonus> bonuses; // its luck / morale until the next battle (the hero's army slot's)
         bool empty() const
         {
             return !hero && ( creature < 0 || count <= 0 );
         }
     };
     using TownArmy = std::array<TownArmySlot, 7>;
+
+    // A creature stack of the same kind joins `into` (heroes4.exe FUN_0063D300, ARTIFACTS.md 4g): the lower land share, the
+    // counts add, its pack goes after `into`'s, and only what both stacks have stays - the bonus records `other` has identically
+    // and the spell effects (a bitset at +0x84, ANDed) both carry. For the adventure army's slots and the town screen's.
+    template <typename Slot>
+    void mergeCreatureStack( Slot & into, const Slot & other )
+    {
+        into.count += other.count;
+        into.landShare = std::min( into.landShare, other.landShare );
+        into.artifacts.insert( into.artifacts.end(), other.artifacts.begin(), other.artifacts.end() );
+        into.bonuses.erase( std::remove_if( into.bonuses.begin(), into.bonuses.end(),
+                                            [&other]( const H4Map::StackBonus & bonus ) {
+                                                return std::none_of( other.bonuses.begin(), other.bonuses.end(), [&bonus]( const H4Map::StackBonus & shared ) {
+                                                    return shared.kind == bonus.kind && shared.amount == bonus.amount && shared.source == bonus.source;
+                                                } );
+                                            } ),
+                            into.bonuses.end() );
+        into.spellEffects.erase( std::remove_if( into.spellEffects.begin(), into.spellEffects.end(),
+                                                 [&other]( const int32_t effect ) {
+                                                     return std::find( other.spellEffects.begin(), other.spellEffects.end(), effect ) == other.spellEffects.end();
+                                                 } ),
+                                 into.spellEffects.end() );
+    }
+
+    // The split dialog's answer: `target` (empty or the same creature) is to hold `dest` of the two stacks' creatures
+    // (heroes4.exe FUN_006467F0). Those that change sides become a new stack of the giving one - FUN_0063D200 (no pack, no
+    // spell effects, no wounds), its land share and, by FUN_00652660, its bonuses - which FUN_0063FAA0 puts in the empty slot
+    // or merges into the taking stack (mergeCreatureStack); the giver keeps the rest, emptied at none (FUN_0063FC00).
+    template <typename Slot>
+    void splitCreatureStack( Slot & source, Slot & target, const int32_t dest )
+    {
+        Slot & giver = target.empty() || dest > target.count ? source : target;
+        Slot & taker = &giver == &source ? target : source;
+        const int32_t moved = target.empty() ? dest : std::abs( dest - target.count );
+        if ( moved <= 0 )
+            return;
+        Slot part{};
+        part.creature = source.creature;
+        part.count = moved;
+        part.bonuses = giver.bonuses;
+        part.landShare = giver.landShare;
+        if ( taker.empty() )
+            taker = part;
+        else
+            mergeCreatureStack( taker, part );
+        giver.count -= moved;
+        if ( giver.count <= 0 )
+            giver = {};
+    }
 
     // What the creature info window shows for one stack (heroes4.exe FUN_0064CC00; the adventure panel's
     // army info and the 1280 town panel's right-hand scroll): the name, a hero's class line, the four
@@ -554,6 +607,10 @@ namespace Game
         int32_t cost{ 0 };
         std::string line;
         bool castable{ false };
+        // An item's spell (FUN_0086A3B0 -> FUN_0086D9F0, after the known spells): the artifact it comes from - drawn in place of
+        // the spell's icon, listed under the Items bookmark - and for potions their count (the line "1 potion" / "<n> potions").
+        std::string artifact;
+        int32_t potions{ 0 };
     };
 
     // The hero's spell book (heroes4.exe t_spellbook_window, ctor FUN_00868980; layers.dialog.spell_book):
@@ -566,6 +623,7 @@ namespace Game
         int32_t maxSpellPoints{ 0 };
         int32_t startFilter{ 5 }; // the bookmark it opens on: 5 the Adventure Spells, 6 the Combat Spells
         std::function<std::string( const std::string & item )> title;
+        mutable int32_t picked{ -1 }; // set by showSpellBook: the index in `spells` of the entry picked, -1 none
     };
 
     // Opens the spell book on the adventure map (mode 2: it opens on the Adventure Spells): twelve spells a
@@ -611,6 +669,14 @@ namespace Game
     // place (heroes4.exe FUN_0084BAB0; TOWN_SCREEN.md). The `*Owned` flags: whose stacks may change.
     void showUndeadTransformer( TownArmy & garrison, bool garrisonOwned, TownArmy * visitors, bool visitorsOwned,
                                 const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52 );
+
+    // M8: heroes4.exe's full-army window (FUN_006B5DC0 -> the garrison window FUN_006B4C30, layers.dialog.garrison): creatures that
+    // found no room in `army` wait in `extra`; the player moves stacks between the rows (the army keeps at least one stack; heroes
+    // stay in it unless `newArmyAllowed`) and OK keeps the army - what is left in `extra` is lost (its packs go to the army) or, when
+    // `newArmyAllowed`, forms a new army next to it (the caller's job).
+    void showFullArmyDialog( TownArmy & army, TownArmy & extra, bool newArmyAllowed, const std::function<const engine4heroes::Sprite *( int32_t )> & heroPortrait );
+    // M8: (creature, count) as an adventure message shows them (FUN_0055D220 -> FUN_0055CB80): the ring picture over the count.
+    std::vector<MessagePicture> creatureMessagePictures( const std::vector<std::pair<int32_t, int32_t>> & creatures );
 
     // The creature portal's recruit dialog for a town the viewer owns (FUN_008B13B0): returns how many
     // were hired into its garrison, paid from `owned`.

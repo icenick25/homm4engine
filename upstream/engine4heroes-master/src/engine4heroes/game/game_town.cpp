@@ -21,6 +21,7 @@
 #include "game_town.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -32,6 +33,8 @@
 
 #include "adv_actor_model.h"
 #include "game_assets.h"
+#include "game_inventory.h"
+#include "game_mainmenu.h"
 #include "game_spells.h"
 #include "game_townscreen.h"
 
@@ -804,15 +807,19 @@ namespace Game::Town
             if ( dwelling.owner < players || level < 0 || level >= static_cast<int32_t>( guardValue.size() ) || experience <= 0 || !dwelling.guards.empty() )
                 continue;
             const int32_t count = ( guardValue[static_cast<size_t>( level )] + experience / 2 ) / experience;
+            // Made by the dwelling's constructor, then x the difficulty by the game start's setup pass (t_adv_dwelling +0x74,
+            // FUN_0043ECD0 -> t_creature +0xC8; AI.md 4a).
             if ( count > 0 )
-                dwelling.guards.emplace_back( static_cast<uint16_t>( id ), static_cast<uint16_t>( count ) );
+                dwelling.guards.emplace_back( static_cast<uint16_t>( id ), H4Map::scaledStackCount( static_cast<uint16_t>( count ), map.start.difficulty ) );
         }
     }
 
     namespace
     {
-        // table.creature_banks.h4d: two heading rows, then per bank its keyword and up to three (initial
-        // count, per day, creature keyword) stacks, then its treasure columns.
+        // table.creature_banks.h4d (FUN_006480C0, rows of 0xB4 bytes at 0x00AAFCD8): two heading rows, then per bank its keyword and up
+        // to three (initial count, per day, creature keyword) stacks, then its treasure: the Initial percentages (gold .. gems, artifacts,
+        // columns 10-17), the Added ones (18-25) and the Artifact Maximums (Parchments, Scrolls, Potions, Items, Treasures, Minor, Major,
+        // Total; 26-33). C17b (ADVENTURE_MAP.md 62a).
         struct BankRow
         {
             struct Stack
@@ -822,7 +829,22 @@ namespace Game::Town
                 double perDay{ 0.0 };
             };
             std::vector<Stack> stacks;
+            std::array<int32_t, 8> initialPercent{};
+            std::array<int32_t, 8> addedPercent{};
+            // The fifteen artifact kinds' maximums (row +0x74 ..), in the kinds' order below, and the total (+0xB0).
+            std::array<int32_t, 15> maximum{};
+            int32_t maximumTotal{ 0 };
+            // +0x70: the initial guards' experience value x 3 (0x00984DE0), rounded.
+            int32_t initialValue{ 0 };
         };
+        // FUN_00649F20's kinds (values at 0x00984DE8): 0 parchment 1, 1 parchment 2, 2 potion, 3 item, 4 scroll 1, 5 parchment 3, 6 scroll 2,
+        // 7 parchment 4, 8 scroll 3, 9 treasure, 10 parchment 5, 11 scroll 4, 12 minor, 13 scroll 5, 14 major.
+        constexpr std::array<int32_t, 15> bankKindValue{ 250, 450, 500, 500, 500, 800, 900, 1500, 1600, 2000, 2500, 3000, 4000, 5000, 8000 };
+        constexpr std::array<int32_t, 6> bankParchmentKind{ -1, 0, 1, 5, 7, 10 };
+        constexpr std::array<int32_t, 6> bankScrollKind{ -1, 4, 6, 8, 11, 13 };
+        // The material prices the treasure is counted in (0x0098C3A0): gold 1, wood and ore 125, the rest 250.
+        constexpr std::array<int32_t, H4Map::MATERIAL_COUNT> bankMaterialPrice{ 1, 125, 125, 250, 250, 250, 250 };
+
         const std::map<std::string, BankRow> & creatureBankTable()
         {
             static const std::map<std::string, BankRow> table = []() {
@@ -850,12 +872,30 @@ namespace Game::Town
                     if ( row < 2 || cells.size() < 4 || cells[0].empty() )
                         continue;
                     BankRow bank;
+                    double value = 0;
                     for ( size_t first = 1; first + 2 < cells.size() && first <= 7; first += 3 ) {
                         const CreatureInfo * creature = creatureInfo( lowerCase( cells[first + 2] ) );
                         if ( creature == nullptr || creature->id < 0 )
                             continue;
                         bank.stacks.push_back( { creature->id, std::atoi( cells[first].c_str() ), std::atof( cells[first + 1].c_str() ) } );
+                        value += static_cast<double>( creature->experience ) * bank.stacks.back().initial;
                     }
+                    bank.initialValue = static_cast<int32_t>( value * 3.0 + 0.5 );
+                    const auto cell = [&cells]( const size_t column ) { return column < cells.size() ? std::atoi( cells[column].c_str() ) : 0; };
+                    for ( size_t i = 0; i < 8; ++i ) {
+                        bank.initialPercent[i] = cell( 10 + i );
+                        bank.addedPercent[i] = cell( 18 + i );
+                    }
+                    for ( size_t level = 1; level <= 5; ++level ) {
+                        bank.maximum[static_cast<size_t>( bankParchmentKind[level] )] = cell( 26 );
+                        bank.maximum[static_cast<size_t>( bankScrollKind[level] )] = cell( 27 );
+                    }
+                    bank.maximum[2] = cell( 28 );
+                    bank.maximum[3] = cell( 29 );
+                    bank.maximum[9] = cell( 30 );
+                    bank.maximum[12] = cell( 31 );
+                    bank.maximum[14] = cell( 32 );
+                    bank.maximumTotal = cell( 33 );
                     result[lowerCase( cells[0] )] = std::move( bank );
                 }
                 return result;
@@ -863,18 +903,218 @@ namespace Game::Town
             return table;
         }
 
-        // FUN_0064AE30: `days` of growth for each stack, in 256ths; whole creatures join the stack.
-        void growBank( H4Map::PlacedObject & bank, const int32_t days )
+        // heroes4.exe's generator step (DAT_00AC16F8's), from a bank's own state: the treasure's rolls (the original draws from the global one).
+        struct BankRandom
+        {
+            uint32_t state{};
+            int32_t below( const int32_t count )
+            {
+                state = state * 0x343FDu + 0x269EC3u;
+                return count > 0 ? static_cast<int32_t>( ( state >> 16 ) & 0x7FFFu ) % count : 0;
+            }
+        };
+
+        // FUN_00649E00: an artifact's kind - a parchment or scroll by its spell's level, a potion (when the bank gives potions), else by level.
+        int32_t bankArtifactKind( const std::string & artifact, const bool potions )
+        {
+            const int32_t spell = Game::artifactSpell( artifact );
+            if ( spell >= 0 ) {
+                const size_t level = static_cast<size_t>( std::clamp( Game::Spells::info( spell ).level, 1, 5 ) );
+                return artifact.find( "Parchment" ) != std::string::npos ? bankParchmentKind[level] : bankScrollKind[level];
+            }
+            if ( potions && Game::Inventory::isPotion( artifact ) )
+                return 2;
+            switch ( H4Map::artifactLevel( artifact ) ) {
+            case 0:
+                return 3;
+            case 1:
+                return 9;
+            case 2:
+                return 12;
+            default:
+                return 14;
+            }
+        }
+
+        // FUN_004DA1C0: a random spell of that level that guilds teach (the original first avoids the spells already given out).
+        int32_t bankSpell( const int32_t level, BankRandom & random )
+        {
+            std::vector<int32_t> spells;
+            for ( int32_t spell = 0; spell < Game::Spells::COUNT; ++spell )
+                if ( Game::Spells::info( spell ).level == level && Game::Spells::info( spell ).teachable )
+                    spells.push_back( spell );
+            return spells.empty() ? -1 : spells[static_cast<size_t>( random.below( static_cast<int32_t>( spells.size() ) ) )];
+        }
+
+        // FUN_00649F20: the artifact kinds bought with `value`, within the bank's maximums - every kind not at its maximum an equal share,
+        // from the dearest down, until nothing more fits; then the total maximum: the cheapest dropped, and while value is left the dearest
+        // affordable kind added, stopping once that is no better than the one dropped. Returns the value spent; FUN_0064A140 makes the
+        // artifacts (the bank's old ones kept where their kind still has room).
+        int32_t bankArtifacts( H4Map::PlacedObject & bank, const BankRow & row, const int32_t value, BankRandom & random )
+        {
+            std::array<int32_t, 15> counts{};
+            int32_t remaining = value;
+            int32_t total = 0;
+            bool changed = false;
+            do {
+                int32_t share = 0;
+                for ( size_t kind = 0; kind < 15; ++kind )
+                    if ( counts[kind] < row.maximum[kind] )
+                        share += bankKindValue[kind];
+                changed = false;
+                total = 0;
+                int32_t spent = 0;
+                for ( size_t k = 15; k-- > 0; ) {
+                    if ( counts[k] < row.maximum[k] ) {
+                        const int32_t n = std::min( row.maximum[k] - counts[k], share > 0 ? remaining / share : 0 );
+                        if ( n > 0 ) {
+                            counts[k] += n;
+                            remaining -= bankKindValue[k] * n;
+                            changed = true;
+                        }
+                        share -= bankKindValue[k];
+                    }
+                    total += counts[k];
+                    spent += bankKindValue[k] * counts[k];
+                }
+                remaining = value - spent;
+            } while ( changed && remaining > 0 );
+            int32_t dropped = -1;
+            while ( true ) {
+                if ( total > row.maximumTotal || ( total == row.maximumTotal && remaining >= 1 ) ) {
+                    size_t kind = 0;
+                    while ( kind < 15 && counts[kind] <= 0 )
+                        ++kind;
+                    if ( kind == 15 )
+                        break;
+                    const int32_t n = std::min( counts[kind], std::max( 1, total - row.maximumTotal ) );
+                    total -= n;
+                    counts[kind] -= n;
+                    remaining += bankKindValue[kind] * n;
+                    dropped = static_cast<int32_t>( kind );
+                    if ( total >= row.maximumTotal )
+                        continue;
+                }
+                else if ( remaining < 1 )
+                    break;
+                int32_t kind = 14;
+                while ( kind >= 0
+                        && ( remaining < bankKindValue[static_cast<size_t>( kind )] || counts[static_cast<size_t>( kind )] >= row.maximum[static_cast<size_t>( kind )] ) )
+                    --kind;
+                if ( kind < 0 )
+                    break;
+                ++total;
+                remaining -= bankKindValue[static_cast<size_t>( kind )];
+                ++counts[static_cast<size_t>( kind )];
+                if ( kind <= dropped )
+                    break;
+            }
+            // FUN_0064A140: keep the old artifacts while their kind has room, then make the rest.
+            std::array<int32_t, 15> have{};
+            std::vector<std::string> kept;
+            for ( const std::string & artifact : bank.contentArtifacts ) {
+                const size_t kind = static_cast<size_t>( bankArtifactKind( artifact, row.maximum[2] > 0 ) );
+                if ( have[kind] < counts[kind] ) {
+                    ++have[kind];
+                    kept.push_back( artifact );
+                }
+            }
+            bank.contentArtifacts = std::move( kept );
+            for ( size_t kind = 0; kind < 15; ++kind )
+                for ( ; have[kind] < counts[kind]; ++have[kind] ) {
+                    std::string artifact;
+                    const auto parchment = std::find( bankParchmentKind.begin(), bankParchmentKind.end(), static_cast<int32_t>( kind ) );
+                    const auto scroll = std::find( bankScrollKind.begin(), bankScrollKind.end(), static_cast<int32_t>( kind ) );
+                    if ( parchment != bankParchmentKind.end() || scroll != bankScrollKind.end() ) {
+                        const bool isParchment = parchment != bankParchmentKind.end();
+                        const int32_t level = static_cast<int32_t>( isParchment ? parchment - bankParchmentKind.begin() : scroll - bankScrollKind.begin() );
+                        const int32_t spell = bankSpell( level, random );
+                        if ( spell >= 0 )
+                            artifact = Game::spellArtifact( isParchment ? "artifacts.tomes-books-manuals.Parchment" : "artifacts.tomes-books-manuals.Scroll", spell );
+                    }
+                    else {
+                        random.state = random.state * 0x343FDu + 0x269EC3u;
+                        artifact = H4Map::randomArtifact( random.state, kind == 3 ? 0 : kind == 9 ? 1 : kind == 12 ? 2 : 3, kind == 2 );
+                    }
+                    if ( !artifact.empty() )
+                        bank.contentArtifacts.push_back( std::move( artifact ) );
+                }
+            return value - remaining;
+        }
+
+        // FUN_0064AF80: the treasure from the guards' value - the part up to the initial value shared by the Initial percentages, the rest by
+        // the Added ones; artifacts first (when the bank has an artifact total), then the materials from gems down to gold at their prices,
+        // the gold in whole 250s.
+        void bankTreasure( H4Map::PlacedObject & bank, const BankRow & row )
+        {
+            BankRandom random{ static_cast<uint32_t>( bank.row ) * 69621u + static_cast<uint32_t>( bank.col ) * 17u + static_cast<uint32_t>( bank.bankValue ) * 31u };
+            int32_t initial = row.initialValue;
+            int32_t added = bank.bankValue - initial;
+            int32_t initialSum = 0;
+            int32_t addedSum = 0;
+            for ( size_t i = 0; i < H4Map::MATERIAL_COUNT; ++i ) {
+                initialSum += row.initialPercent[i];
+                addedSum += row.addedPercent[i];
+            }
+            if ( row.maximumTotal > 0 ) {
+                const int32_t artifactsInitial = row.initialPercent[7];
+                const int32_t artifactsAdded = row.addedPercent[7];
+                int32_t value = 0;
+                if ( addedSum + artifactsAdded != 0 )
+                    value += artifactsAdded * added / ( addedSum + artifactsAdded );
+                if ( artifactsInitial + initialSum != 0 )
+                    value += artifactsInitial * initial / ( artifactsInitial + initialSum );
+                const int32_t spent = bankArtifacts( bank, row, value, random );
+                const int32_t fromInitial = initial + added != 0 ? spent * initial / ( initial + added ) : 0;
+                initial -= fromInitial;
+                added += fromInitial - spent;
+            }
+            // 🟡 heroes4.exe leaves a material it does not reach (the value used up) as it was; the engine clears them first.
+            bank.contents = {};
+            for ( size_t i = H4Map::MATERIAL_COUNT; i-- > 0; ) {
+                if ( initial + added < 1 )
+                    break;
+                int32_t worth = 0;
+                if ( initialSum > 0 )
+                    worth = row.initialPercent[i] * initial / initialSum;
+                if ( addedSum > 0 )
+                    worth += row.addedPercent[i] * added / addedSum;
+                const int32_t amount = worth / bankMaterialPrice[i];
+                bank.contents[i] = amount;
+                const int32_t spent = bankMaterialPrice[i] * amount;
+                const int32_t fromInitial = spent * initial / ( initial + added );
+                initial -= fromInitial;
+                added += fromInitial - spent;
+                initialSum -= row.initialPercent[i];
+                addedSum -= row.addedPercent[i];
+            }
+            bank.contents[H4Map::MATERIAL_GOLD] = bank.contents[H4Map::MATERIAL_GOLD] / 250 * 250;
+        }
+
+        // FUN_0064AE30: `days` of growth for each stack, in 256ths; whole creatures join the stack and add 3 x their experience value to the
+        // bank's value (0x00984DE0), and the treasure is worked out again. The step is (Per Day x days) x the difficulty factor added
+        // to the 256ths and cut towards zero (FILD / FMULP / FIADD / __ftol at 0x0064AECE; AI.md 4a).
+        void growBank( H4Map::PlacedObject & bank, const int32_t days, const int32_t difficulty )
         {
             const auto row = creatureBankTable().find( lowerCase( bank.minorType ) );
             if ( row == creatureBankTable().end() )
                 return;
+            bool grew = false;
             for ( size_t i = 0; i < bank.bankStacks.size() && i < row->second.stacks.size(); ++i ) {
                 H4Map::PlacedObject::BankStack & stack = bank.bankStacks[i];
-                stack.growth += static_cast<int32_t>( row->second.stacks[i].perDay * 256.0 * days );
-                stack.count += stack.growth >> 8;
+                const int32_t step = static_cast<int32_t>( row->second.stacks[i].perDay * 256.0 * days );
+                stack.growth = static_cast<int32_t>( H4Map::difficultyFactor( difficulty ) * step + stack.growth );
+                const int32_t joined = stack.growth >> 8;
+                if ( joined <= 0 )
+                    continue;
+                stack.count += joined;
                 stack.growth &= 0xFF;
+                if ( const CreatureInfo * creature = creatureInfoById( stack.creature ) )
+                    bank.bankValue = static_cast<int32_t>( joined * creature->experience * 3.0 + bank.bankValue );
+                grew = true;
             }
+            if ( grew )
+                bankTreasure( bank, row->second );
         }
     }
 
@@ -892,17 +1132,42 @@ namespace Game::Town
             }
             for ( const BankRow::Stack & stack : row->second.stacks )
                 bank.bankStacks.push_back( { stack.creature, stack.initial, 0 } );
+            // FUN_00649710: the initial value and its treasure, then the days of growth.
+            bank.bankValue = row->second.initialValue;
+            bankTreasure( bank, row->second );
             // 🟡 heroes4.exe draws the days from its global LCG; the engine from the game seed and the object.
             uint32_t lcg = map.gameSeed ^ ( static_cast<uint32_t>( i ) * 0x9E3779B9u ) ^ 0x62616E6Bu; // "bank"
             lcg = lcg * 0x343FDu + 0x269EC3u;
-            growBank( bank, static_cast<int32_t>( ( lcg >> 16 ) & 0x7FFFu ) % 36 );
+            growBank( bank, static_cast<int32_t>( ( lcg >> 16 ) & 0x7FFFu ) % 36, map.start.difficulty );
+            if ( std::getenv( "H4_TEST_BANK" ) != nullptr ) {
+                std::cout << "Creature bank " << bank.name << " at " << bank.row + 1 << "," << bank.col + 1 << ": value " << bank.bankValue << ", treasure";
+                for ( const int32_t amount : bank.contents )
+                    std::cout << " " << amount;
+                for ( const std::string & artifact : bank.contentArtifacts )
+                    std::cout << ", " << artifact;
+                std::cout << std::endl;
+            }
         }
     }
 
-    void creatureBankNewDay( H4Map::PlacedObject & bank )
+    void creatureBankNewDay( H4Map::PlacedObject & bank, const int32_t difficulty )
     {
-        // Looted banks grow too (heroes4.exe: after the +0xCC wait the guards come back); the engine has no looting yet.
-        growBank( bank, 1 );
+        // FUN_00649880: a looted bank waits its days first, then grows again.
+        if ( bank.bankWait > 0 ) {
+            --bank.bankWait;
+            return;
+        }
+        growBank( bank, 1, difficulty );
+    }
+
+    void lootCreatureBank( H4Map::PlacedObject & bank )
+    {
+        // FUN_00649240 after the payout: the guards gone (their growth kept), the treasure gone, 28 days of waiting; the value stays.
+        for ( H4Map::PlacedObject::BankStack & stack : bank.bankStacks )
+            stack.count = 0;
+        bank.contents = {};
+        bank.contentArtifacts.clear();
+        bank.bankWait = 28;
     }
 
     void dwellingNewDay( H4Map::PlacedObject & dwelling )

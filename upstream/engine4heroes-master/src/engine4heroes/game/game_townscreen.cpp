@@ -2414,8 +2414,11 @@ namespace
             const auto & [creature, count] = town.townGarrison[i];
             if ( creature == H4Map::PlacedObject::TOWN_GARRISON_HERO && count >= 0 )
                 army[i] = { true, -1, 0, count };
-            else if ( creature >= 0 && count > 0 )
+            else if ( creature >= 0 && count > 0 ) {
                 army[i] = { false, creature, count, -1, town.townGarrisonArtifacts[i] };
+                army[i].spellEffects = town.townGarrisonSpellEffects[i];
+                army[i].bonuses = town.townGarrisonBonuses[i];
+            }
         }
         return army;
     }
@@ -2428,6 +2431,8 @@ namespace
             else
                 town.townGarrison[i] = army[i].empty() ? std::pair<int32_t, int32_t>{ -1, 0 } : std::pair<int32_t, int32_t>{ army[i].creature, army[i].count };
             town.townGarrisonArtifacts[i] = army[i].empty() || army[i].hero ? std::vector<std::string>{} : army[i].artifacts;
+            town.townGarrisonSpellEffects[i] = army[i].empty() || army[i].hero ? std::vector<int32_t>{} : army[i].spellEffects;
+            town.townGarrisonBonuses[i] = army[i].empty() || army[i].hero ? std::vector<H4Map::StackBonus>{} : army[i].bonuses;
         }
     }
 
@@ -2456,11 +2461,8 @@ namespace
     {
         if ( slot.empty() )
             slot = stack;
-        else {
-            slot.count += stack.count;
-            slot.landShare = std::min( slot.landShare, stack.landShare ); // K3d: the merged stack keeps the lower rest (FUN_0063D300)
-            slot.artifacts.insert( slot.artifacts.end(), stack.artifacts.begin(), stack.artifacts.end() );
-        }
+        else
+            Game::mergeCreatureStack( slot, stack ); // FUN_0063D300: K3d's lower rest, the pack appended, only the shared bonuses and spell effects
         stack = {};
     }
 
@@ -4152,11 +4154,7 @@ namespace Game
                                                                             creaturePicture( creature, true ), stack.count, there.empty() ? 0 : there.count, mouse.x, mouse.y, {},
                                                                             Game::creaturePreviewPainter( stack.creature ) );
                                 if ( dest > 0 && !( mustKeep( pickedRow ) && dest >= total && stackCount( from ) <= 1 ) ) {
-                                    const int32_t creatureId = stack.creature;
-                                    there = { false, creatureId, dest, -1, there.empty() ? std::vector<std::string>{} : there.artifacts };
-                                    stack.count = total - dest;
-                                    if ( stack.count <= 0 )
-                                        stack = {};
+                                    Game::splitCreatureStack( stack, there, dest ); // FUN_006467F0 (ARTIFACTS.md 4g)
                                 }
                             }
                             else
@@ -4923,6 +4921,137 @@ namespace Game
         display.render();
     }
 
+    // M8 (MAP_SCRIPTING.md 7m): the full-army window. heroes4.exe FUN_006B5DC0 builds the garrison window class (FUN_006B4C30 on
+    // layers.dialog.garrison): the Background, its Title ("title.full_army"), its Text ("description.full_army", or
+    // "new_army_allowed.full_army"), two creature-array rows at Garrison_Rings (FUN_006B5440 -> FUN_006439C0: the creatures that
+    // found no room on top, style 1; the army 72 px below, style 2) and OK. OK (FUN_006B5700) keeps the lower row. 🟡 Engine: a click
+    // picks a stack and a click on another slot moves it (onto the same creature it joins, onto another the two swap) - no dragging
+    // or splitting yet, as the caravan window; Escape is OK.
+    std::vector<MessagePicture> creatureMessagePictures( const std::vector<std::pair<int32_t, int32_t>> & creatures )
+    {
+        std::vector<MessagePicture> pictures;
+        for ( const auto & [creature, count] : creatures )
+            pictures.push_back( creatureRingPicture( Town::creatureInfoById( creature ), std::to_string( count ) ) );
+        return pictures;
+    }
+
+    void showFullArmyDialog( TownArmy & army, TownArmy & extra, const bool newArmyAllowed, const std::function<const engine4heroes::Sprite *( int32_t )> & heroPortrait )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        Game::WindowLayer windowLayer( false ); // not movable (game_window_layer.h)
+        DialogView view;
+        if ( !prepareDialog( view, "", "garrison", display.width(), display.height() ) )
+            return;
+        const auto areaOf = [&view]( const std::string & name ) -> std::optional<engine4heroes::Rect> {
+            const Piece * piece = findPiece( view.layout.pieces, name );
+            if ( piece == nullptr || piece->sprite.empty() )
+                return std::nullopt;
+            const engine4heroes::Rect r = piece->rect();
+            return engine4heroes::Rect{ r.x + view.offsetX, r.y + view.offsetY, r.width, r.height };
+        };
+        // Only the Background is art; the rest are markers. OK alone of the buttons (the split and move buttons are the garrison
+        // visit's, FUN_006B6C60).
+        view.layout.art.erase( std::remove_if( view.layout.art.begin(), view.layout.art.end(), [&]( const size_t i ) { return view.layout.pieces[i].name != "background"; } ),
+                               view.layout.art.end() );
+        view.layout.buttons.erase( std::remove_if( view.layout.buttons.begin(), view.layout.buttons.end(), []( const Button & b ) { return b.name != "ok_button"; } ),
+                                   view.layout.buttons.end() );
+        const auto buttonArea = [&view]( const Button & b ) {
+            return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
+        };
+        const std::optional<engine4heroes::Rect> rings = areaOf( "garrison_rings" );
+        const RingArt & art = townRingArt();
+        const Piece * topPiece = art.find( "top_left" );
+        const engine4heroes::Point topOrigin = rings ? engine4heroes::Point{ rings->x, rings->y } : engine4heroes::Point{ -1000, -1000 };
+        const engine4heroes::Point bottomOrigin{ topOrigin.x, topOrigin.y + ( topPiece != nullptr ? topPiece->sprite.height() : 72 ) };
+        // Row 0 the creatures without room (top), row 1 the army.
+        const auto armyOf = [&]( const int32_t row ) -> TownArmy & { return row == 0 ? extra : army; };
+        int32_t pickedRow = -1, pickedSlot = -1;
+        engine4heroes::Image scratch( display.width(), display.height() );
+        const auto portraitsOf = [&]( const int32_t row ) { return drawRingRow( scratch, row == 0 ? 1 : 2, row == 0 ? topOrigin : bottomOrigin, false ); };
+        const std::string title = Town::stringsText( "title.full_army" );
+        const std::string text = Town::stringsText( newArmyAllowed ? "new_army_allowed.full_army" : "description.full_army" );
+        engine4heroes::Image under;
+        engine4heroes::Copy( display, under );
+        const auto redraw = [&]() {
+            engine4heroes::Copy( under, display );
+            drawLayout( view.layout, display, view.offsetX, view.offsetY, &events );
+            if ( const auto area = areaOf( "title" ) )
+                drawCentred( title.empty() ? std::string( "Full Army" ) : title, *area, engine4heroes::FontSize::NORMAL, engine4heroes::FontColor::GRAY, display );
+            if ( const auto area = areaOf( "text" ) )
+                drawCentred( text, *area, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+            for ( const int32_t row : { 1, 0 } ) {
+                const std::array<engine4heroes::Rect, 7> portraits
+                    = drawRingRow( display, row == 0 ? 1 : 2, row == 0 ? topOrigin : bottomOrigin, true, pickedRow == row ? pickedSlot : -1 );
+                for ( size_t i = 0; i < portraits.size(); ++i )
+                    if ( !armyOf( row )[i].empty() )
+                        drawStack( display, armyOf( row )[i], portraits[i], &heroPortrait );
+            }
+            display.render();
+        };
+        redraw();
+        if ( savedObjectDialogPreview( display, under ) )
+            return;
+        const auto slotUnder = [&]( const engine4heroes::Point & mouse ) -> std::pair<int32_t, int32_t> {
+            for ( const int32_t row : { 0, 1 } ) {
+                const std::array<engine4heroes::Rect, 7> portraits = portraitsOf( row );
+                for ( size_t i = 0; i < portraits.size(); ++i ) {
+                    const engine4heroes::Rect & r = portraits[i];
+                    if ( mouse.x >= r.x && mouse.x < r.x + r.width && mouse.y >= r.y && mouse.y < r.y + r.height )
+                        return { row, static_cast<int32_t>( i ) };
+                }
+            }
+            return { -1, -1 };
+        };
+        engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
+        bool lastHeld = false;
+        while ( events.HandleEvents( true, true ) ) {
+            bool changed = false;
+            if ( events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE ) || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) )
+                break;
+            bool closed = false;
+            for ( const Button & b : view.layout.buttons )
+                if ( clickSound( events, buttonArea( b ) ) )
+                    closed = true;
+            if ( closed )
+                break;
+            const engine4heroes::Point mouse = events.getMouseCursorPos();
+            const auto [row, slot] = slotUnder( mouse );
+            if ( row >= 0 && events.MouseClickLeft() ) {
+                TownArmy & to = armyOf( row );
+                if ( pickedRow < 0 || ( pickedRow == row && pickedSlot == slot ) ) {
+                    const bool pickable = !to[static_cast<size_t>( slot )].empty() && pickedRow < 0;
+                    pickedRow = pickable ? row : -1;
+                    pickedSlot = pickable ? slot : -1;
+                }
+                else {
+                    TownArmy & from = armyOf( pickedRow );
+                    const TownArmySlot & stack = from[static_cast<size_t>( pickedSlot )];
+                    const TownArmySlot & there = to[static_cast<size_t>( slot )];
+                    // A hero may not end up among the creatures that go (unless they may form an army of their own).
+                    const bool heroLeaves = row == 0 && pickedRow == 1 && stack.hero;
+                    const bool heroComesBack = pickedRow == 0 && row == 1 && there.hero;
+                    if ( !( ( heroLeaves || heroComesBack ) && !newArmyAllowed ) )
+                        dropStack( from, static_cast<size_t>( pickedSlot ), to, static_cast<size_t>( slot ), &from == &to, pickedRow == 1 );
+                    pickedRow = pickedSlot = -1;
+                }
+                changed = true;
+            }
+            engine4heroes::Rect hover{ -1, -1, 0, 0 };
+            for ( const Button & b : view.layout.buttons )
+                if ( events.isMouseCursorPosInArea( buttonArea( b ) ) )
+                    hover = buttonArea( b );
+            const bool held = events.isMouseLeftButtonPressedInArea( hover );
+            if ( changed || !( hover == lastHover ) || held != lastHeld ) {
+                lastHover = hover;
+                lastHeld = held;
+                redraw();
+            }
+        }
+        engine4heroes::Copy( under, display );
+        display.render();
+    }
+
     void showUndeadTransformer( TownArmy & garrison, const bool garrisonOwned, TownArmy * visitors, const bool visitorsOwned,
                                 const std::function<const engine4heroes::Sprite *( int32_t )> & portrait52 )
     {
@@ -5343,14 +5472,7 @@ namespace Game
                                                         Game::creaturePreviewPainter( source.creature ) );
             if ( dest <= 0 || ( keepLast && dest >= total && stackCount( from ) <= 1 ) )
                 return false;
-            const int32_t creatureId = source.creature;
-            // The target keeps its pack; a new stack starts without one (ðŸŸ¡ not traced).
-            const float share = target.empty() ? source.landShare : std::min( target.landShare, source.landShare ); // K3d
-            target = { false, creatureId, dest, -1, target.empty() ? std::vector<std::string>{} : target.artifacts };
-            target.landShare = share;
-            source.count = total - dest;
-            if ( source.count <= 0 )
-                source = {};
+            Game::splitCreatureStack( source, target, dest ); // FUN_006467F0 (ARTIFACTS.md 4g)
             return true;
         };
         // Move Up (visitors -> garrison) and Move Down (garrison -> visitors): heroes only change rows
@@ -8354,7 +8476,7 @@ namespace Game
             { "all", "all", []( const Game::Spells::Info & ) { return true; } },
             { "adventure", "adventure", []( const Game::Spells::Info & s ) { return s.adventure; } },
             { "combat", "combat", []( const Game::Spells::Info & s ) { return s.combat; } },
-            { "items", "item", []( const Game::Spells::Info & ) { return false; } }, // 🟡 the artifacts' spells: none yet
+            { "items", "item", []( const Game::Spells::Info & ) { return false; } }, // the items' spells: SpellBookSpell::artifact (below)
             { "life", "life", []( const Game::Spells::Info & s ) { return s.school == 0; } },
             { "order", "order", []( const Game::Spells::Info & s ) { return s.school == 1; } },
             { "death", "death", []( const Game::Spells::Info & s ) { return s.school == 2; } },
@@ -8367,7 +8489,7 @@ namespace Game
         const auto refill = [&]() {
             shown.clear();
             for ( const SpellBookSpell & spell : book.spells )
-                if ( filters[filter].keep( Game::Spells::info( spell.spell ) ) )
+                if ( filters[filter].keep( Game::Spells::info( spell.spell ) ) || ( !spell.artifact.empty() && std::string( filters[filter].button ) == "items" ) )
                     shown.push_back( &spell );
             std::stable_sort( shown.begin(), shown.end(), []( const SpellBookSpell * a, const SpellBookSpell * b ) {
                 const Game::Spells::Info & x = Game::Spells::info( a->spell );
@@ -8384,7 +8506,7 @@ namespace Game
                                                        for ( const Filter & f : filters )
                                                            if ( b.name == f.button )
                                                                return std::string( f.button ) != "all"
-                                                                      && std::none_of( book.spells.begin(), book.spells.end(), [&f]( const SpellBookSpell & s ) { return f.keep( Game::Spells::info( s.spell ) ); } );
+                                                                      && std::none_of( book.spells.begin(), book.spells.end(), [&f]( const SpellBookSpell & s ) { return f.keep( Game::Spells::info( s.spell ) ) || ( !s.artifact.empty() && std::string( f.button ) == "items" ); } );
                                                        return false;
                                                    } ),
                                    view.layout.buttons.end() );
@@ -8496,8 +8618,19 @@ namespace Game
                     if ( const Piece * piece = pieceOf( name ) )
                         if ( const auto at = inSlot( name, *origin ) )
                             engine4heroes::Blit( piece->sprite, display, at->x, at->y );
-                if ( const auto at = inSlot( "spell_1_row_1", *origin ) )
-                    drawIcon( info, *at );
+                if ( const auto at = inSlot( "spell_1_row_1", *origin ) ) {
+                    if ( spell.artifact.empty() )
+                        drawIcon( info, *at );
+                    else {
+                        // An item's entry shows the item (FUN_0086E5F0: the backpack's or the worn slot's artifact) in the generic frame.
+                        const Piece * marker = findPiece( bookFrames, "spell_icon" );
+                        if ( const Piece * frame = findPiece( bookFrames, "generic" ) )
+                            engine4heroes::Blit( frame->sprite, display, at->x - ( marker != nullptr ? marker->sprite.x() : 7 ), at->y - ( marker != nullptr ? marker->sprite.y() : 6 ) );
+                        const engine4heroes::Sprite picture = Game::artifactIcon( spell.artifact );
+                        if ( !picture.empty() )
+                            engine4heroes::Blit( picture, display, at->x + ( at->width - picture.width() ) / 2, at->y + ( at->height - picture.height() ) / 2 );
+                    }
+                }
                 if ( information.released != nullptr )
                     if ( const auto at = inSlot( "information_released", *origin ) ) {
                         const engine4heroes::Sprite * look = events.isMouseLeftButtonPressedAndHeldInArea( *at ) && information.pressed != nullptr ? information.pressed
@@ -8506,7 +8639,11 @@ namespace Game
                         engine4heroes::Blit( *look, display, at->x, at->y );
                     }
                 if ( const auto at = inSlot( "cost", *origin ) )
-                    drawCentred( Game::Town::stringsText( "cost.mage_guild" ) + " " + std::to_string( spell.cost ), *at, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
+                    // FUN_0086F5D0: a potion's line is its count - "1 " + potion.spellbook, "<n> " + potions.spellbook.
+                    drawCentred( spell.potions == 1   ? "1 " + Game::Town::stringsText( "potion.spellbook" )
+                                 : spell.potions > 1 ? std::to_string( spell.potions ) + " " + Game::Town::stringsText( "potions.spellbook" )
+                                                     : Game::Town::stringsText( "cost.mage_guild" ) + " " + std::to_string( spell.cost ),
+                                 *at, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
                 if ( const auto at = inSlot( "name", *origin ) )
                     // The line names the spell itself ("%Spell_Name", a summon's "%capitalize_spell_name\n%creatures"): drawn alone.
                     drawCentred( spell.line.empty() ? info.name : spell.line.rfind( info.name, 0 ) == 0 ? spell.line : info.name + "\n" + spell.line, *at, engine4heroes::FontSize::SMALL, engine4heroes::FontColor::GRAY, display );
@@ -8568,6 +8705,7 @@ namespace Game
             return engine4heroes::Rect{ b.area.x + view.offsetX, b.area.y + view.offsetY, b.area.width, b.area.height };
         };
         int32_t chosen = -1;
+        book.picked = -1;
         engine4heroes::Rect lastHover{ -1, -1, 0, 0 };
         bool lastHeld = false;
         while ( events.HandleEvents( true, true ) ) {
@@ -8623,6 +8761,7 @@ namespace Game
                     // The icon of a castable spell casts it (LAB_0086AC40: the window closes with it).
                     if ( const auto at = inSlot( "spell_1_row_1", *origin ); at && shown[first + slot]->castable && clickSound( events, *at ) ) {
                         chosen = shown[first + slot]->spell;
+                        book.picked = static_cast<int32_t>( shown[first + slot] - book.spells.data() );
                         break;
                     }
                 }
@@ -8633,6 +8772,7 @@ namespace Game
                     if ( index < shown.size() && shown[index]->castable )
                         if ( const auto box = onPage( "cast_spell_detail", page ); box && clickSound( events, *box ) )
                             chosen = shown[index]->spell;
+                            book.picked = static_cast<int32_t>( shown[index] - book.spells.data() );
                 }
             }
             if ( chosen >= 0 )

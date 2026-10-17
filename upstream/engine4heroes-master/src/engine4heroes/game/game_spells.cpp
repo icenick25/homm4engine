@@ -24,6 +24,7 @@
 #include <array>
 #include <cctype>
 #include <cstdlib>
+#include <iostream>
 #include <map>
 
 #include "game_assets.h"
@@ -39,8 +40,27 @@ namespace
         return text;
     }
 
+    // heroes4.exe's keyword of each spell id (the id / keyword table at 0x00994AC4, 218 entries; LUCK_MORALE_PLAN L3, COMBAT.md 17a): the
+    // exe finds a spell's table.spells row by its Keyword (cell 0, FUN_00864110 -> FUN_00865610), not by its Name - several rows share a Name
+    // ("simple healing" and "heal" are both "Heal") or have another one ("health boost" is "Health", "speed" is "Speed Potion").
+    constexpr std::array<const char *, 218> spellKeywords{ "acid", "aging", "animate dead", "anti magic", "armageddon", "banish", "berserk", "bind flyer", "bind wound", "binding", "bless", "blind", "bloodfrenzy", "bloodlust", "burning hands", "cancellation", "celestial armor", "chain lightning", "clone", "cloud of confusion", "cold resistance", "confusion", "cowardice", "curse", "death call", "despair", "disintegrate", "dispel", "displacement", "divine aura", "divine intervention", "divine protection", "divine retribution", "dragon strength", "evil hour", "exorcism", "fear", "fear_effect", "fire_aura_effect", "fire bolt", "fire resistance", "fire ring", "fire shield", "fireball", "firebreathing", "first strike", "flight", "forgetfulness", "fortune", "freeze", "choking gas", "giant strength", "greater forgetfulness", "guardian angel", "hand of death", "haste", "heal", "health boost", "holy armor", "holy retribution", "holy water", "holy word", "hypnotize", "ice bolt", "illusionary ally", "implosion", "inferno", "kreegan fire", "life drain", "lightning", "luck", "magic arrow", "magic fist", "magic leech", "magic mirror", "magic resistance", "mana", "mana flare", "mana_leech", "martyr", "mass bless", "mass cancellation", "mass curse", "mass dispel", "mass exorcism", "mass first strike", "mass fortune", "mass haste", "mass healing", "mass misfortune", "mass precision", "mass protection from chaos", "mass protection from death", "mass protection from nature", "mass protection from order", "mass slayer", "mass slow", "mass snake strike", "mass sorrow", "mass spiritual fervor", "mass weakness", "mire", "misfortune", "morale", "nature haste", "order slow", "pain mirror", "panic", "pathfinding", "blur", "plague", "poison", "poison attack", "power drain", "prayer", "precision", "immortality", "protection from chaos", "protection from death", "protection from life", "protection from nature", "protection from order", "quickness", "quicksand", "raise ghost", "raise skeletons", "raise vampires", "mass_blur", "ray of suffering", "rebirth", "reflexes", "regeneration", "endurance", "resurrection", "rock growth", "sacred ground", "sacrifice", "sanctuary", "short hypnotism", "simple healing", "slayer", "slow", "smoke", "snake strike", "song of peace", "sorrow", "speed", "spell shackle", "spiritual fervor", "steal all enchantments", "steal enchantment", "stoneskin", "stone_gaze", "strength", "stun", "summon elf", "summon tiger", "summon air elemental", "summon boat", "summon cerberus", "summon demon", "summon venom spawn", "summon devils", "summon earth elemental", "summon faerie dragon", "summon fire elemental", "summon griffin", "summon ice demon", "summon imps", "summon leprechaun", "summon mantis", "summon phoenix", "summon satyr", "summon sprite", "summon stinkbug", "summon unicorn", "summon water elemental", "summon wolf", "teleport", "terrain walk", "terror", "town gate", "vampiric touch", "visions", "water walk", "weakness", "frozen", "summon_waspwort", "berserk_effect", "block", "devour", "robe_of_the_guardian", "hypnotize_effect", "martyr_client", "sacrifice_client", "vampirism", "acid_potion", "binding_potion", "cold_potion", "despair_potion", "endurance_potion", "fire_potion", "fire_resistance_potion", "gas_potion", "healing_potion", "health_potion", "holy_water_potion", "luck_potion", "mana_potion", "mirth_potion", "poison_potion", "precognition_potion", "quickness_potion", "resistance_potion", "restoration_potion", "smoke_potion", "speed_potion", "strength_potion" };
+
+    // table.spells.h4d's rows by their lower-cased Keyword (cell 0): the whole row, keyword first.
+    const std::map<std::string, std::vector<std::string>> & rowsByKeyword();
+
     // table.spells.h4d's rows by their lower-cased Name (cell 1): the whole row, keyword first.
     const std::map<std::string, std::vector<std::string>> & rowsByName()
+    {
+        static const std::map<std::string, std::vector<std::string>> rows = []() {
+            std::map<std::string, std::vector<std::string>> result;
+            for ( const auto & [keyword, cells] : rowsByKeyword() )
+                result.emplace( lowered( cells[1] ), cells );
+            return result;
+        }();
+        return rows;
+    }
+
+    const std::map<std::string, std::vector<std::string>> & rowsByKeyword()
     {
         static const std::map<std::string, std::vector<std::string>> rows = []() {
             std::map<std::string, std::vector<std::string>> result;
@@ -56,8 +76,11 @@ namespace
                     const uint16_t length = stream.getLE16();
                     cells.push_back( length == 0 ? std::string() : stream.getString( length ) );
                 }
+                // Headless: H4_SPELL_ROWS=1 prints every row: keyword, name, level, the Adventure (10) and Combat (12) columns.
+                if ( std::getenv( "H4_SPELL_ROWS" ) != nullptr && cells.size() > 12 )
+                    std::cout << "  spell row \"" << cells[0] << "\" \"" << cells[1] << "\" L" << cells[3] << ( cells[10].empty() ? "" : " ADV" ) << ( cells[12].empty() ? "" : " CMB" ) << std::endl;
                 if ( cells.size() >= 2 && !cells[0].empty() && !cells[1].empty() )
-                    result.emplace( lowered( cells[1] ), std::move( cells ) );
+                    result.emplace( lowered( cells[0] ), std::move( cells ) );
             }
             return result;
         }();
@@ -89,9 +112,13 @@ namespace Game::Spells
             for ( size_t id = 0; id < spellNames.size(); ++id ) {
                 Info & entry = result[id];
                 entry.name = spellNames[id];
-                const auto row = rowsByName().find( lowered( entry.name ) );
-                if ( row == rowsByName().end() )
-                    continue;
+                // The row of the spell's keyword, as heroes4.exe finds it; else (a keyword the table lacks) the one of its name.
+                auto row = rowsByKeyword().find( spellKeywords[id] );
+                if ( row == rowsByKeyword().end() ) {
+                    row = rowsByName().find( lowered( entry.name ) );
+                    if ( row == rowsByName().end() )
+                        continue;
+                }
                 const std::vector<std::string> & cells = row->second;
                 entry.keyword = cell( cells, 0 );
                 entry.name = cell( cells, 1 );

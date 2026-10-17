@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "combat_siege.h"
 #include "h4c_map_data.h"
 #include "image.h"
 #include "terrain_patches.h"
@@ -113,6 +114,11 @@ namespace Battlefield
         // K9 (SKILLS.md 14): a ship battle's preset fields (FUN_0062AF00): battlefield_preset_map resources, applied and drawn in
         // order. When any is given the ground is not generated: flat water under the presets' painted decks.
         std::vector<std::string> presets;
+        // C16a (COMBAT.md 30): a battle against a town (battle +0xC4 set) - FUN_0062BF60 then runs no river across the field - and
+        // the town's castle: its faction (CombatSiege::factionIndex) and level (1 fort, 2 citadel, 3 castle; 0 no walls).
+        bool town{ false };
+        int32_t castleFaction{ -1 };
+        int32_t castleLevel{ 0 };
     };
 
     struct Field
@@ -135,6 +141,8 @@ namespace Battlefield
         bool sea{ false };
         std::vector<engine4heroes::Sprite> backdrops;
         std::vector<uint8_t> presetCells;
+        // C16a: a siege's castle (empty in any other battle) - its pieces stand on the field before the obstacles.
+        CombatSiege::Castle castle;
         int32_t shiftX{ 0 }; // FUN_0062CC00's offset towards a terrain border, in 1/80 tile
         int32_t shiftY{ 0 };
         std::array<int32_t, 19> cells{}; // cells per terrain family

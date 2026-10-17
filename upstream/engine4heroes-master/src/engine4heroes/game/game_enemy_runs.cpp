@@ -63,6 +63,27 @@ namespace
     }
 }
 
+namespace Game
+{
+    int32_t alignmentMorale( const std::array<int32_t, 7> & alignment, const bool anyUndead, const int32_t a )
+    {
+        static constexpr std::array<int32_t, 4> byRelation{ 0, -1, -2, -5 }; // 0x00A643F8 (0x00A4FEE0 for the strength)
+        if ( a < 0 || a > 5 )
+            return 0;
+        std::array<bool, 6> present{};
+        for ( const int32_t b : alignment )
+            if ( b >= 0 && b < 6 )
+                present[static_cast<size_t>( b )] = true;
+        int32_t value = 1;
+        for ( int32_t b = 0; b < 6; ++b )
+            if ( present[static_cast<size_t>( b )] )
+                value += byRelation[static_cast<size_t>( relation( a, b ) )];
+        if ( anyUndead && a != 2 )
+            value -= 2;
+        return value;
+    }
+}
+
 namespace Game::EnemyRuns
 {
     float strength( const CombatArmy & army, const std::array<int32_t, 7> & heroAlignment )
@@ -78,24 +99,8 @@ namespace Game::EnemyRuns
             if ( !stack.hero && undead( stack.creature ) )
                 anyUndead = true;
         }
-        // The army's alignment morale (FUN_00486820): for each alignment present, 1 plus {0, -1, -2, -5} by the wheel for every
-        // alignment present (0x00A4FEE0), 2 less with undead in the army unless it is death's.
-        static constexpr std::array<int32_t, 4> byRelation{ 0, -1, -2, -5 };
-        const auto alignmentMorale = [&]( const int32_t a ) {
-            if ( a < 0 || a > 5 )
-                return 0;
-            std::array<bool, 6> present{};
-            for ( const int32_t b : alignment )
-                if ( b >= 0 && b < 6 )
-                    present[static_cast<size_t>( b )] = true;
-            int32_t value = 1;
-            for ( int32_t b = 0; b < 6; ++b )
-                if ( present[static_cast<size_t>( b )] )
-                    value += byRelation[static_cast<size_t>( relation( a, b ) )];
-            if ( anyUndead && a != 2 )
-                value -= 2;
-            return value;
-        };
+        // The army's alignment morale (FUN_00486820, the same rule as FUN_00640310).
+        const auto alignmentMorale = [&]( const int32_t a ) { return Game::alignmentMorale( alignment, anyUndead, a ); };
 
         // FUN_00642160: the slots' vtable +0xC summed (the +0x58 multiplier is never on: FUN_0040F470 returns 0 for every stack).
         float total = 0.0f;

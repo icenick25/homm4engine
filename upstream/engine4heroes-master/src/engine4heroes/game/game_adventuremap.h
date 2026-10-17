@@ -79,6 +79,10 @@ namespace Game
     // the setup screen's choices; without one the first placed hero is the one played.
     AdventureMapResult showAdventureMap( const std::filesystem::path & h4cPath, std::optional<uint32_t> gameSeed = std::nullopt,
                                          const GameSetup * setup = nullptr );
+    // SAVE_PLAN S1: whether a save's payload is a whole game of this engine ("GAM1"), and playing one from where it was saved (its map
+    // parsed again from its file and seed, the saved state put over it).
+    bool isWholeGameSave( const std::vector<uint8_t> & payload );
+    AdventureMapResult resumeAdventureMap( const std::vector<uint8_t> & payload );
 
     // A fresh seed for a new game: different on every call.
     uint32_t newGameSeed();

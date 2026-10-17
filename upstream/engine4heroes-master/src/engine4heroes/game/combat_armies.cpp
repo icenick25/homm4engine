@@ -31,6 +31,7 @@
 #include "adv_actor_model.h"
 #include "adv_object_model.h"
 #include "combat_melee.h"
+#include "combat_siege.h"
 #include "game_assets.h"
 #include "h4d_file.h"
 #include "image.h"
@@ -191,11 +192,8 @@ namespace
             for ( const CombatObstacles::Obstacle & obstacle : obstacles ) {
                 if ( !obstacle.blocking || obstacle.flat )
                     continue;
-                const std::vector<uint8_t> mask = CombatObstacles::footprint( obstacle.width );
-                for ( int32_t i = 0; i < obstacle.width; ++i )
-                    for ( int32_t j = 0; j < obstacle.width; ++j )
-                        if ( mask[static_cast<size_t>( i * obstacle.width + j )] )
-                            _blocked.emplace( obstacle.row + i, obstacle.col + j );
+                for ( const auto & cell : CombatObstacles::cellsOf( obstacle ) )
+                    _blocked.emplace( cell );
             }
         }
 
@@ -357,8 +355,10 @@ namespace CombatArmies
             Game::CombatArmy & army = result.sides[static_cast<size_t>( side )];
             if ( army.computer )
                 arrange( army.slots, result.sides[static_cast<size_t>( 1 - side )].slots );
-            // FUN_0062D930: formation 5 is the bridge battle's (the site on a bridge deck, battle +0x20), not a ship battle's (K9).
-            const int32_t formation = std::clamp( army.formation, 0, 2 );
+            // FUN_0062D930: formation 5 is the bridge battle's (the site on a bridge deck, battle +0x20), not a ship battle's (K9). C16a: the
+            // defender of a town with walls stands in formation 3 (fort, citadel) or 4 (castle) - the castle level is its army's (vtable +0x14).
+            const int32_t own = std::clamp( army.formation, 0, 2 );
+            const int32_t formation = side == 1 ? CombatSiege::defenderFormation( setup.castleLevel, own ) : own;
             const auto & places = formationSlots[static_cast<size_t>( formation )][static_cast<size_t>( side )];
             for ( size_t slot = 0; slot < army.slots.size(); ++slot ) {
                 const Stack & stack = army.slots[slot];

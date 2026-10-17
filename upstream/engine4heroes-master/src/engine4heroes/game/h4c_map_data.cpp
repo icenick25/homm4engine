@@ -235,7 +235,12 @@ namespace
             node.values.push_back( static_cast<uint8_t>( in.get() ) );
             node.values.push_back( static_cast<uint8_t>( in.get() ) );
         }
-        else if ( command == "give_spell" || command == "dec_mana" || command == "inc_mana" || command == "inc_skill" ) {
+        else if ( command == "inc_skill" ) {
+            target(); // M6: target, amount, skill (heroes4.exe's reader FUN_0082B230: three bytes, the skill below 36)
+            node.values.push_back( static_cast<uint8_t>( in.get() ) );
+            node.values.push_back( static_cast<uint8_t>( in.get() ) );
+        }
+        else if ( command == "give_spell" || command == "dec_mana" || command == "inc_mana" ) {
             target(); // target, spell / amount (u16)
             node.values.push_back( readU16( in ) );
         }
@@ -298,91 +303,73 @@ namespace
         parseScriptCommand( in, nullptr );
     }
 
-    // H4Event always reads a 4-byte heading then exactly one script command.
-    void skipEventHeadingAndScript( ROStreamBuf & in )
+    void readMapEvent( ROStreamBuf & in, H4Map::MapEvent & event, const bool effects );
+    void readEventAudience( ROStreamBuf & in, H4Map::MapEvent & event, const uint8_t mask = 0x3F );
+
+    // H4StandardEvent: an H4EffectsEvent, then who it runs for (the mask's bit 6 is the neutral owner, FUN_007D2D70).
+    void readStandardEvent( ROStreamBuf & in, H4Map::MapEvent & event )
     {
-        readU32( in ); // event heading
-        skipScriptCommand( in );
+        readMapEvent( in, event, true );
+        readEventAudience( in, event, 0x7F );
     }
 
-    // H4EffectsEvent: the H4Event above, then an effects description string and 7 resource deltas.
-    void skipEffectsEvent( ROStreamBuf & in )
+    // H4ObjectTriggerableEvent: an H4EffectsEvent, its name, "run for owner", "human or AI".
+    void readObjectTriggerableEvent( ROStreamBuf & in, H4Map::MapEvent & event )
     {
-        skipEventHeadingAndScript( in );
-        skipString16( in ); // effects text
-        for ( int i = 0; i < 7; ++i )
-            readU32( in ); // gold, wood, ore, crystal, sulfur, mercury, gems
+        readMapEvent( in, event, true );
+        event.name = readString16( in );
+        event.runForOwner = in.get();
+        // M5c: the "run for owner" byte is the event's player mask (heroes4.exe's audience record {mask, humans, computers} at
+        // +0x48, FUN_007D2D70; bit 6 the neutral owner) - MAP_SCRIPTING.md 7j.
+        event.players = static_cast<uint8_t>( event.runForOwner & 0x7F );
+        const uint8_t kinds = in.get();
+        event.forHumans = ( kinds & 1 ) != 0;
+        event.forComputers = ( kinds & 2 ) != 0;
     }
 
-    // H4StandardEvent: an H4EffectsEvent, then who it runs for.
-    void skipStandardEvent( ROStreamBuf & in )
+    // H4TownContinuousEvent: an H4Event, its name, "only run for owner", "run for owner", "human or AI".
+    void readTownContinuousEvent( ROStreamBuf & in, H4Map::MapEvent & event )
     {
-        skipEffectsEvent( in );
-        in.get(); // runForCurrentPlayer
-        in.get(); // humanOrAi
-    }
-
-    void skipTriggerableEvent( ROStreamBuf & in )
-    {
-        skipEffectsEvent( in );
-        skipString16( in ); // event name
-    }
-
-    void skipContinuousEvent( ROStreamBuf & in )
-    {
-        skipEventHeadingAndScript( in );
-        skipString16( in ); // event name
-    }
-
-    void skipPlacedEvent( ROStreamBuf & in )
-    {
-        skipEffectsEvent( in );
-        in.skip( 2 ); // runForCurrentPlayer, humanOrAi
-        skipString16( in ); // event name
-    }
-
-    void skipObjectTriggerableEvent( ROStreamBuf & in )
-    {
-        skipEffectsEvent( in );
-        skipString16( in ); // event name
-        in.skip( 2 ); // runForOwner, humanOrAi
-    }
-
-    void skipTownContinuousEvent( ROStreamBuf & in )
-    {
-        skipEventHeadingAndScript( in );
-        skipString16( in ); // event name
-        in.skip( 3 ); // onlyRunForOwner, runForOwner, humanOrAi
+        readMapEvent( in, event, false );
+        event.name = readString16( in );
+        event.onlyForOwner = in.get();
+        event.runForOwner = in.get();
+        event.players = static_cast<uint8_t>( event.runForOwner & 0x7F ); // M5c: the mask, as a triggerable event's
+        const uint8_t kinds = in.get();
+        event.forHumans = ( kinds & 1 ) != 0;
+        event.forComputers = ( kinds & 2 ) != 0;
     }
 
     // H4TimedEvent: an H4EffectsEvent, then its own name/day/interval/audience fields.
-    void skipTimedEvent( ROStreamBuf & in )
+    void readObjectTimedEvent( ROStreamBuf & in, H4Map::MapEvent & event )
     {
-        skipEffectsEvent( in );
-        skipString16( in ); // event name
-        readU16( in ); // first day
-        readU16( in ); // interval
-        in.get(); // runForCurrentPlayer
-        in.get(); // humanOrAi
+        readMapEvent( in, event, true );
+        event.name = readString16( in );
+        event.firstDay = static_cast<int16_t>( readU16( in ) );
+        event.interval = static_cast<int16_t>( readU16( in ) );
+        readEventAudience( in, event, 0x7F );
     }
 
     // H4ObjectEventParser: a fixed number of mandatory standard events (3 for most objects -
     // Encountered/Defeated/Victorious; 4 for castles - Attacked/Captured/Victorious/Entered), then
-    // optional lists of timed/triggerable/continuous events. Only timed events are supported here
-    // (we haven't ported H4ObjectTriggerableEvent/H4TownContinuousEvent's own layouts yet).
-    void skipObjectEvents( ROStreamBuf & in, const int numStandardEvents = 3 )
+    // the lists of timed / triggerable / continuous events; kept in `out` when given (M5).
+    void skipObjectEvents( ROStreamBuf & in, const int numStandardEvents = 3, H4Map::ObjectEvents * out = nullptr )
     {
-        for ( int i = 0; i < numStandardEvents; ++i )
-            skipStandardEvent( in );
-        const uint16_t numTimed = readU16( in );
-        for ( uint16_t i = 0; i < numTimed; ++i )
-            skipTimedEvent( in );
-        const uint16_t numTriggerable = readU16( in );
-        for ( uint16_t i = 0; i < numTriggerable; ++i )
-            skipObjectTriggerableEvent( in );
-        const uint16_t numContinuous = readU16( in );
-        for ( uint16_t i = 0; i < numContinuous; ++i )
-            skipTownContinuousEvent( in );
+        H4Map::ObjectEvents events;
+        events.standard.resize( static_cast<size_t>( numStandardEvents ) );
+        for ( H4Map::MapEvent & event : events.standard )
+            readStandardEvent( in, event );
+        events.timed.resize( readU16( in ) );
+        for ( H4Map::MapEvent & event : events.timed )
+            readObjectTimedEvent( in, event );
+        events.triggerable.resize( readU16( in ) );
+        for ( H4Map::MapEvent & event : events.triggerable )
+            readObjectTriggerableEvent( in, event );
+        events.continuous.resize( readU16( in ) );
+        for ( H4Map::MapEvent & event : events.continuous )
+            readTownContinuousEvent( in, event );
+        if ( out != nullptr )
+            *out = std::move( events );
     }
 
     // H4ItemArtifact: a code, plus a second short only for scroll(166)/parchment(124) codes.
@@ -400,16 +387,22 @@ namespace
     }
 
     // H4ArtifactSet: 14 fixed equipment slots (each a presence flag + optional item), then a
-    // length-prefixed backpack list.
-    void skipArtifactSet( ROStreamBuf & in )
+    // length-prefixed backpack list. I1: kept for a hero (`outHero`), as (code, spell) pairs.
+    void skipArtifactSet( ROStreamBuf & in, H4Map::Hero * outHero = nullptr )
     {
         for ( int slot = 0; slot < 14; ++slot ) {
-            if ( in.get() == 1 )
-                skipItemArtifact( in );
+            if ( in.get() == 1 ) {
+                const std::pair<uint16_t, uint16_t> item = readItemArtifact( in );
+                if ( outHero != nullptr )
+                    outHero->equippedArtifacts[static_cast<size_t>( slot )] = item;
+            }
         }
         const uint16_t numBackpack = readU16( in );
-        for ( uint16_t i = 0; i < numBackpack; ++i )
-            skipItemArtifact( in );
+        for ( uint16_t i = 0; i < numBackpack; ++i ) {
+            const std::pair<uint16_t, uint16_t> item = readItemArtifact( in );
+            if ( outHero != nullptr )
+                outHero->backpackArtifacts.push_back( item );
+        }
     }
 
     // H4HeroParser: the actual hero stat block embedded in an army's combat slot.
@@ -438,8 +431,9 @@ namespace
         for ( uint8_t & byte : spellMask ) // spells bitmask, always present
             byte = static_cast<uint8_t>( in.get() );
         const size_t spellsEnd = in.tell();
-        skipArtifactSet( in );
-        skipObjectEvents( in );
+        H4Map::Hero artifactsOf;
+        skipArtifactSet( in, &artifactsOf );
+        skipObjectEvents( in, 3, outHero != nullptr ? &outHero->events : nullptr );
         in.get(); // AI importance
         // Headless: H4_DUMP_HERO=1 prints the record's bytes up to its artifacts.
         if ( std::getenv( "H4_DUMP_HERO" ) != nullptr ) {
@@ -465,6 +459,8 @@ namespace
             outHero->customSkills = customSkills;
             outHero->startSpellsFlag = startSpellsFlag;
             outHero->spellMask = spellMask;
+            outHero->equippedArtifacts = artifactsOf.equippedArtifacts;
+            outHero->backpackArtifacts = artifactsOf.backpackArtifacts;
         }
     }
 
@@ -510,19 +506,23 @@ namespace
 
     // H4ObjectEventParser's "isGarrison" variant: continuous events are read BEFORE timed events,
     // and there is no trailing continuous list afterward (unlike the regular ordering above).
-    void skipObjectEventsGarrison( ROStreamBuf & in, const int numStandardEvents )
+    void skipObjectEventsGarrison( ROStreamBuf & in, const int numStandardEvents, H4Map::ObjectEvents * out = nullptr )
     {
-        for ( int i = 0; i < numStandardEvents; ++i )
-            skipStandardEvent( in );
-        const uint16_t numContinuous = readU16( in );
-        for ( uint16_t i = 0; i < numContinuous; ++i )
-            skipTownContinuousEvent( in );
-        const uint16_t numTimed = readU16( in );
-        for ( uint16_t i = 0; i < numTimed; ++i )
-            skipTimedEvent( in );
-        const uint16_t numTriggerable = readU16( in );
-        for ( uint16_t i = 0; i < numTriggerable; ++i )
-            skipObjectTriggerableEvent( in );
+        H4Map::ObjectEvents events;
+        events.standard.resize( static_cast<size_t>( numStandardEvents ) );
+        for ( H4Map::MapEvent & event : events.standard )
+            readStandardEvent( in, event );
+        events.continuous.resize( readU16( in ) );
+        for ( H4Map::MapEvent & event : events.continuous )
+            readTownContinuousEvent( in, event );
+        events.timed.resize( readU16( in ) );
+        for ( H4Map::MapEvent & event : events.timed )
+            readObjectTimedEvent( in, event );
+        events.triggerable.resize( readU16( in ) );
+        for ( H4Map::MapEvent & event : events.triggerable )
+            readObjectTriggerableEvent( in, event );
+        if ( out != nullptr )
+            *out = std::move( events );
     }
 
     // H4GarrisonObject: a mine, garrison, or abandoned mine - its owner (not stored for an abandoned
@@ -535,7 +535,7 @@ namespace
             if ( player != 6 ) // not NEUTRAL
                 in.get(); // can-remove-creatures flag
         }
-        skipObjectEventsGarrison( in, 4 ); // Attacked, Captured, Victorious, Entered
+        skipObjectEventsGarrison( in, 4, out != nullptr ? &out->events : nullptr ); // Attacked, Captured, Victorious, Entered
         if ( in.get() == 1 ) // has custom garrison
             parseCombatSlots( in, nullptr, out != nullptr ? &out->guards : nullptr );
     }
@@ -563,20 +563,24 @@ namespace
     void skipCreatureDwelling( ROStreamBuf & in, const bool isRandom, uint8_t & owner, H4Map::PlacedObject * out = nullptr )
     {
         owner = in.get();
-        const uint16_t numTriggerable = readU16( in );
-        for ( uint16_t i = 0; i < numTriggerable; ++i )
-            skipObjectTriggerableEvent( in );
+        std::vector<H4Map::MapEvent> triggerable( readU16( in ) );
+        for ( H4Map::MapEvent & event : triggerable )
+            readObjectTriggerableEvent( in, event );
+        if ( out != nullptr )
+            out->events.triggerable = std::move( triggerable );
         if ( isRandom )
             skipLinkageObject( in, out );
     }
 
     // H4WeeklyMineObject: windmill/lighthouse/shipyard/weekly-material dwelling.
-    void skipWeeklyMineObject( ROStreamBuf & in, uint8_t & owner )
+    void skipWeeklyMineObject( ROStreamBuf & in, uint8_t & owner, H4Map::PlacedObject * out = nullptr )
     {
         owner = in.get();
-        const uint16_t numTriggerable = readU16( in );
-        for ( uint16_t i = 0; i < numTriggerable; ++i )
-            skipObjectTriggerableEvent( in );
+        std::vector<H4Map::MapEvent> triggerable( readU16( in ) );
+        for ( H4Map::MapEvent & event : triggerable )
+            readObjectTriggerableEvent( in, event );
+        if ( out != nullptr )
+            out->events.triggerable = std::move( triggerable );
     }
 
     // H4MessageObject: pandoras_box/gateway/teleporter/sign/etc - just an optional custom text.
@@ -594,7 +598,7 @@ namespace
             in.get(); // patrol type
             in.get(); // patrol radius
         }
-        skipObjectEvents( in ); // Encountered, Defeated, Victorious
+        skipObjectEvents( in, 3, out != nullptr ? &out->events : nullptr ); // Encountered, Defeated, Victorious
         skipLinkageObject( in, out );
         const uint32_t minStrength = readU32( in );
         const uint32_t maxStrength = readU32( in );
@@ -677,8 +681,10 @@ namespace
         if ( in.get() == 1 ) { // has custom garrison: its creatures, and whether a hero is in it
             H4Map::Hero garrisonHero;
             const bool hasHero = parseCombatSlots( in, &garrisonHero, out != nullptr ? &out->guards : nullptr );
-            if ( out != nullptr )
+            if ( out != nullptr ) {
                 out->garrisonHero = hasHero;
+                out->garrisonHeroRandom = hasHero && AdvActor::portraitKeyword( garrisonHero.portrait ).empty();
+            }
         }
         // The buildings (heroes4.exe FUN_00417C10, TOWN_SCREEN.md 4a): bit N of each 6-byte mask,
         // LSB first, is t_town_building N. The second mask is the allowed one (the community
@@ -700,7 +706,7 @@ namespace
         }
         else if ( in.get() != 0 && out != nullptr ) // has fort
             out->townBuilt = uint64_t{ 1 } << 3;
-        skipObjectEvents( in, 4 ); // Attacked, Captured, Victorious, Entered
+        skipObjectEvents( in, 4, out != nullptr ? &out->events : nullptr ); // Attacked, Captured, Victorious, Entered
         if ( in.get() == 1 ) // has custom skills
             in.skip( 12 );
         in.get(); // AI importance
@@ -737,7 +743,7 @@ namespace
             in.get(); // patrol type
             in.get(); // patrol radius
         }
-        skipObjectEvents( in );
+        skipObjectEvents( in, 3, &army.events );
         const int8_t shipAlignment = static_cast<int8_t>( in.get() );
         in.get(); // AI importance
         army.giveStartingTroops = in.get() != 0;
@@ -749,6 +755,7 @@ namespace
             hero.col = props.col + 1;
             hero.level = props.level;
             hero.player = player;
+            hero.armyEvents = army.events; // M5
             heroes.push_back( hero );
         }
         if ( hasHero || !army.creatures.empty() ) {
@@ -839,7 +846,7 @@ namespace
             return;
         }
         if ( contains( majorType, "weekly_material" ) || majorType == "windmill" || majorType == "lighthouse" || majorType == "shipyard" ) {
-            skipWeeklyMineObject( in, owner );
+            skipWeeklyMineObject( in, owner, out );
             return;
         }
         if ( majorType == "pandoras_box" || majorType == "gateway" || contains( majorType, "teleporter" ) || majorType == "deletion_marker"
@@ -1053,23 +1060,58 @@ namespace
         }
     }
 
-    // Map-wide scripted events: 4 lists (timed/triggerable/continuous/placed). Only an empty map
-    // (all 4 counts zero) is supported for now - a full port of H4TriggerableEvent/
-    // H4ContinuousEvent/H4PlacedEvent is a separate, much larger undertaking (see the plan notes).
-    void skipMapEvents( ROStreamBuf & in )
+    // H4Event (heading, one command) and, for an H4EffectsEvent, its effects text and material deltas.
+    void readMapEvent( ROStreamBuf & in, H4Map::MapEvent & event, const bool effects )
+    {
+        readU32( in ); // event heading
+        parseScriptCommand( in, &event.script );
+        if ( !effects )
+            return;
+        event.text = readString16( in );
+        for ( int32_t & amount : event.materials )
+            amount = static_cast<int32_t>( readU32( in ) ); // gold, wood, ore, crystal, sulfur, mercury, gems
+    }
+
+    // The "run for player" mask and "human or AI" bits (heroes4.exe FUN_00726AF0: map event +0x40, +0x44, +0x45).
+    void readEventAudience( ROStreamBuf & in, H4Map::MapEvent & event, const uint8_t mask )
+    {
+        event.players = static_cast<uint8_t>( in.get() & mask );
+        const uint8_t kinds = in.get();
+        event.forHumans = ( kinds & 1 ) != 0;
+        event.forComputers = ( kinds & 2 ) != 0;
+    }
+
+    // Map-wide scripted events: 4 lists (timed / triggerable / continuous / placed), kept in `out` (MAP_SCRIPTING.md 2 / 7d).
+    void readMapEvents( ROStreamBuf & in, H4Map::MapData & out )
     {
         const uint16_t numTimed = readU16( in );
-        for ( uint16_t i = 0; i < numTimed; ++i )
-            skipTimedEvent( in );
+        for ( uint16_t i = 0; i < numTimed; ++i ) {
+            H4Map::MapEvent & event = out.timedEvents.emplace_back();
+            readMapEvent( in, event, true );
+            event.name = readString16( in );
+            event.firstDay = static_cast<int16_t>( readU16( in ) );
+            event.interval = static_cast<int16_t>( readU16( in ) );
+            readEventAudience( in, event );
+        }
         const uint16_t numTriggerable = readU16( in );
-        for ( uint16_t i = 0; i < numTriggerable; ++i )
-            skipTriggerableEvent( in );
+        for ( uint16_t i = 0; i < numTriggerable; ++i ) {
+            H4Map::MapEvent & event = out.triggerableEvents.emplace_back();
+            readMapEvent( in, event, true );
+            event.name = readString16( in );
+        }
         const uint16_t numContinuous = readU16( in );
-        for ( uint16_t i = 0; i < numContinuous; ++i )
-            skipContinuousEvent( in );
+        for ( uint16_t i = 0; i < numContinuous; ++i ) {
+            H4Map::MapEvent & event = out.continuousEvents.emplace_back();
+            readMapEvent( in, event, false );
+            event.name = readString16( in );
+        }
         const uint16_t numPlaced = readU16( in );
-        for ( uint16_t i = 0; i < numPlaced; ++i )
-            skipPlacedEvent( in );
+        for ( uint16_t i = 0; i < numPlaced; ++i ) {
+            H4Map::MapEvent & event = out.placedEvents.emplace_back();
+            readMapEvent( in, event, true );
+            readEventAudience( in, event );
+            event.name = readString16( in );
+        }
     }
 }
 
@@ -2115,6 +2157,57 @@ namespace H4Map
         }
     }
 
+    double difficultyFactor( const int32_t difficulty )
+    {
+        static constexpr std::array<double, 5> factors{ 0.6667, 1.0, 1.5, 2.0, 3.0 }; // 0x00990028
+        return factors[static_cast<size_t>( std::clamp( difficulty, 0, 4 ) )];
+    }
+
+    uint16_t scaledStackCount( const uint16_t count, const int32_t difficulty )
+    {
+        // FUN_0063E240: FIMUL of (count << 8 | 256ths) by the factor, __ftol (towards zero), at least 0x100.
+        const int64_t scaled = std::max<int64_t>( 256, static_cast<int64_t>( static_cast<double>( count ) * 256.0 * difficultyFactor( difficulty ) ) );
+        return static_cast<uint16_t>( std::min<int64_t>( scaled >> 8, 0xFFFF ) );
+    }
+
+    namespace
+    {
+        // The game start's setup pass (FUN_004D12D0 calls every object's vtable +0x74 with phase 0, then again with phase 1, 2, ...
+        // for the objects that asked for another phase) reaches FUN_00641A60, which calls vtable +0xC8 of the 7 members of the
+        // object's army: t_army (FUN_005242B0), t_abstract_town's garrison (FUN_00417BA0), t_adv_dwelling's guards
+        // (FUN_0043ECD0), t_adv_garrison / t_mine / t_ownable_garrisonable_adv_object (FUN_007D51D0) and t_adv_abandoned_mine
+        // (FUN_00426C70, always as unowned). A creature's +0xC8 (FUN_0063E240) multiplies its stack by the difficulty factor
+        // when the object has no owner. A hero's (FUN_00730F00) asks for phase 1 when its identity is random (+0x6D4 < 0), so
+        // the army is set up twice and its creatures scaled twice. This runs before the random monsters are rolled (their
+        // +0x70, FUN_007F3910, comes after the pass and scales the strength instead), so they are not scaled here.
+        // The dwellings' guards are made by Game::Town::initializeDwellings, which scales them itself. AI.md 4a.
+        void scaleNeutralStacks( MapData & map )
+        {
+            const int32_t difficulty = map.start.difficulty;
+            if ( difficultyFactor( difficulty ) == 1.0 )
+                return;
+            const auto scale = [difficulty]( std::vector<std::pair<uint16_t, uint16_t>> & stacks, const int32_t times ) {
+                // 🟡 A count of 0 is left alone (the armies' are rolled just before this; the original's +0xC8 would make one creature).
+                for ( auto & stack : stacks )
+                    for ( int32_t i = 0; i < times && stack.second > 0; ++i )
+                        stack.second = scaledStackCount( stack.second, difficulty );
+            };
+            for ( ArmyStack & army : map.armies ) {
+                if ( army.player < 6 )
+                    continue;
+                bool randomHero = false;
+                if ( army.hasHero )
+                    for ( const Hero & hero : map.heroes )
+                        if ( hero.row == army.row && hero.col == army.col && hero.level == army.level )
+                            randomHero = AdvActor::portraitKeyword( hero.portrait ).empty();
+                scale( army.creatures, randomHero ? 2 : 1 );
+            }
+            for ( PlacedObject & object : map.objects )
+                if ( object.owner >= 6 && !object.guards.empty() && object.majorType != "creature_dwelling" )
+                    scale( object.guards, object.garrisonHeroRandom ? 2 : 1 );
+        }
+    }
+
     void resolveRandomObjects( MapData & map )
     {
         // The game-start step the original runs and this engine has been missing: the map's random
@@ -2173,6 +2266,10 @@ namespace H4Map
             playerAlignment[player] = chosen;
             return chosen;
         };
+        // M7: kept for the scripts' is_alignment (heroes4.exe t_player +0x64); the roll depends on the seed and the player only.
+        for ( const PlayerInfo & info : map.players )
+            if ( info.color < map.playerAlignment.size() )
+                map.playerAlignment[info.color] = static_cast<int8_t>( alignmentOfPlayer( info.color ) );
 
         // Random towns. Their faction comes from the player they belong to - by ownership, or by
         // the placeholder's own H4LinkageObject ("player" links it to a starting player, "town"
@@ -2231,6 +2328,30 @@ namespace H4Map
             randomTowns.swap( pending );
         }
 
+        // Hand-placed stacks with amount 0 (SKILLS.md 6: most bundled maps store 0, very likely "roll
+        // the size at game start"): each such stack gets a count the way a random monster does -
+        // the creature's tier's default strength band, x0.8..x1.2 of the tier base, then ceil(2 x
+        // strength / (3 x value)). 🟡 The original's rule for them is not traced; this matches the
+        // random monsters' sizes. Hero escorts store real numbers and are left alone.
+        {
+            static constexpr int32_t defaultBand[4][2] = { { 248, 372 }, { 620, 930 }, { 1488, 2232 }, { 3968, 5952 } };
+            for ( ArmyStack & stack : map.armies ) {
+                for ( auto & [creature, count] : stack.creatures ) {
+                    if ( count != 0 )
+                        continue;
+                    GameRandom random{ mixSeed( map.gameSeed + static_cast<uint32_t>( stack.row ) * 7919u + static_cast<uint32_t>( stack.col ) * 31u + creature ) };
+                    const int32_t tier = std::clamp( AdvActor::creatureLevel( creature ), 1, 4 );
+                    const int32_t low = defaultBand[tier - 1][0], high = defaultBand[tier - 1][1];
+                    const int32_t strength = low + random.below( std::max( 1, high - low + 1 ) );
+                    const int32_t value = std::max( 1, AdvActor::creatureStrength( creature ) );
+                    count = static_cast<uint16_t>( std::max( 1, ( value * 3 - 1 + strength * 2 ) / ( value * 3 ) ) );
+                }
+            }
+        }
+
+        // The unowned stacks x the difficulty, as the game start's setup pass does - before the random monsters below.
+        scaleNeutralStacks( map );
+
         // Random monsters - heroes4.exe t_random_monster / t_random_random_monster, placed by
         // FUN_007F3910 (SKILLS.md 6g). The placeholder's name carries the tier ("Random
         // creatures.RandomLv1".."RandomLv4"); "random_random_monster" is any level. The roll
@@ -2273,8 +2394,7 @@ namespace H4Map
                 low = static_cast<int32_t>( object.minStrength ) * peasant;
                 high = static_cast<int32_t>( object.maxStrength ) * peasant;
             }
-            static constexpr std::array<double, 5> difficultyFactors{ 0.6667, 1.0, 1.5, 2.0, 3.0 };
-            const double difficulty = difficultyFactors[static_cast<size_t>( std::clamp( map.start.difficulty, 0, 4 ) )];
+            const double difficulty = difficultyFactor( map.start.difficulty );
             const int32_t strength = static_cast<int32_t>( ( low + random.below( std::max( 1, high - low + 1 ) ) ) * difficulty );
 
             // The placeholder's tile. ArmyStack, like TileGrid, is one-based; PlacedObject is not.
@@ -2302,6 +2422,7 @@ namespace H4Map
             stack.level = object.level;
             stack.player = 6; // neutral: a wandering monster
             stack.creatures.emplace_back( static_cast<uint16_t>( creature ), static_cast<uint16_t>( count ) );
+            stack.events = object.events; // M5: the placeholder's Encountered / Defeated / Victorious
 
             const int32_t leftover = strength - count * value;
             if ( leftover > 0 && !wholeStacks ) {
@@ -2317,27 +2438,6 @@ namespace H4Map
                 }
             }
             map.armies.push_back( std::move( stack ) );
-        }
-
-        // Hand-placed stacks with amount 0 (SKILLS.md 6: most bundled maps store 0, very likely "roll
-        // the size at game start"): each such stack gets a count the way a random monster does -
-        // the creature's tier's default strength band, x0.8..x1.2 of the tier base, then ceil(2 x
-        // strength / (3 x value)). 🟡 The original's rule for them is not traced; this matches the
-        // random monsters' sizes. Hero escorts store real numbers and are left alone.
-        {
-            static constexpr int32_t defaultBand[4][2] = { { 248, 372 }, { 620, 930 }, { 1488, 2232 }, { 3968, 5952 } };
-            for ( ArmyStack & stack : map.armies ) {
-                for ( auto & [creature, count] : stack.creatures ) {
-                    if ( count != 0 )
-                        continue;
-                    GameRandom random{ mixSeed( map.gameSeed + static_cast<uint32_t>( stack.row ) * 7919u + static_cast<uint32_t>( stack.col ) * 31u + creature ) };
-                    const int32_t tier = std::clamp( AdvActor::creatureLevel( creature ), 1, 4 );
-                    const int32_t low = defaultBand[tier - 1][0], high = defaultBand[tier - 1][1];
-                    const int32_t strength = low + random.below( std::max( 1, high - low + 1 ) );
-                    const int32_t value = std::max( 1, AdvActor::creatureStrength( creature ) );
-                    count = static_cast<uint16_t>( std::max( 1, ( value * 3 - 1 + strength * 2 ) / ( value * 3 ) ) );
-                }
-            }
         }
 
         // Random artifacts and random material piles. Neither placeholder carries any settings of
@@ -2929,9 +3029,9 @@ namespace H4Map
         if ( format == 29 )
             in.get(); // intended for multiplayer
 
-        skipMapEvents( in );
+        readMapEvents( in, result );
         if ( parseTrace() )
-            std::cerr << "skipMapEvents done, left " << in.size() << std::endl;
+            std::cerr << "map events (" << result.timedEvents.size() << " timed, " << result.triggerableEvents.size() << " triggerable, " << result.continuousEvents.size() << " continuous, " << result.placedEvents.size() << " placed) done, left " << in.size() << std::endl;
         skipOracleInfo( in );
         if ( parseTrace() )
             std::cerr << "skipOracleInfo done, left " << in.size() << std::endl;
@@ -3053,7 +3153,7 @@ namespace H4Map
     const char * artifactKeywordForCode( const int32_t code )
     {
         // heroes4.exe's artifact numbers (t_artifact_type; the editor reference's H4Artifact, whose keywords are
-        // table.artifacts' Keyword column). Numbers not listed are not used.
+        // table.artifacts' Keyword column): all 248, 0-247.
         static const std::map<int32_t, const char *> keywords{
 
             { 0, "adamantine_armor" }, { 1, "adamantine_shield" }, { 2, "amulet_of_fear" }, { 3, "amulet_of_the_undertaker" },
@@ -3110,8 +3210,42 @@ namespace H4Map
             { 237, "harmonic_chainmail" }, { 238, "necklace_of_muses" }, { 239, "aiffes_mandolin" }, { 240, "necklace_of_balance" },
             { 241, "flame_of_chaos" }, { 242, "ice_scales" }, { 243, "archmages_hat" }, { 244, "staff_of_disruption" },
             { 245, "wayfaring_boots" }, { 246, "ring_of_flares" },
+            // The rest of heroes4.exe's table (0x0097BD30, id + keyword pairs; added 2026-10-17): the Gathering Storm parts and a few
+            // artifacts the list above had missed.
+            { 18, "binding" }, { 20, "blank_shield" }, { 22, "book_of_enchantment" }, { 35, "chain" },
+            { 37, "chapter_four" }, { 38, "chapter_one" }, { 39, "chapter_three" }, { 40, "chapter_two" },
+            { 48, "crown" }, { 49, "crown_of_dragon_teeth" }, { 54, "dark_ruby" }, { 63, "ebony_key" },
+            { 67, "fire_snake" }, { 89, "holy_crown" }, { 92, "infant_dragon_wings" }, { 93, "ivory_key" },
+            { 97, "left_elephant_tusk" }, { 98, "left_onyx" }, { 109, "mahogany_key" }, { 122, "orb_of_summoning" },
+            { 145, "rams_horn" }, { 147, "rhino_horn" }, { 148, "right_elephant_tusk" }, { 149, "right_onyx" },
+            { 157, "rising_sun" }, { 159, "rod_of_chaos" }, { 160, "ruby" }, { 162, "sandalwood_key" },
+            { 164, "sapphire" }, { 168, "setting" }, { 175, "shield_of_resistance" }, { 208, "vampiric_amulet" },
+            { 213, "vial_of_sulfur" }, { 247, "angelfeather_cloak" },
         };
         const auto found = keywords.find( code );
         return found == keywords.end() ? nullptr : found->second;
+    }
+    std::string randomArtifact( const uint32_t seed, const int32_t level, const bool potion )
+    {
+        // As the treasure objects' roll (FUN_004D9630(level) / FUN_004D9C30): allowed, not never-random, not a Parchment or Scroll, with art.
+        std::vector<const char *> candidates;
+        for ( const ArtifactInfo & artifact : artifactTable() ) {
+            const std::string lower = toLower( artifact.name );
+            if ( ( potion ? artifact.potion : artifact.level == level ) && artifact.allowed && !artifact.never && !hasPlaceholderArt( artifact.name )
+                 && lower.find( "parchment" ) == std::string::npos && lower.find( "scroll" ) == std::string::npos )
+                candidates.push_back( artifact.name );
+        }
+        if ( candidates.empty() )
+            return {};
+        GameRandom random{ seed };
+        return candidates[static_cast<size_t>( random.below( static_cast<int32_t>( candidates.size() ) ) )];
+    }
+    int32_t artifactLevel( const std::string & artifact )
+    {
+        const std::string base = artifact.substr( 0, artifact.find( '|' ) );
+        for ( const ArtifactInfo & info : artifactTable() )
+            if ( base == info.name )
+                return info.level;
+        return -1;
     }
 }

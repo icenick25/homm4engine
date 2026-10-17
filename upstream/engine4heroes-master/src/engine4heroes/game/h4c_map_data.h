@@ -75,6 +75,40 @@ namespace H4Map
         uint8_t completed{ 0 };
     };
 
+    // One of the map's own events (MAP_SCRIPTING.md 2 / 7d; heroes4.exe t_global_timed / triggerable / continuous / placed
+    // event): its name, script, effects text and material deltas (gold .. gems, signed; a continuous event has neither), the
+    // first day and interval of a timed one, and who a timed or placed one runs for - a player mask (bit per colour, the file's
+    // "run for player" byte) and whether humans / computers (the "human or AI" byte, bits 0 / 1). `removed` is set in play once
+    // a script ran rem_event (the original swaps in a blank event): it never runs again.
+    struct MapEvent
+    {
+        std::string name;
+        ScriptNode script;
+        std::string text;
+        std::array<int32_t, 7> materials{};
+        int32_t firstDay{ 1 };
+        int32_t interval{ 0 };
+        uint8_t players{ 0x3F };
+        bool forHumans{ true };
+        bool forComputers{ true };
+        bool removed{ false };
+        // An object's triggerable / continuous event: the file's "run for owner" byte (M5c: really its player mask, copied into
+        // `players`) and (continuous) "only run for owner" - it runs only while its object's owner is the player in turn.
+        uint8_t runForOwner{ 1 };
+        uint8_t onlyForOwner{ 0 };
+    };
+
+    // The events an object carries (H4ObjectEventParser, MAP_SCRIPTING.md 2 / 7h): its standard events in file order - an army's
+    // or hero's Encountered, Defeated, Victorious; a town's, garrison's or mine's Attacked, Captured, Victorious, Entered (their
+    // `players` mask has 7 bits, bit 6 the neutral owner) - then its own timed, triggerable and continuous events.
+    struct ObjectEvents
+    {
+        std::vector<MapEvent> standard;
+        std::vector<MapEvent> timed;
+        std::vector<MapEvent> triggerable;
+        std::vector<MapEvent> continuous;
+    };
+
     // A single terrain-blend record attached to a tile, as stored in the .h4c file. The exact
     // semantics of these fields (how they select one of a terrain resource's 100 frames) are
     // under active investigation - see open-engine/local/h4-modding-reference/README.md.
@@ -188,6 +222,10 @@ namespace H4Map
         bool randomGender{ false };
         uint16_t portrait{};
         std::string name;
+        // M5: the hero record's own events (Encountered, Defeated, Victorious, ...), and those of the army object it was placed in
+        // (H4ArmyObject's; the army it leads uses these - its ArmyStack copy is not run).
+        ObjectEvents events;
+        ObjectEvents armyEvents;
         // H4HeroParser's level and the editor's stat bonuses (bytes after the gender).
         uint8_t startLevel{ 0 };
         uint8_t attackBonus{ 0 };
@@ -205,6 +243,14 @@ namespace H4Map
         int32_t heroClass{ -1 };
         // K1: the level of its last level-up that offered the Combat skill (t_hero +0x69C, 0 at game start), carried into its HeroState.
         int32_t combatOfferLevel{ 0 };
+        // I1: the editor's artifacts (H4ArtifactSet): the 14 worn slots in heroes4.exe's slot order and the backpack, as
+        // (artifact code, spell; 0xFFFF without one) - (0xFFFF, 0xFFFF) for an empty slot. Given to the hero at game start.
+        std::array<std::pair<uint16_t, uint16_t>, 14> equippedArtifacts{ []() {
+            std::array<std::pair<uint16_t, uint16_t>, 14> none;
+            none.fill( std::pair<uint16_t, uint16_t>{ uint16_t{ 0xFFFF }, uint16_t{ 0xFFFF } } );
+            return none;
+        }() };
+        std::vector<std::pair<uint16_t, uint16_t>> backpackArtifacts;
         // Who the hero is): its table.heroes keyword, settled once at game start (the adventure
         // screen's resolveHeroKeywords) so a random hero stays the same hero wherever it goes.
         // Empty until then.
@@ -228,6 +274,8 @@ namespace H4Map
         // H4ArmyObject's "give starting troops" byte: at game start the army gets a week's growth
         // of its player's two level-1 creatures (resolveRandomObjects, SKILLS.md 6h).
         bool giveStartingTroops{ false };
+        // M5: the army object's own events (Encountered, Defeated, Victorious, ...).
+        ObjectEvents events;
     };
 
     // A placed ship: an H4ArmyObject whose "ship alignment" byte is not -1 (ADVENTURE_MAP.md 58).
@@ -241,6 +289,15 @@ namespace H4Map
         uint8_t player{}; // 6 = nobody's
         int8_t alignment{ -1 }; // 0 life, 1 order, 2 death, 3 chaos, 4 nature, 5 might, 6 generic (a bought ship, hero class unknown)
         bool heroOnBoard{ false }; // crewed: a hero or creatures on board (an army stands on its tile); false = empty, free to board
+    };
+
+    // A creature stack's luck or morale gained from a map object "until the next battle" (heroes4.exe
+    // t_creature_stack +0x54: 20-byte records of kind, amount and the object's type key; ADVENTURE_MAP.md 52).
+    struct StackBonus
+    {
+        int32_t kind{}; // 0 luck, 1 morale
+        int32_t amount{};
+        std::string source; // the object's type: "faerie_ring", "fountain.fountain_of_youth", "temple.life"
     };
 
     // A placed non-army object (decoration, building, wall piece, ...), as saved in the map. Rock
@@ -264,6 +321,8 @@ namespace H4Map
         std::string message;
         // A seer's hut's, quest gate's or quest guard's quest (empty for every other object).
         std::optional<Quest> quest;
+        // M5: the object's events (a random monster's, town's, garrison's, mine's, dwelling's ...; empty for the others).
+        ObjectEvents events;
         // A mine's, garrison's or abandoned mine's custom guards (H4GarrisonObject), as (creature id,
         // count). Empty when the map sets none.
         std::vector<std::pair<uint16_t, uint16_t>> guards;
@@ -278,9 +337,17 @@ namespace H4Map
         };
         std::vector<BankStack> bankStacks;
         bool bankReady{ false };
+        // C17b (ADVENTURE_MAP.md 62a): the bank's guard value (+0xD0: the table's initial value, then 3 x the experience value of every creature grown
+        // since - never lowered, not even by looting) and the days it waits after being looted (+0xCC); its treasure is `contents` /
+        // `contentArtifacts` (+0xB0..+0xC8, +0x94).
+        int32_t bankValue{ 0 };
+        int32_t bankWait{ 0 };
         // A town's garrison has a hero in it (H4CastleInfo's custom garrison); its creatures are in
         // `guards`. Either one means taking the town is a fight (ADVENTURE_MAP.md 48).
         bool garrisonHero{ false };
+        // That garrison hero is a random one (no roster portrait): heroes4.exe sets such a hero up in two phases, so an unowned
+        // town's garrison is scaled by the difficulty twice (scaleNeutralStacks, AI.md 4a).
+        bool garrisonHeroRandom{ false };
         // A windmill's or weekly generator's days until it restocks (their +0x6C,
         // ADVENTURE_MAP.md 44): 0 means the stock in material / materialAmount waits to be taken.
         int32_t stockDays{ 0 };
@@ -355,6 +422,9 @@ namespace H4Map
         static constexpr int32_t TOWN_GARRISON_HERO = -2;
         // Each garrison creature stack's pack: artifacts it bought in the town's equipment shop.
         std::array<std::vector<std::string>, 7> townGarrisonArtifacts{};
+        // Each garrison creature stack's bonuses and spell effects until its next battle (TownArmySlot's).
+        std::array<std::vector<StackBonus>, 7> townGarrisonBonuses{};
+        std::array<std::vector<int32_t>, 7> townGarrisonSpellEffects{};
 
         // H4LinkageObject, carried by the random placeholders: what the roll is tied to. Either
         // "player" with `linkPlayer` set, "town" with `linkTown` naming another town, or empty.
@@ -531,6 +601,8 @@ namespace H4Map
         // Winds of War creature.
         uint16_t expansion{};
         std::vector<PlayerInfo> players; // the header's player list, in file order
+        // M7: each playing colour's alignment as resolveRandomObjects settles it (the Alignment enum's order), -1 not playing.
+        std::array<int8_t, 6> playerAlignment{ -1, -1, -1, -1, -1, -1 };
         std::vector<TileGrid> levels; // one grid per level, indexed [row][col]
         std::vector<VertexGrid> vertices; // one per level, zero-based game coordinates (see VertexGrid)
         std::vector<Hero> heroes;
@@ -540,6 +612,11 @@ namespace H4Map
         // K1: the scenario's skills (H4SkillsParser: 5 bytes, bit i = skill id i may be learned; game +0x44, the bitset FUN_0072AA10 checks).
         // Empty when the map sets none - every skill.
         std::vector<uint8_t> allowedSkills;
+        // The map's events, in file order (heroes4.exe map +0x9DC timed, +0xA04 triggerable, +0xA14 continuous, +0x630 placed).
+        std::vector<MapEvent> timedEvents;
+        std::vector<MapEvent> triggerableEvents;
+        std::vector<MapEvent> continuousEvents;
+        std::vector<MapEvent> placedEvents;
         std::vector<PlacedObject> objects;
         std::vector<Ship> ships;
         std::vector<ArmyStack> armies; // every placed army stack (wandering monsters and hero escorts)
@@ -554,6 +631,14 @@ namespace H4Map
     // choice can be re-made once the setup screen lets a player pick their alignment. See
     // SKILLS.md 6 for what the original bases it on and what is still missing.
     void resolveRandomObjects( MapData & map );
+
+    // The difficulty factor, heroes4.exe FUN_007F4520 = double[0x00990028 + 8 * difficulty]: 0.6667 / 1 / 1.5 / 2 / 3 for
+    // 0 easy .. 4 impossible (AI.md 4a). Random monsters' strength, the unowned stacks at game start, the creature banks' growth.
+    double difficultyFactor( int32_t difficulty );
+
+    // A creature count at game start x the difficulty factor (t_creature vtable +0xC8, FUN_0063E240): (count x 256) x factor,
+    // cut to a whole number of 256ths, at least one creature, then back to creatures (the 256ths left over are dropped here).
+    uint16_t scaledStackCount( uint16_t count, int32_t difficulty );
 
     // What a mine, vein or weekly generator works with (ADVENTURE_MAP.md 44), from its object name:
     // its material (MATERIAL_GOLD..MATERIAL_GEMS, -1 when the name is not one of them) and the minor
@@ -620,4 +705,10 @@ namespace H4Map
     // For the nine base terrain families, alternateArt selects the paired trailing-.2 H4D
     // resource (the extracted *_alt folder). It has no effect for rivers and magic terrains.
     int32_t terrainImageId( int16_t terrainCode, bool alternateArt = false );
+
+    // A random artifact of `level` (0 Item, 1 Treasure, 2 Minor, 3 Major, 4 Relic) or a potion, drawn from `seed` as the treasure
+    // objects' contents are (FUN_004D9630 / FUN_004D9C30; never a Parchment or Scroll); empty when none qualifies.
+    std::string randomArtifact( uint32_t seed, int32_t level, bool potion );
+    // An artifact's level (as randomArtifact takes it), -1 when the table does not know it.
+    int32_t artifactLevel( const std::string & artifact );
 }

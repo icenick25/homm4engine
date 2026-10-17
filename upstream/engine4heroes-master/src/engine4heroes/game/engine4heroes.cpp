@@ -359,9 +359,16 @@ int main( int argc, char ** argv )
         if ( ( argc == 3 || argc == 4 ) && std::string( argv[1] ) == "--parse-map" ) {
             // <map.h4c> [<game seed>]: without a seed the random placeholders resolve from the map's
             // own seed (the fixed world); with one, as a game started with that seed would.
+            // H4_TEST_DIFFICULTY=<0..4>: as a game started on that difficulty (the unowned stacks and random monsters scaled, AI.md 4a).
             try {
+                H4Map::StartOptions options;
+                const char * difficulty = std::getenv( "H4_TEST_DIFFICULTY" );
+                if ( difficulty != nullptr )
+                    options.difficulty = std::atoi( difficulty );
                 const H4Map::MapData map
-                    = argc == 4 ? H4Map::parseFullMap( argv[2], static_cast<uint32_t>( std::strtoul( argv[3], nullptr, 10 ) ) ) : H4Map::parseFullMap( argv[2] );
+                    = difficulty != nullptr ? H4Map::parseFullMap( argv[2], argc == 4 ? static_cast<uint32_t>( std::strtoul( argv[3], nullptr, 10 ) ) : 0u, options )
+                      : argc == 4           ? H4Map::parseFullMap( argv[2], static_cast<uint32_t>( std::strtoul( argv[3], nullptr, 10 ) ) )
+                                            : H4Map::parseFullMap( argv[2] );
                 std::cout << "Parsed OK: " << argv[2] << "\n"
                           << "  dimension=" << map.dimension << " numLevels=" << static_cast<int>( map.numLevels ) << "\n"
                           << "  heroes=" << map.heroes.size() << "\n";
@@ -426,6 +433,33 @@ int main( int argc, char ** argv )
                                           << AdvActor::creatureKeyword( army.creatures[i].first );
                         }
                         std::cout << "\n";
+                    }
+                    if ( difficulty != nullptr )
+                        for ( const auto & object : map.objects )
+                            if ( !object.guards.empty() ) {
+                                std::cout << "    guards " << object.majorType << " row=" << object.row + 1 << " col=" << object.col + 1 << " owner=" << static_cast<int>( object.owner )
+                                          << ( object.garrisonHeroRandom ? " random-hero" : "" ) << ":";
+                                for ( const auto & stack : object.guards )
+                                    std::cout << " " << stack.second << " " << AdvActor::creatureKeyword( stack.first );
+                                std::cout << "\n";
+                            }
+                    // With H4_TEST_BANK too: the creature banks' guards after their 0-35 days of growth (D2), and after 28 more days.
+                    if ( difficulty != nullptr && std::getenv( "H4_TEST_BANK" ) != nullptr && Assets::initializeResources() ) {
+                        H4Map::MapData banks = map;
+                        Game::Town::initializeCreatureBanks( banks );
+                        for ( auto & object : banks.objects ) {
+                            if ( object.majorType != "creature_bank" )
+                                continue;
+                            std::cout << "    bank " << object.minorType << " row=" << object.row + 1 << " col=" << object.col + 1 << ":";
+                            for ( const auto & stack : object.bankStacks )
+                                std::cout << " " << stack.count << "+" << stack.growth << "/256 " << AdvActor::creatureKeyword( stack.creature );
+                            for ( int32_t day = 0; day < 28; ++day )
+                                Game::Town::creatureBankNewDay( object, banks.start.difficulty );
+                            std::cout << "  28 days later:";
+                            for ( const auto & stack : object.bankStacks )
+                                std::cout << " " << stack.count << " " << AdvActor::creatureKeyword( stack.creature );
+                            std::cout << "\n";
+                        }
                     }
                 }
                 for ( size_t level = 0; level < map.vertices.size(); ++level ) {

@@ -214,9 +214,12 @@ namespace Game::Town
     // the table.creature_banks row of its minor type - each stack's initial count - grown by a random 0-35
     // days (one draw of the game's LCG % 36; the engine's from the game seed and the object). Once per game.
     void initializeCreatureBanks( H4Map::MapData & map );
-    // One day for a creature bank (FUN_00649880 -> FUN_0064AE30): each stack grows by its "Per Day" in 256ths
-    // of a creature. 🟡 heroes4.exe scales the step by the game's difficulty (FUN_007F4520), taken as 1 here.
-    void creatureBankNewDay( H4Map::PlacedObject & bank );
+    // One day for a creature bank (FUN_00649880 -> FUN_0064AE30): a looted bank's wait counts down, else each stack grows by its
+    // "Per Day" in 256ths of a creature x the difficulty factor (FUN_007F4520, H4Map::difficultyFactor; C17b: and the bank's value and
+    // treasure with it).
+    void creatureBankNewDay( H4Map::PlacedObject & bank, int32_t difficulty );
+    // C17b (FUN_00649240): a bank whose guards were beaten - guards and treasure gone, 28 days before it grows again.
+    void lootCreatureBank( H4Map::PlacedObject & bank );
     // The same for one town object; `lcg` is the random sequence the one-dwelling pick draws from.
     void initializeTown( H4Map::PlacedObject & town, uint32_t & lcg );
 

@@ -330,18 +330,55 @@ namespace
                     if ( mask == 0xFF )
                         _edge[at] = true;
                 }
+            // C16a (COMBAT.md 30c), FUN_00562620: a siege's castle pieces stand first and are never removed; the cells under each
+            // take terrain 1 (FUN_00583AA0). The placer's flag +0x34 and castle row +4 (FUN_006092D0's arguments).
+            _siege = !field.castle.empty();
+            if ( _siege ) {
+                _castleRow = field.castle.row;
+                _gate = { field.castle.gateRow, field.castle.gateCol };
+                for ( const CombatSiege::Piece & piece : field.castle.pieces ) {
+                    CombatObstacles::Obstacle obstacle;
+                    obstacle.resource = piece.resource;
+                    obstacle.x16 = piece.x16;
+                    obstacle.y16 = piece.y16;
+                    obstacle.row = piece.x16 >> 4;
+                    obstacle.col = piece.y16 >> 4;
+                    obstacle.width = piece.width;
+                    obstacle.height = piece.height;
+                    obstacle.type = piece.type;
+                    obstacle.blocking = piece.blocking;
+                    obstacle.flat = piece.flat;
+                    const size_t object = _placed.size();
+                    _placed.push_back( obstacle );
+                    _removed.push_back( false );
+                    forObstacle( obstacle, [this, object]( const size_t at ) {
+                        _objectsOn[at].push_back( object );
+                        _terrain[at] = 1;
+                    } );
+                }
+                _castlePieces = _placed.size();
+            }
         }
 
         CombatObstacles::Placement run()
         {
             CombatObstacles::Placement result;
             keepArmiesFree();
-            // FUN_00609B20 (not a ship battle): two corridors 4 cells wide and one 7 wide.
-            if ( !_sea )
-                for ( const int32_t width : { 4, 4, 7 } )
-                    corridor( width );
+            // FUN_00609B20 (not a ship battle): two corridors 4 cells wide and one 7 wide; in a siege (C16a) the two narrow ones end
+            // 4 rows past the castle row and the wide one leads from the attacker's front to the gate.
+            if ( !_sea ) {
+                corridor( 4 );
+                corridor( 4 );
+                if ( _siege ) {
+                    const auto & attacker = formationSlots[0];
+                    const int32_t fromCol = _random( 0, 0, 0x21 ) % ( attacker[6].second - attacker[0].second + 1 ) + attacker[0].second;
+                    walk( 7, { attacker[0].first, fromCol }, { _castleRow + 3, _gate.second + 3 } );
+                }
+                else
+                    corridor( 7 );
+            }
             spread();
-            result.placed = static_cast<int32_t>( _placed.size() );
+            result.placed = static_cast<int32_t>( _placed.size() - _castlePieces );
             // K9: no passability pass in a ship battle (COMBAT.md 9d step 4).
             result.passages = _sea ? 0 : clearPassages();
             for ( size_t i = 0; i < _placed.size(); ++i ) {
@@ -380,11 +417,19 @@ namespace
                         visit( _grid.index( r + i, c + j ) );
         }
 
+        // The cells an obstacle stands on (CombatObstacles::cellsOf).
+        template <typename Visit>
+        void forObstacle( const CombatObstacles::Obstacle & obstacle, Visit visit ) const
+        {
+            for ( const auto & [r, c] : CombatObstacles::cellsOf( obstacle ) )
+                visit( _grid.index( r, c ) );
+        }
+
         void remove( const size_t object )
         {
             _removed[object] = true;
             const CombatObstacles::Obstacle & o = _placed[object];
-            forFootprint( o.row, o.col, o.width, [this, object]( const size_t at ) {
+            forObstacle( o, [this, object]( const size_t at ) {
                 std::vector<size_t> & list = _objectsOn[at];
                 list.erase( std::remove( list.begin(), list.end(), object ), list.end() );
             } );
@@ -422,6 +467,9 @@ namespace
         void keepArmiesFree()
         {
             for ( size_t side = 0; side < 2; ++side ) {
+                // C16a: in a siege only the attacker's ground; the defenders stand inside the walls.
+                if ( _siege && side == 1 )
+                    continue;
                 const auto & slots = formationSlots[side];
                 std::array<int32_t, 4> a{ slots[0].first - 3, slots[0].second - 3, slots[6].first + 4, slots[6].second + 4 };
                 std::array<int32_t, 4> b{ slots[1].first - 3, slots[1].second - 3, slots[5].first + 4, slots[5].second + 4 };
@@ -442,6 +490,9 @@ namespace
                 const auto [hr, hc] = heroSlots[side];
                 keepFree( hr - 3, hc - 3, hr + 4, hc + 4 );
             }
+            // C16a: and a 7x7 square from (castle row, gate column) - the ground before the gate.
+            if ( _siege )
+                keepFree( _castleRow, _gate.second, _castleRow + 7, _gate.second + 7 );
         }
 
         // FUN_00609A60 / FUN_00609800: a winding way `width` cells wide from a random cell of side 0's
@@ -452,8 +503,14 @@ namespace
             const auto & defender = formationSlots[1];
             const int32_t fromCol = _random( 0, 0, 0x1F ) % ( attacker[6].second - attacker[0].second + 1 ) + attacker[0].second;
             const int32_t toCol = _random( 0, 0, 0x20 ) % ( defender[6].second - defender[0].second + 1 ) + defender[0].second;
-            std::pair<int32_t, int32_t> from{ attacker[0].first, fromCol };
-            std::vector<std::pair<int32_t, int32_t>> targets{ { defender[0].first, toCol } };
+            // C16a, FUN_00609A60: in a siege it ends 4 rows past the castle row.
+            walk( width, { attacker[0].first, fromCol }, { _siege ? _castleRow + 4 : defender[0].first, toCol } );
+        }
+
+        // FUN_00609800: the walk itself, clearing a width x width square at every point.
+        void walk( const int32_t width, std::pair<int32_t, int32_t> from, const std::pair<int32_t, int32_t> to )
+        {
+            std::vector<std::pair<int32_t, int32_t>> targets{ to };
             const int32_t half = ( width - 1 ) / 2;
             while ( !targets.empty() ) {
                 const auto target = targets.back();
@@ -506,6 +563,9 @@ namespace
                         return 0;
                     if ( _terrain[at] == 9 || _offArea[at] )
                         return 0;
+                    // C16a: nothing above the castle row in a siege.
+                    if ( _siege && rr < _castleRow )
+                        return 0;
                     // K9, FUN_00609D10: in a ship battle (battle +0x36C) every cell scores as water (family 0).
                     const int32_t weight = record.terrain[static_cast<size_t>( _sea ? 0 : familyOf[static_cast<size_t>( std::clamp( _terrain[at], 0, 18 ) )] )];
                     if ( weight < 1 )
@@ -535,7 +595,7 @@ namespace
             const size_t object = _placed.size();
             _placed.push_back( obstacle );
             _removed.push_back( false );
-            forFootprint( r0, c0, w, [this, object]( const size_t at ) { _objectsOn[at].push_back( object ); } );
+            forObstacle( obstacle, [this, object]( const size_t at ) { _objectsOn[at].push_back( object ); } );
 
             enqueue( r0, c0, r0 + w, c0 + h, 2 );
             const Weights & record = weights()[static_cast<size_t>( entry.type )];
@@ -626,7 +686,7 @@ namespace
             for ( size_t object = 0; object < _placed.size(); ++object ) {
                 const CombatObstacles::Obstacle & o = _placed[object];
                 if ( !_removed[object] && o.blocking )
-                    forFootprint( o.row, o.col, o.width, [&marks]( const size_t at ) { marks[at] = 1; } );
+                    forObstacle( o, [&marks]( const size_t at ) { marks[at] = 1; } );
             }
             for ( size_t at = 0; at < count; ++at )
                 if ( _edge[at] )
@@ -649,8 +709,8 @@ namespace
                 }
             }
 
-            // FUN_0060B8C0: the first cell without 4, from the last row up.
-            for ( int32_t r = _grid.n - 1; r >= 0 && _heap.empty(); --r )
+            // FUN_0060B8C0: the first cell without 4, from the last row up. C16a: in a siege only below row 53 (outside the moat).
+            for ( int32_t r = _grid.n - 1; r >= 0 && _heap.empty() && ( !_siege || r > 53 ); --r )
                 for ( int32_t c = _grid.rows[static_cast<size_t>( r )].first; c < _grid.rows[static_cast<size_t>( r )].second; ++c )
                     if ( ( _search[_grid.index( r, c )].flags & costly ) == 0 ) {
                         seed( r, c );
@@ -878,6 +938,11 @@ namespace
         std::vector<bool> _edge;
         std::vector<bool> _offArea; // K9: off the battle area (no 0x10) - a ship deck mask of 2 or 0xFF
         bool _sea{ false };
+        // C16a: a siege - the castle row (battlefield +0x64), the gate's cell and how many of _placed are castle pieces.
+        bool _siege{ false };
+        int32_t _castleRow{ 0 };
+        std::pair<int32_t, int32_t> _gate{ -1, -1 };
+        size_t _castlePieces{ 0 };
         std::vector<Cell> _cells;
         std::deque<std::pair<int32_t, int32_t>> _queue;
         std::vector<CombatObstacles::Obstacle> _placed;
@@ -968,6 +1033,37 @@ namespace CombatObstacles
         return disk( size );
     }
 
+    std::vector<std::pair<int32_t, int32_t>> cellsOf( const Obstacle & obstacle )
+    {
+        std::vector<std::pair<int32_t, int32_t>> cells;
+        if ( obstacle.x16 >= 0 ) {
+            const int32_t r1 = ( obstacle.x16 + obstacle.width * 16 + 15 ) >> 4, c1 = ( obstacle.y16 + obstacle.height * 16 + 15 ) >> 4;
+            for ( int32_t r = obstacle.x16 >> 4; r < r1; ++r )
+                for ( int32_t c = obstacle.y16 >> 4; c < c1; ++c )
+                    if ( insideGrid( r, c ) )
+                        cells.emplace_back( r, c );
+            return cells;
+        }
+        const std::vector<uint8_t> mask = disk( obstacle.width );
+        for ( int32_t i = 0; i < obstacle.width; ++i )
+            for ( int32_t j = 0; j < obstacle.width; ++j )
+                if ( mask[static_cast<size_t>( i * obstacle.width + j )] && insideGrid( obstacle.row + i, obstacle.col + j ) )
+                    cells.emplace_back( obstacle.row + i, obstacle.col + j );
+        return cells;
+    }
+
+    int32_t obstacleType( const AdvObject::CombatHeader & header )
+    {
+        // FUN_00606AA0: a type name other than the type's own names the type.
+        const int32_t type = std::clamp( header.type, 0, typeCount - 1 );
+        if ( !sameNoCase( header.typeName, typeNames[static_cast<size_t>( type )] ) ) {
+            const int32_t named = typeOf( header.typeName );
+            if ( named >= 0 )
+                return named;
+        }
+        return type;
+    }
+
     int32_t heightAt( const Battlefield::Field & field, const int32_t x, const int32_t y )
     {
         if ( field.map.vertices.empty() )
@@ -1012,6 +1108,18 @@ namespace CombatObstacles
         return sprite;
     }
 
+    Sprite standingAt( const Battlefield::Field & field, const AdvObject::Model * model, const int32_t x16, const int32_t y16, const int32_t width, const int32_t height )
+    {
+        // 🟡 FUN_00562B90 with a width x height footprint: at its centre.
+        const int32_t centreX = x16 + width * 8, centreY = y16 + height * 8;
+        Sprite sprite;
+        sprite.model = model;
+        sprite.x = y16 - x16 + Battlefield::fieldWidth / 2;
+        sprite.y = ( x16 + y16 ) / 2 - ( gridRowCount * 16 - Battlefield::fieldHeight ) / 2 - heightAt( field, centreX, centreY ) + field.viewRaise;
+        sprite.depth = centreX + centreY;
+        return sprite;
+    }
+
     const AdvObject::Model * objectModel( const std::string & resource )
     {
         return combatModel( resource );
@@ -1027,7 +1135,8 @@ namespace CombatObstacles
                 ++missing;
                 continue;
             }
-            Sprite sprite = standing( field, model, obstacle.row, obstacle.col, obstacle.width );
+            Sprite sprite = obstacle.x16 >= 0 ? standingAt( field, model, obstacle.x16, obstacle.y16, obstacle.width, obstacle.height )
+                                              : standing( field, model, obstacle.row, obstacle.col, obstacle.width );
             sprite.flat = obstacle.flat;
             result.push_back( sprite );
         }

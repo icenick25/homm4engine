@@ -30,6 +30,7 @@
 namespace AdvObject
 {
     struct Model;
+    struct CombatHeader;
 }
 
 // The battlefield's obstacles (COMBAT.md 9, COMBAT_PLAN.md C3). heroes4.exe's
@@ -53,6 +54,10 @@ namespace CombatObstacles
         int32_t type{ 37 };
         bool blocking{ false };
         bool flat{ false };
+        // C16a: a castle piece (COMBAT.md 30) stands at a position in 1/16 cell (x16 rows, y16 columns, not on a cell's corner) and
+        // takes the whole width x height rectangle of cells it reaches into, not a disk; -1 for the placer's obstacles.
+        int32_t x16{ -1 };
+        int32_t y16{ -1 };
     };
 
     struct Placement
@@ -63,7 +68,8 @@ namespace CombatObstacles
         int32_t passages{ 0 };
     };
 
-    // FUN_0060A680 for a normal battle (no siege, no sea battle) with the battle's seed.
+    // FUN_0060A680 with the battle's seed: a normal battle, a ship battle (K9) or a siege (C16a: the field's castle pieces come
+    // first and stay, in `obstacles` before the placed ones).
     Placement place( const Battlefield::Field & field, uint32_t seed );
 
     // Draws them on the field's 1180x1024 surface (Battlefield::render), each standing on the ground at
@@ -96,10 +102,20 @@ namespace CombatObstacles
         int32_t owner{ -1 }; // a figure's sprite: its index in the armies
     };
 
+    // The combat cells an obstacle stands on: a castle piece's rectangle [x16 >> 4, (x16 + width * 16 + 15) >> 4) x the same for
+    // y16 and height (FUN_00562620's span, 🟡 taken for its blocking too), any other obstacle the disk of its width at (row, col)
+    // (FUN_00563A50). Cells off the grid are left out.
+    std::vector<std::pair<int32_t, int32_t>> cellsOf( const Obstacle & obstacle );
+
+    // FUN_00606AA0: a combat object header's obstacle type - its type, or the one its type name names.
+    int32_t obstacleType( const AdvObject::CombatHeader & header );
+
     // A model with a footprint of `size` anchored at combat cell (row, col), standing on the ground.
     Sprite standing( const Battlefield::Field & field, const AdvObject::Model * model, int32_t row, int32_t col, int32_t size );
     // The same at a position in 1/16 cell (a figure between cells).
     Sprite standingAt( const Battlefield::Field & field, const AdvObject::Model * model, int32_t x16, int32_t y16, int32_t size );
+    // The same for a width x height footprint (a castle piece).
+    Sprite standingAt( const Battlefield::Field & field, const AdvObject::Model * model, int32_t x16, int32_t y16, int32_t width, int32_t height );
 
     // A combat_object model (cached), e.g. "combat_object.active_shadow.3.h4d"; nullptr when missing.
     const AdvObject::Model * objectModel( const std::string & resource );

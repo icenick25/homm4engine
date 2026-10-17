@@ -32,6 +32,7 @@
 #include "adv_actor_model.h"
 #include "adv_object_model.h"
 #include "combat_effects.h"
+#include "combat_siege.h"
 #include "game_adventuremap.h"
 #include "game_mainmenu.h"
 #include "game_spells.h"
@@ -333,9 +334,23 @@ namespace CombatMelee
         return std::clamp( attack / ( z * defense ), 0.05, 20.0 );
     }
 
+    // FUN_0056E680 (COMBAT.md 12f, 30h): the blow is melee_up (7) when a castle wall or the closed gate is on the line between the two
+    // centres (FUN_00570350) - when the figure has that art, else melee.
+    std::string meleeAction( const Figure & striker, const Figure & victim )
+    {
+        if ( CombatSiege::wallBetween( striker.positionX() + striker.size * 8, striker.positionY() + striker.size * 8, victim.positionX() + victim.size * 8,
+                                       victim.positionY() + victim.size * 8 )
+             != 0 ) {
+            const AdvActor::Model * actor = striker.stack.figure.empty() ? nullptr : AdvActor::combatModel( striker.stack.figure );
+            if ( actor != nullptr && actor->group( "melee_up" ) != nullptr )
+                return "melee_up";
+        }
+        return "melee";
+    }
+
     int32_t modify( const Figure & attacker, const Figure & target, const int32_t damage, const bool ranged, const int32_t moved )
     {
-        // FUN_005EE380 (COMBAT.md 12c, 18a), in its order; castle walls (3) wait for sieges (C16), the spell effects for C15.
+        // FUN_005EE380 (COMBAT.md 12c, 18a), in its order; the spell effects wait for C15.
         double value = damage;
         // 1. charging after more than 500 movement points: x (moved / 35 + 85) / 100.
         if ( !ranged && moved > 500 && hasAbility( attacker, "charging" ) )
@@ -345,6 +360,16 @@ namespace CombatMelee
             if ( info->level > 3
                  && ( hasAbility( attacker, "giantslayer" ) || hasAbility( attacker, ranged ? "ranged_giantslayer" : "melee_giantslayer" ) ) )
                 value *= 2;
+        }
+        // 3. C16b (COMBAT.md 30h): a melee blow across a castle wall or the closed gate (FUN_00570350, centre to centre) - x the castle
+        //    level's factor striking out of the castle, / it striking in (FILD, FMUL / FDIVR, __ftol). Shots pass no wall here (FUN_00575FE0).
+        if ( !ranged ) {
+            const int32_t wall = CombatSiege::wallBetween( attacker.positionX() + attacker.size * 8, attacker.positionY() + attacker.size * 8,
+                                                           target.positionX() + target.size * 8, target.positionY() + target.size * 8 );
+            if ( wall == 1 )
+                value = static_cast<double>( static_cast<int32_t>( static_cast<int32_t>( value ) * CombatSiege::wallFactor() ) );
+            else if ( wall == 2 )
+                value = static_cast<double>( static_cast<int32_t>( static_cast<int32_t>( value ) / CombatSiege::wallFactor() ) );
         }
         // 4. attack / defense, truncated (__ftol).
         int32_t result = static_cast<int32_t>( factor( attacker, target, ranged ) * static_cast<float>( value ) );
@@ -392,6 +417,38 @@ namespace CombatMelee
         return modify( attacker, target, total, ranged, moved );
     }
 
+    int32_t gateDamage( const Figure & attacker, const int32_t gateX16, const int32_t gateY16, Battlefield::BattleRandom & random, const int32_t moved )
+    {
+        Numbers a;
+        if ( !numbers( attacker, a ) )
+            return 0;
+        // FUN_005EE690: the gate is no creature - its key in the draws is 0.
+        const int32_t spread = a.damageHigh - a.damageLow + 1;
+        int32_t total = 0;
+        for ( int32_t i = 0; i < std::min( attacker.stack.count, 10 ); ++i )
+            total += random( 0, attacker.id, 0 ) % spread + a.damageLow;
+        if ( attacker.stack.count >= 10 )
+            total = attacker.stack.count * total / 10;
+        // FUN_005EE380: 1. charging; 3. the wall on the line - the closed gate itself, struck from outside: / the factor.
+        int32_t value = total;
+        if ( moved > 500 && hasAbility( attacker, "charging" ) )
+            value = value * ( moved / 35 + 85 ) / 100;
+        const int32_t wall = CombatSiege::wallBetween( attacker.positionX() + attacker.size * 8, attacker.positionY() + attacker.size * 8, gateX16, gateY16 );
+        if ( wall == 1 )
+            value = static_cast<int32_t>( value * CombatSiege::wallFactor() );
+        else if ( wall == 2 )
+            value = static_cast<int32_t>( value / CombatSiege::wallFactor() );
+        // 4. FUN_00650E30 with the gate's defense and defense multiplier 1.0 (0x0063D8F0 -> 0x00978E14): its attack (as in factor) when
+        //    the melee multiplier is at most 1, else attack / 1; clamped to [0.05, 20], truncated. Steps 2, 5 and 6 find nothing on a gate.
+        double attack = attacker.stack.ranged && !attacker.stack.hero ? a.attack * 0.5 : a.attack;
+        attack *= CombatEffects::attackFactor( attacker, false );
+        attack *= 1.0 + attacker.stack.attackPercent * 0.01;
+        if ( a.meleeMultiplier <= 1.0 )
+            attack *= a.meleeMultiplier;
+        const int32_t result = static_cast<int32_t>( std::clamp( attack, 0.05, 20.0 ) * static_cast<float>( value ) );
+        return std::max( result, 1 );
+    }
+
     int32_t angleOf( const int32_t rows, const int32_t columns )
     {
         const int32_t degrees = static_cast<int32_t>( std::atan2( static_cast<double>( columns ), static_cast<double>( -rows ) ) * 180.0 / 3.14159265358979323846 );
@@ -412,6 +469,22 @@ namespace CombatMelee
         // The facings run clockwise from north-east, the angles counter-clockwise.
         const int32_t step = ( ( angle % 360 + 360 ) % 360 + 22 ) / 45 % 8;
         return ( 8 - step ) % 8;
+    }
+
+    // Of two places within 12 degrees the one nearer the target goes (🟡 the list taken in angle order).
+    std::vector<Place> prune( std::vector<Place> result )
+    {
+        std::stable_sort( result.begin(), result.end(), []( const Place & a, const Place & b ) { return a.angle < b.angle; } );
+        for ( int32_t i = static_cast<int32_t>( result.size() ) - 1, counter = static_cast<int32_t>( result.size() ); i >= 0 && result.size() > 1; --i, --counter ) {
+            const int32_t j = counter % static_cast<int32_t>( result.size() );
+            if ( i >= static_cast<int32_t>( result.size() ) || i == j )
+                continue;
+            if ( angleDifference( result[static_cast<size_t>( i )].angle, result[static_cast<size_t>( j )].angle ) < 12 ) {
+                const int32_t gone = result[static_cast<size_t>( i )].distance < result[static_cast<size_t>( j )].distance ? i : j;
+                result.erase( result.begin() + gone );
+            }
+        }
+        return result;
     }
 
     std::vector<Place> places( const CombatArmies::Armies & armies, const CombatTurns::Reach & reach, const size_t targetIndex, const bool later )
@@ -436,23 +509,48 @@ namespace CombatMelee
                     continue;
                 result.push_back( { angleOf( dr, dc ), row, col, distance, reach.cost[static_cast<size_t>( CombatTurns::cellIndex( row, col ) )] } );
             }
-        // Of two places within 12 degrees the one nearer the target goes (🟡 the list taken in angle order).
-        std::stable_sort( result.begin(), result.end(), []( const Place & a, const Place & b ) { return a.angle < b.angle; } );
-        for ( int32_t i = static_cast<int32_t>( result.size() ) - 1, counter = static_cast<int32_t>( result.size() ); i >= 0 && result.size() > 1; --i, --counter ) {
-            const int32_t j = counter % static_cast<int32_t>( result.size() );
-            if ( i >= static_cast<int32_t>( result.size() ) || i == j )
-                continue;
-            if ( angleDifference( result[static_cast<size_t>( i )].angle, result[static_cast<size_t>( j )].angle ) < 12 ) {
-                const int32_t gone = result[static_cast<size_t>( i )].distance < result[static_cast<size_t>( j )].distance ? i : j;
-                result.erase( result.begin() + gone );
-            }
+        return prune( std::move( result ) );
+    }
+
+    std::vector<Place> gatePlaces( const CombatArmies::Armies & armies, const CombatTurns::Reach & reach, const CombatObstacles::Obstacle & gate, const bool later )
+    {
+        std::vector<Place> result;
+        if ( reach.figure < 0 )
+            return result;
+        const Figure & attacker = armies.figures[static_cast<size_t>( reach.figure )];
+        const int32_t reach2 = CombatMelee::weaponReach( attacker );
+        const int32_t limit = 16 * reach2 + 8 + 8 * attacker.size;
+        const std::vector<std::pair<int32_t, int32_t>> cells = CombatObstacles::cellsOf( gate );
+        if ( cells.empty() )
+            return result;
+        int32_t r0 = cells.front().first, r1 = r0, c0 = cells.front().second, c1 = c0;
+        for ( const auto & [r, c] : cells ) {
+            r0 = std::min( r0, r ); r1 = std::max( r1, r + 1 );
+            c0 = std::min( c0, c ); c1 = std::max( c1, c + 1 );
         }
-        return result;
+        for ( int32_t row = r0 - reach2 - attacker.size; row <= r1 + reach2; ++row )
+            for ( int32_t col = c0 - reach2 - attacker.size; col <= c1 + reach2; ++col ) {
+                if ( later ? !reach.reachableLater( row, col ) : !reach.reachable( row, col ) )
+                    continue;
+                // 🟡 To the gate's nearest point (the gate's own footprint test, FUN_0050C4E0 with an obstacle, was not followed).
+                const int32_t ax = row * 16 + attacker.size * 8, ay = col * 16 + attacker.size * 8;
+                const int32_t dr = std::clamp( ax, r0 * 16, r1 * 16 ) - ax, dc = std::clamp( ay, c0 * 16, c1 * 16 ) - ay;
+                const int32_t distance = static_cast<int32_t>( std::sqrt( static_cast<double>( dr * dr + dc * dc ) ) );
+                if ( distance > limit )
+                    continue;
+                result.push_back( { angleOf( dr, dc ), row, col, distance, reach.cost[static_cast<size_t>( CombatTurns::cellIndex( row, col ) )] } );
+            }
+        return prune( std::move( result ) );
     }
 
     const Place * choose( const std::vector<Place> & places, const Figure & target, const int32_t x16, const int32_t y16 )
     {
         const auto [targetRow, targetCol] = centre( target );
+        return chooseAt( places, targetRow, targetCol, x16, y16 );
+    }
+
+    const Place * chooseAt( const std::vector<Place> & places, const int32_t targetRow, const int32_t targetCol, const int32_t x16, const int32_t y16 )
+    {
         const int32_t mouse = angleOf( targetRow - x16, targetCol - y16 );
         const Place * best = nullptr;
         int32_t bestDifference = 500;
@@ -547,10 +645,10 @@ namespace CombatMelee
         for ( int32_t i = 1; i < steps; ++i ) {
             const int32_t row = ( fromRow + dr * i / steps ) >> 4, col = ( fromCol + dc * i / steps ) >> 4;
             for ( const CombatObstacles::Obstacle & obstacle : obstacles ) {
-                const int32_t r = row - obstacle.row, c = col - obstacle.col;
-                if ( !obstacle.blocking || obstacle.flat || r < 0 || c < 0 || r >= obstacle.width || c >= obstacle.width )
+                if ( !obstacle.blocking || obstacle.flat )
                     continue;
-                if ( CombatObstacles::footprint( obstacle.width )[static_cast<size_t>( r * obstacle.width + c )] )
+                const std::vector<std::pair<int32_t, int32_t>> cells = CombatObstacles::cellsOf( obstacle );
+                if ( std::find( cells.begin(), cells.end(), std::make_pair( row, col ) ) != cells.end() )
                     return divisor * 2;
             }
         }
@@ -861,6 +959,12 @@ namespace CombatMelee
             return animation;
         };
 
+        if ( phase.kind == Kind::SWING ) {
+            // C16b: the swing at the gate; the screen applies the blow at its key frame.
+            involve( phase.striker );
+            _swingKey = push( animation( striker, phase.action, phase.facing, start ), phase.striker ).key();
+            return end;
+        }
         if ( phase.kind == Kind::SPELL_DAMAGE ) {
             // C10b, FUN_00552930 (the fire shield) / the Lightning spell cast (FUN_006142C0); C10c the turn's poison (FUN_00567EF0):
             // the spell's name with the source's picture, the damage straight in - no luck, no defense - and the losses at once.
@@ -1037,10 +1141,11 @@ namespace CombatMelee
 
         // FUN_0056EF40 -> FUN_0056E680 -> FUN_00575FE0: the blow (and, together, the one back) rolled before anyone dies - the
         // striker's victims first, then the target's.
-        const Animation strike = push( animation( striker, "melee", strikerFacing, start ), phase.striker );
+        // C16b: melee_up when a castle wall is on the line (FUN_00570350).
+        const Animation strike = push( animation( striker, meleeAction( striker, victim ), strikerFacing, start ), phase.striker );
         Animation counter;
         if ( phase.together )
-            counter = push( animation( victim, "melee", victimFacing, start ), phase.victim );
+            counter = push( animation( victim, meleeAction( victim, striker ), victimFacing, start ), phase.victim );
         meleeBlows( armies, phase.striker, phase.victim, strike, phase.together ? &counter : nullptr, phase.back, end );
         if ( phase.together )
             meleeBlows( armies, phase.victim, phase.striker, counter, &strike, true, end );
@@ -1482,6 +1587,23 @@ namespace CombatMelee
         return result;
     }
 
+    Exchange Exchange::swing( CombatArmies::Armies & armies, const size_t figure, const std::string & action, const int32_t facing,
+                              Battlefield::BattleRandom & random, const uint32_t startMs )
+    {
+        Exchange result;
+        result._attacker = result._target = static_cast<int32_t>( figure );
+        result._involved = { static_cast<int32_t>( figure ) };
+        result._random = &random;
+        const int32_t f = result._attacker;
+        Phase phase{ false, f, f, false, false, Kind::SWING };
+        phase.action = action;
+        phase.facing = facing;
+        result._phases.push_back( phase );
+        result._phaseEnd = result.startPhase( armies, result._phases.front(), startMs );
+        result._nextPhase = 1;
+        return result;
+    }
+
     Exchange Exchange::spellDamages( CombatArmies::Armies & armies, const std::vector<std::pair<size_t, int32_t>> & targets, const int32_t spell,
                                      Battlefield::BattleRandom & random, const uint32_t startMs, const bool together, const std::string & impactArt,
                                      const std::vector<std::pair<int32_t, int32_t>> & impacts )
@@ -1583,7 +1705,7 @@ namespace CombatMelee
             }
         std::vector<const Animation *> blows;
         for ( const Animation & animation : _animations )
-            if ( animation.action == "melee" || animation.action == "ranged" )
+            if ( animation.action == "melee" || animation.action == "melee_up" || animation.action == "ranged" )
                 blows.push_back( &animation );
         std::stable_sort( blows.begin(), blows.end(), []( const Animation * a, const Animation * b ) { return a->start < b->start; } );
         uint32_t shownUntil = 0;
@@ -1593,7 +1715,7 @@ namespace CombatMelee
             if ( timeMs >= blow->start && timeMs < blow->end() ) {
                 figure = blow->figure;
                 const bool back = blow->figure != _attacker;
-                key = std::string( "combat_action." ) + ( blow->action == "melee" ? "melee_" : "ranged_" ) + ( back ? "retaliation" : "attack" );
+                key = std::string( "combat_action." ) + ( blow->action != "ranged" ? "melee_" : "ranged_" ) + ( back ? "retaliation" : "attack" );
                 return true;
             }
             shownUntil = blow->end();

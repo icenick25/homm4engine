@@ -105,6 +105,11 @@ namespace Game
         int32_t height{};
         std::string caption;
     };
+    // M6: a script's `text` (t_script_display_text): the message with what its actions gave under it - materials, artifacts and
+    // statistics (+3 damage, +1 luck, +2000 experience) in one dialog.
+    struct MessagePicture;
+    void showScriptMessage( const std::string & message, const std::vector<std::pair<int32_t, int32_t>> & materials, const std::vector<std::string> & artifacts,
+                            const std::vector<AdventureStat> & stats, const std::vector<MessagePicture> & pictures );
     // The adventure message with those pictures under the text (a dwelling's weekly growth).
     void showAdventurePictureMessage( const std::string & title, const std::string & message, const std::vector<MessagePicture> & pictures,
                                       const std::function<void()> & updateBackground = {} );
@@ -189,6 +194,8 @@ namespace Game
     // Its keyword in table.artifacts.h4d ("potion_of_luck", "chainmail"; empty without a row) and its
     // "Cost" column in gold (0 without a row).
     std::string artifactKeyword( const std::string & artifact );
+    // Its "Slot" column ("Head", "Both Hands", "Potion" ..; empty without a row).
+    std::string artifactSlotName( const std::string & artifact );
     // A parchment's or scroll's price is its spell level's (table.spell_artifact_costs) when higher.
     int32_t artifactCost( const std::string & artifact );
     // A parchment or scroll with its spell: the artifact's name, '|', the spell id ("artifacts.tomes-books-manuals.
@@ -225,8 +232,13 @@ namespace Game
     // Opens the same persistent settings dialog used by the main menu. Returns true when the
     // accepted settings require the caller to rebuild its resolution-dependent UI.
     bool showGameSettingsDialog( const std::function<void()> & updateBackground = {} );
-    void showLoadGameDialog();
+    // The main menu's Load: a whole game's save (SAVE_PLAN S1) is played from where it was saved; true when that game ended in Quit.
+    bool showLoadGameDialog();
     bool showSaveGameDialog( const GameSave::State & state );
+    // SAVE_PLAN S1: the Load dialog alone - false when nothing was picked.
+    bool chooseGameToLoad( GameSave::State & state );
+    // A save that cannot be played (an original heroes4.exe one, an older engine one): says so.
+    void reportUnreadableSave( const GameSave::State & state );
     void previewScenarioDialog();
     // Saves the new-game setup screen for that map as setup-preview.png.
     void previewScenarioSetupDialog( const std::string & h4cPath );

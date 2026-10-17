@@ -138,6 +138,15 @@ namespace CombatTurns
         {
             return _figure;
         }
+        const std::vector<Cell> & path() const
+        {
+            return _path;
+        }
+        // C16b: the walk begins again at `startMs` (held while the castle gate opens before it, FUN_0056BC30).
+        void restart( const uint32_t startMs )
+        {
+            _start = startMs;
+        }
 
         // Poses the figure for `timeMs`; returns false once the walk is over (the figure then stands on the
         // path's end, waiting).

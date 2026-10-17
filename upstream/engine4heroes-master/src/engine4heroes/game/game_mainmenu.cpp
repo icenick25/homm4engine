@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -414,6 +415,7 @@ namespace
         std::string pickUpText; // "Pick Up Text", shown when a hero picks it up from the map
         std::string helpText; // "Help Text": what it does (K3b: an artifact's right-click on the map, FUN_004306E0)
         int32_t cost{ 0 }; // "Cost", in gold: what a Blacksmith asks for it (FUN_00548710)
+        std::string slot; // "Slot": Head .. Ring, Both Hands, Potion, Backpack (I1, Game::Inventory::slotType)
     };
 
     const ArtifactText * findArtifactText( const std::string & artifact )
@@ -436,7 +438,7 @@ namespace
                 if ( cells.size() >= 4 && !cells[0].empty() )
                     result[looseKey( cells[0] )]
                         = { cells[0], cells[2], cells[3], cells.size() >= 9 ? cells[8] : std::string(), cells.size() >= 8 ? cells[7] : std::string(),
-                            cells.size() >= 6 ? std::atoi( cells[5].c_str() ) : 0 };
+                            cells.size() >= 6 ? std::atoi( cells[5].c_str() ) : 0, cells.size() >= 5 ? cells[4] : std::string() };
             }
             return result;
         }();
@@ -669,6 +671,11 @@ namespace
                               const bool question = false, const std::vector<Game::AdventureStat> & stats = {},
                               const std::vector<Game::MessagePicture> & pictures = {} )
     {
+        // H4_TEST_NO_DIALOGS=1 (tests only): the message is printed instead, a question answered Okay.
+        if ( std::getenv( "H4_TEST_NO_DIALOGS" ) != nullptr && !preview ) {
+            std::cout << "  Dialog" << ( question ? " (Okay)" : "" ) << ": " << ( titleText.empty() ? "" : titleText + ": " ) << message << std::endl;
+            return true;
+        }
         auto & display = engine4heroes::Display::instance();
         auto & eventHandler = LocalEvent::Get();
         // The message box moves (heroes4.exe t_basic_dialog; game_window_layer.h) - unless its caller keeps the
@@ -2964,16 +2971,40 @@ namespace
 
 namespace Game
 {
-    void showLoadGameDialog()
+    bool chooseGameToLoad( GameSave::State & state )
     {
         const std::optional<GameSave::State> loaded = showSavedGameDialog( SavedGameDialogMode::Load );
         if ( !loaded )
-            return;
+            return false;
+        state = *loaded;
+        return true;
+    }
 
-        if ( loaded->scenarioId == "legacy-h4s" )
+    void reportUnreadableSave( const GameSave::State & state )
+    {
+        if ( state.scenarioId == "legacy-h4s" )
             showMessageDialog( "This original Heroes IV save is valid, but restoring its game state is not supported yet.", false );
         else
-            showMessageDialog( "This saved game is valid, but restoring its game state is not supported yet.", false );
+            showMessageDialog( "This saved game was made by an older version of the engine and cannot be restored.", false );
+    }
+
+    bool showLoadGameDialog()
+    {
+        GameSave::State loaded;
+        if ( !chooseGameToLoad( loaded ) )
+            return false;
+        if ( !Game::isWholeGameSave( loaded.payload ) ) {
+            reportUnreadableSave( loaded );
+            return false;
+        }
+        // SAVE_PLAN S1: the game from where it was saved; the menu comes back when it ends.
+        try {
+            return Game::resumeAdventureMap( loaded.payload ) == Game::AdventureMapResult::Quit;
+        }
+        catch ( const std::exception & ex ) {
+            showMessageDialog( std::string( "Unable to load this game: " ) + ex.what(), false );
+        }
+        return false;
     }
 
     bool showSaveGameDialog( const GameSave::State & state )
@@ -3182,6 +3213,12 @@ namespace Game
         return text != nullptr ? text->keyword : std::string();
     }
 
+    std::string artifactSlotName( const std::string & artifact )
+    {
+        const ArtifactText * text = findArtifactText( artifact );
+        return text != nullptr ? text->slot : std::string();
+    }
+
     std::string spellArtifact( const std::string & artifact, const int32_t spell )
     {
         return artifact.substr( 0, artifact.find( '|' ) ) + "|" + std::to_string( spell );
@@ -3259,6 +3296,12 @@ namespace Game
                                    const std::function<void()> & updateBackground )
     {
         showMaterialsDialog( title, message, {}, {}, false, updateBackground, false, stats );
+    }
+
+    void showScriptMessage( const std::string & message, const std::vector<std::pair<int32_t, int32_t>> & materials, const std::vector<std::string> & artifacts,
+                            const std::vector<AdventureStat> & stats, const std::vector<MessagePicture> & pictures )
+    {
+        showMaterialsDialog( "", message, materials, artifacts, false, {}, false, stats, pictures );
     }
 
     void showAdventurePictureMessage( const std::string & title, const std::string & message, const std::vector<MessagePicture> & pictures,
@@ -4012,7 +4055,25 @@ namespace Game
             }
             else if ( eventHandler.MouseClickLeft( loadGameButton.area() ) ) {
                 AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );
-                Game::showLoadGameDialog();
+                GameSave::State loaded;
+                if ( Game::chooseGameToLoad( loaded ) ) {
+                    if ( !Game::isWholeGameSave( loaded.payload ) )
+                        Game::reportUnreadableSave( loaded );
+                    else {
+                        // SAVE_PLAN S1: the loaded game; the menu is built again when it ends (or the program ends with it).
+                        bool quit = false;
+                        try {
+                            quit = Game::resumeAdventureMap( loaded.payload ) == Game::AdventureMapResult::Quit;
+                        }
+                        catch ( const std::exception & ex ) {
+                            showMessageDialog( std::string( "Unable to load this game: " ) + ex.what(), false );
+                        }
+                        if ( quit )
+                            return;
+                        openMainMenu();
+                        return;
+                    }
+                }
             }
             else if ( eventHandler.MouseClickLeft( optionsButton.area() ) ) {
                 AudioManager::PlaySound( AudioId::MISCELLANEOUS_BUTTON );

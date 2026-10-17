@@ -95,6 +95,10 @@ namespace CombatMelee
     // The facing (AdvActor::Facing) nearest an angle.
     int32_t facingOf( int32_t angle );
 
+    // C16b (COMBAT.md 30h): a melee blow's damage on the castle gate (its centre at gateX16 / gateY16) - FUN_00575FE0 -> FUN_005EE690
+    // with the gate as the target, whose defense and defense multiplier are 1.0. `moved`: the movement points spent walking up.
+    int32_t gateDamage( const CombatArmies::Figure & attacker, int32_t gateX16, int32_t gateY16, Battlefield::BattleRandom & random, int32_t moved );
+
     // FUN_0050C4E0: a place to strike from.
     struct Place
     {
@@ -112,6 +116,12 @@ namespace CombatMelee
     // FUN_0056F600: the place for a mouse at (x16, y16) of the grid - the one whose angle is nearest the mouse's
     // direction to the target's centre. Null when there is none.
     const Place * choose( const std::vector<Place> & places, const CombatArmies::Figure & target, int32_t x16, int32_t y16 );
+    // The same towards a point (1/16 cell) - the castle gate's centre.
+    const Place * chooseAt( const std::vector<Place> & places, int32_t targetX16, int32_t targetY16, int32_t x16, int32_t y16 );
+
+    // C16b (COMBAT.md 30h): where the reach's figure can strike the castle gate from - within its weapon's reach of the gate's
+    // rectangle (🟡 its nearest point).
+    std::vector<Place> gatePlaces( const CombatArmies::Armies & armies, const CombatTurns::Reach & reach, const CombatObstacles::Obstacle & gate, bool later = false );
 
     // FUN_005F2810 (melee): whether the target strikes back.
     bool retaliates( const CombatArmies::Figure & attacker, const CombatArmies::Figure & target );
@@ -164,6 +174,14 @@ namespace CombatMelee
         // C10d, FUN_005679F0 at the start of the stack's turn: it regenerates `healed` hit points of its wounds -
         // combat_action.regenerate_ability, the number shown.
         static Exchange regenerate( CombatArmies::Armies & armies, size_t figure, int32_t healed, Battlefield::BattleRandom & random, uint32_t startMs );
+        // C16b (COMBAT.md 30h): a blow on the castle gate - only the striker's swing (melee, or melee_up over the wall) facing it; the gate
+        // takes its damage at the swing's key frame (swingKey), which the battle screen applies.
+        static Exchange swing( CombatArmies::Armies & armies, size_t figure, const std::string & action, int32_t facing, Battlefield::BattleRandom & random,
+                               uint32_t startMs );
+        uint32_t swingKey() const
+        {
+            return _swingKey;
+        }
         // S4: an army spell's damage (Holy Shout) - each stack's (figure, damage) a spell-damage phase of its own, one after the other; S4b `together`: all at
         // the same moment (a blast - Fireball, Armageddon).
         static Exchange spellDamages( CombatArmies::Armies & armies, const std::vector<std::pair<size_t, int32_t>> & targets, int32_t spell, Battlefield::BattleRandom & random,
@@ -317,7 +335,8 @@ namespace CombatMelee
             EFFECT,
             RESISTED, // C10d: the victim's magic resistance stopped `spell` (combat_action.magic_resistance, FUN_00575DC0)
             REBIRTH, // C10d: a phoenix stack that died casts Rebirth on itself (FUN_005F53C0 -> FUN_00804020)
-            HEAL // C10d: the victim regenerates `damage` hit points (FUN_005679F0)
+            HEAL, // C10d: the victim regenerates `damage` hit points (FUN_005679F0)
+            SWING // C16b: the striker swings `action` facing `facing` at the castle gate (no stack is hit)
         };
         struct Phase
         {
@@ -331,6 +350,8 @@ namespace CombatMelee
             int32_t spell{ -1 };
             bool mark{ false }; // C10c: a retaliation spent only when it goes (the target could not act when the blow began)
             bool withPrevious{ false }; // S4b: starts at the same moment as the phase before it (a blast's victims all take their damage at once)
+            std::string action; // C16b: SWING's animation and facing
+            int32_t facing{ 0 };
         };
         // C10c: a hit, for FUN_00553440's effects once its damage is resolved.
         struct Hit
@@ -352,6 +373,7 @@ namespace CombatMelee
                             bool back, uint32_t & end );
         void involve( int32_t figure );
 
+        uint32_t _swingKey{ 0 }; // C16b
         int32_t _attacker{ -1 };
         int32_t _target{ -1 };
         std::vector<int32_t> _involved; // every stack the exchange touches, the attacker and target first

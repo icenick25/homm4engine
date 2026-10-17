@@ -405,9 +405,12 @@ namespace CombatTurns
                             taken[static_cast<size_t>( at )] = true;
                     }
         };
+        // C16b (COMBAT.md 30h), FUN_0060CC00: the closed gate (type 34) stops only the attackers - a defender's walk opens it (a broken
+        // gate blocks nobody: its art is not blocking).
         for ( const CombatObstacles::Obstacle & obstacle : obstacles )
-            if ( obstacle.blocking && !obstacle.flat )
-                takeFootprint( obstacle.row, obstacle.col, obstacle.width );
+            if ( obstacle.blocking && !obstacle.flat && !( obstacle.type == 34 && armies.figures[figureIndex].side == 1 ) )
+                for ( const auto & [r, c] : CombatObstacles::cellsOf( obstacle ) )
+                    taken[static_cast<size_t>( cellIndex( r, c ) )] = true;
         for ( size_t i = 0; i < armies.figures.size(); ++i )
             if ( i != figureIndex && alive( armies.figures[i] ) )
                 takeFootprint( armies.figures[i].row, armies.figures[i].col, armies.figures[i].size );

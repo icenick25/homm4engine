@@ -563,7 +563,8 @@ namespace Battlefield
             // A river or channel next to the battle runs across the field, from a random row's
             // first cell to another's last (the second row at least a quarter of the field away
             // from the edge the first is near).
-            for ( int32_t dx = -1; dx <= 1 && !field.river; ++dx )
+            // C16a: never in a battle against a town (FUN_0062BF60's third argument, battle +0xC4).
+            for ( int32_t dx = -1; dx <= 1 && !field.river && !site.town; ++dx )
                 for ( int32_t dy = -1; dy <= 1 && !field.river; ++dy )
                     field.river = world.exists( site.x + dx, site.y + dy ) && isRiverCrossing( world, site.x + dx, site.y + dy );
             if ( field.river ) {
@@ -583,6 +584,29 @@ namespace Battlefield
         }
         else {
             b.hills( random );
+        }
+
+        // C16a (COMBAT.md 30c), FUN_005617C0 with a layout, before the borders (FUN_00585C80): the ground cells under and around
+        // every castle piece take the first cell of row 0's terrain (battlefield +0x50, FUN_00561BC0: the cells from x >> 5 to
+        // (x + width * 16 + 31) >> 5, both ends taken, likewise y), and a citadel or castle has a moat - two rows of river water from
+        // ground row (castle row + 1) / 2 (FUN_00561C60), their banks at the base height (FUN_005862D0).
+        if ( !field.sea && site.castleLevel > 0 ) {
+            field.castle = CombatSiege::castle( site.castleFaction, site.castleLevel );
+            if ( !field.castle.empty() ) {
+                const TerrainTransitionBuilder::Cell base = b.cell( 0, b.rows.front().first );
+                for ( const CombatSiege::Piece & piece : field.castle.pieces )
+                    for ( int32_t x = piece.x16 >> 5; x <= ( piece.x16 + piece.width * 16 + 31 ) >> 5; ++x )
+                        for ( int32_t y = piece.y16 >> 5; y <= ( piece.y16 + piece.height * 16 + 31 ) >> 5; ++y )
+                            if ( b.tileExists( x, y ) )
+                                b.cell( x, y ) = base;
+                if ( field.castle.level > 1 ) {
+                    const int32_t first = ( field.castle.row + 1 ) >> 1;
+                    for ( int32_t r = std::max( first, 0 ); r < std::min( first + 2, b.n ); ++r )
+                        for ( int32_t c = b.rows[static_cast<size_t>( r )].first; c < b.rows[static_cast<size_t>( r )].second; ++c )
+                            b.cell( r, c ) = { 9, 0 };
+                    b.riverBanks();
+                }
+            }
         }
 
         // The field as a one-level map for the terrain renderer.

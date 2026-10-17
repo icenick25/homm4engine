@@ -45,16 +45,20 @@
 #include "adv_object_model.h"
 #include "audio.h"
 #include "audio_manager.h"
+#include "combat_ai.h"
 #include "combat_armies.h"
 #include "combat_battlefield.h"
 #include "combat_effects.h"
 #include "combat_melee.h"
 #include "combat_obstacles.h"
+#include "combat_siege.h"
 #include "combat_turns.h"
 #include "configuration.h"
 #include "cursor.h"
 #include "game_adventuremap.h"
 #include "game_assets.h"
+#include "game_charm.h"
+#include "game_enemy_runs.h"
 #include "game_mainmenu.h"
 #include "game_scrollbar.h"
 #include "game_townscreen.h"
@@ -1091,6 +1095,10 @@ namespace
         uint32_t seed{ 0 };
         Battlefield::BattleRandom blows{ 0 };
         std::vector<CombatObstacles::Sprite> missiles; // C7: in flight now
+        // C16b: a siege's gate (COMBAT.md 30h), its art's frame count and its sprite in `obstacles` (-1 when its art did not load).
+        CombatSiege::Gate gate;
+        int32_t gateFrames{ 0 };
+        int32_t gateSprite{ -1 };
 
         BattleScene( const Game::CombatSetup & setup, const engine4heroes::Rect & sceneArea )
             : area( sceneArea )
@@ -1105,6 +1113,10 @@ namespace
             site.level = setup.level;
             site.x = setup.row - 1;
             site.y = setup.col - 1;
+            // C16a: a battle against a town, and its walls.
+            site.town = setup.town;
+            site.castleFaction = setup.castleFaction;
+            site.castleLevel = setup.castleLevel;
             // K9, FUN_0062AF00 / FUN_00628300: the ship decks - both sides aboard: the attacker's ship "<faction>.lower" and the defender's
             // "<faction>.upper"; one side: its ship's "<faction>.single". Ship alignment 0..5 life, order, death, chaos, nature, might
             // (🟡 6, a generic ship, taken as "neutral": FUN_00629C70's switch loads nothing for it).
@@ -1127,6 +1139,9 @@ namespace
                 std::cout << std::endl;
             }
             field = Battlefield::generate( site, seed );
+            if ( !field.castle.empty() )
+                std::cout << "Siege: castle level " << field.castle.level << " of faction " << field.castle.faction << ", " << field.castle.pieces.size()
+                          << " pieces, castle row " << field.castle.row << ", gate " << field.castle.gateRow << "," << field.castle.gateCol << std::endl;
             std::cout << "Battlefield (seed " << seed << ")" << ( field.river ? ", with a river" : "" ) << ", shifted " << field.shiftX << "," << field.shiftY << ":";
             for ( size_t type = 0; type < field.cells.size(); ++type )
                 if ( field.cells[type] > 0 )
@@ -1138,6 +1153,25 @@ namespace
             int32_t missing = 0;
             obstacles = CombatObstacles::sprites( field, placement.obstacles, missing );
             obstacleList = placement.obstacles;
+            // C16b (COMBAT.md 30h): the walls for the blows (FUN_00570350) and the gate. Its art stands still (frame 0, closed) until a
+            // defender walks through or it falls.
+            {
+                std::vector<std::pair<int32_t, int32_t>> wallCells, gateCells;
+                gate = CombatSiege::makeGate( field.castle, obstacleList );
+                for ( const CombatObstacles::Obstacle & obstacle : obstacleList )
+                    if ( obstacle.x16 >= 0 && ( obstacle.type == 36 || obstacle.type == 34 ) )
+                        for ( const auto & cell : CombatObstacles::cellsOf( obstacle ) )
+                            ( obstacle.type == 36 ? wallCells : gateCells ).push_back( cell );
+                CombatSiege::setWalls( field.castle.level, wallCells, gateCells );
+                if ( gate.exists() ) {
+                    const AdvObject::Model * art = CombatObstacles::objectModel( CombatSiege::gateArt( gate ) );
+                    gateFrames = art != nullptr ? art->frameCount() : 0;
+                    gateSprite = missing == 0 ? gate.obstacle : -1;
+                    if ( gateSprite >= 0 )
+                        obstacles[static_cast<size_t>( gateSprite )].frame = 0;
+                    std::cout << "Siege gate: " << gate.hitPoints << " hit points, " << gateFrames << " frames" << std::endl;
+                }
+            }
             static constexpr std::array<int32_t, 19> familyOf{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 4, 5, 1, 1, 1, 4, 4, 1, 1 };
             // K9: a sea battle's grid takes water's colours (FUN_00588B60).
             family = setup.atSea ? 0 : setup.terrain >= 0 && setup.terrain < 19 ? familyOf[static_cast<size_t>( setup.terrain )] : 1;
@@ -1187,6 +1221,8 @@ namespace
                         hero.shots = values[1] < 0 ? 0 : values[1] > 3 ? 24 : 12;
                     }
             }
+            // L1: Leadership's morale and luck are the best hero's (FUN_005F12F0 keeps the best influence), not the sum.
+            std::vector<int32_t> bestLeadership( armies.figures.size(), 0 );
             for ( const CombatArmies::Figure & lead : armies.figures ) {
                 if ( !lead.stack.hero )
                     continue;
@@ -1205,10 +1241,53 @@ namespace
                     figure.stack.defensePercent = std::max( figure.stack.defensePercent, percent[static_cast<size_t>( at( sea( lead.stack.defense ) ) )] );
                     figure.stack.speed += speed[static_cast<size_t>( at( sea( lead.stack.tactics ) ) )];
                     figure.stack.movement += movement[static_cast<size_t>( at( sea( lead.stack.tactics ) ) )];
-                    figure.stack.morale += leadership[static_cast<size_t>( at( lead.stack.leadership ) )];
-                    figure.stack.luck += leadership[static_cast<size_t>( at( lead.stack.leadership ) )];
+                    int32_t & best = bestLeadership[static_cast<size_t>( &figure - armies.figures.data() )];
+                    best = std::max( best, leadership[static_cast<size_t>( at( lead.stack.leadership ) )] );
                 }
             }
+            for ( size_t i = 0; i < armies.figures.size(); ++i ) {
+                armies.figures[i].stack.morale += bestLeadership[i];
+                armies.figures[i].stack.luck += bestLeadership[i];
+            }
+            // L2, FUN_005F12F0: the best of the side's heroes' worn artifacts' luck and morale - a hero's own (FUN_00725AF0 /
+            // FUN_00725B10) and the other heroes' influences (their target 3 / 4 records, FUN_005CFFD0) - added to the Leadership term.
+            for ( CombatArmies::Figure & figure : armies.figures ) {
+                int32_t luck = 0, morale = 0;
+                for ( const CombatArmies::Figure & lead : armies.figures )
+                    if ( lead.stack.hero && lead.side == figure.side ) {
+                        luck = std::max( luck, lead.stack.artifactLuck );
+                        morale = std::max( morale, lead.stack.artifactMorale );
+                    }
+                figure.stack.luck += luck;
+                figure.stack.morale += morale;
+            }
+            // L1, 0x005EB86C .. 0x005EB88E (COMBAT.md 17a): every combat creature's morale adds its army's alignment morale
+            // (FUN_00640310) - +1 for an army of one alignment, less for mixed ones and undead in the army.
+            for ( int32_t side = 0; side < 2; ++side ) {
+                std::array<int32_t, 7> present{ -1, -1, -1, -1, -1, -1, -1 };
+                bool anyUndead = false;
+                const auto alignmentOf = []( const CombatArmies::Figure & figure ) {
+                    return figure.stack.hero ? figure.stack.alignment : Game::Charm::creatureAlignment( figure.stack.creature );
+                };
+                for ( const CombatArmies::Figure & figure : armies.figures ) {
+                    if ( figure.side != side || figure.stack.count <= 0 )
+                        continue;
+                    const int32_t a = alignmentOf( figure );
+                    if ( a >= 0 && a < 6 )
+                        present[static_cast<size_t>( a )] = a; // one entry per alignment: only which are there counts
+                    if ( !figure.stack.hero )
+                        for ( const char * ability : Game::creatureAbilityKeywords( figure.stack.creature ) )
+                            anyUndead = anyUndead || std::string( ability ) == "undead";
+                }
+                for ( CombatArmies::Figure & figure : armies.figures )
+                    if ( figure.side == side && figure.stack.count > 0 )
+                        figure.stack.morale += Game::alignmentMorale( present, anyUndead, alignmentOf( figure ) );
+            }
+            // Headless (H4_COMBAT_SHOT): each stack's morale and luck as the battle starts.
+            if ( std::getenv( "H4_COMBAT_SHOT" ) != nullptr )
+                for ( const CombatArmies::Figure & figure : armies.figures )
+                    std::cout << "Battle start: side " << figure.side << ( figure.stack.hero ? " hero" : " creature " + std::to_string( figure.stack.creature ) )
+                              << " morale " << figure.stack.morale << " luck " << figure.stack.luck << std::endl;
             // K9: at sea a sea_bonus creature (ability 0x3A, pirates) gets +2 speed (FUN_005EDA70), +600 movement (FUN_005EFBA0) and
             // x 1.5 attack and defense (FUN_005EE170 / FUN_005F1ED0), before the spells' changes and halvings.
             if ( setup.atSea )
@@ -1437,6 +1516,7 @@ namespace Game
                     report->creature[static_cast<size_t>( figure.side )][static_cast<size_t>( figure.slot )] = figure.stack.hero ? -1 : figure.stack.creature;
                     report->lost[static_cast<size_t>( figure.side )][static_cast<size_t>( figure.slot )] = std::max( 0, figure.startCount - figure.stack.count );
                     report->wounds[static_cast<size_t>( figure.side )][static_cast<size_t>( figure.slot )] = std::max( 0, figure.wounds );
+                    report->potionsDrunk[static_cast<size_t>( figure.side )][static_cast<size_t>( figure.slot )] = figure.stack.potionsDrunk;
                 }
             }
             return outcome;
@@ -1551,6 +1631,8 @@ namespace Game
         bool enemyFrozen = false;
         // S1: the spell being cast (-1: none) and whether the hero cast this turn.
         int32_t castingSpell = -1;
+        // L3: `castingSpell` comes from a potion of the caster's backpack (a book entry with potions): drinking it costs no points.
+        bool castingPotion = false;
         bool castThisTurn = false;
         // S4 (COMBAT.md 28d): the army spells. mass_spell.cpp's t_mass_spell_factory (FUN_0078C7F0 from the pairs at 0x0098BF08) makes each mass
         // spell out of its single one - the single's effect, power and target rules on every stack it may go on: Bloodfrenzy -> Bloodlust, Celestial
@@ -2310,6 +2392,131 @@ namespace Game
             }
             return CombatMelee::choose( attackPlaces, scene.armies.figures[static_cast<size_t>( target )], point.first, point.second );
         };
+        // C16b (COMBAT.md 30h): the castle gate as a melee target - FUN_00627350 with no stack under the mouse takes the cell's attackable
+        // object (FUN_005650D0) unless it is the striker's own side's (FUN_0040CEF0: the defenders'), and the place to strike it from
+        // (FUN_0056F600, towards its centre). Null when the mouse is not on the standing gate or the acting stack cannot strike it.
+        const auto gateCentre = [&]() -> std::pair<int32_t, int32_t> {
+            const std::vector<std::pair<int32_t, int32_t>> cells = CombatObstacles::cellsOf( scene.obstacleList[static_cast<size_t>( scene.gate.obstacle )] );
+            int64_t r = 0, c = 0;
+            for ( const auto & cell : cells ) {
+                r += cell.first * 16 + 8;
+                c += cell.second * 16 + 8;
+            }
+            const int64_t n = std::max<int64_t>( static_cast<int64_t>( cells.size() ), 1 );
+            return { static_cast<int32_t>( r / n ), static_cast<int32_t>( c / n ) };
+        };
+        std::vector<CombatMelee::Place> gatePlaces;
+        const auto gatePlace = [&]( const engine4heroes::Point & mouse ) -> const CombatMelee::Place * {
+            if ( !scene.gate.exists() || scene.gate.destroyed() || shootMode() || shownMode() == 4 || acting < 0 || walk.active() || exchange.active()
+                 || scene.reach.figure < 0 || !( layout.battlefield & mouse ) )
+                return nullptr;
+            const CombatArmies::Figure & self = scene.armies.figures[static_cast<size_t>( acting )];
+            if ( self.side != 0 || !CombatMelee::fights( self ) || stackAt( mouse ) >= 0 )
+                return nullptr;
+            const double scaleX = static_cast<double>( Battlefield::fieldWidth ) / std::max( ground.width(), 1 );
+            const double scaleY = static_cast<double>( Battlefield::fieldHeight ) / std::max( ground.height(), 1 );
+            const CombatTurns::Cell point = CombatTurns::pointAt( scene.field, static_cast<int32_t>( ( mouse.x - layout.battlefield.x ) * scaleX ),
+                                                                  static_cast<int32_t>( ( mouse.y - layout.battlefield.y ) * scaleY ) );
+            if ( point.first < 0 )
+                return nullptr;
+            const CombatObstacles::Obstacle & gate = scene.obstacleList[static_cast<size_t>( scene.gate.obstacle )];
+            const std::vector<std::pair<int32_t, int32_t>> cells = CombatObstacles::cellsOf( gate );
+            if ( std::find( cells.begin(), cells.end(), std::make_pair( point.first / 16, point.second / 16 ) ) == cells.end() )
+                return nullptr;
+            gatePlaces = CombatMelee::gatePlaces( scene.armies, scene.reach, gate, true ); // later turns too (10i)
+            const auto [cx, cy] = gateCentre();
+            return CombatMelee::chooseAt( gatePlaces, cx, cy, point.first, point.second );
+        };
+        // C16b: the gate's art for its state and frame (its sprite rebuilt when the art changes), and FUN_00570350's view of it.
+        const auto showGate = [&]( const bool newArt ) {
+            if ( !scene.gate.exists() )
+                return;
+            CombatSiege::setGateClosed( !CombatSiege::gateOpen( scene.gate, scene.gateFrames ) );
+            if ( scene.gateSprite < 0 )
+                return;
+            CombatObstacles::Obstacle & gate = scene.obstacleList[static_cast<size_t>( scene.gate.obstacle )];
+            if ( newArt ) {
+                gate.resource = CombatSiege::gateArt( scene.gate );
+                const AdvObject::Model * art = CombatObstacles::objectModel( gate.resource );
+                scene.gateFrames = art != nullptr ? art->frameCount() : 0;
+                int32_t missing = 0;
+                const std::vector<CombatObstacles::Sprite> sprite = CombatObstacles::sprites( scene.field, { gate }, missing );
+                if ( !sprite.empty() )
+                    scene.obstacles[static_cast<size_t>( scene.gateSprite )] = sprite.front();
+            }
+            scene.obstacles[static_cast<size_t>( scene.gateSprite )].frame = std::clamp( scene.gate.frame, 0, std::max( scene.gateFrames - 1, 0 ) );
+        };
+        // C16b: whether a stack's footprint at (row, col) lies on the gate's cells.
+        const auto onGate = [&]( const int32_t row, const int32_t col, const int32_t size ) {
+            if ( !scene.gate.exists() )
+                return false;
+            const std::vector<std::pair<int32_t, int32_t>> cells = CombatObstacles::cellsOf( scene.obstacleList[static_cast<size_t>( scene.gate.obstacle )] );
+            const std::vector<uint8_t> disk = CombatObstacles::footprint( size );
+            for ( int32_t i = 0; i < size; ++i )
+                for ( int32_t j = 0; j < size; ++j )
+                    if ( disk[static_cast<size_t>( i * size + j )] && std::find( cells.begin(), cells.end(), std::make_pair( row + i, col + j ) ) != cells.end() )
+                        return true;
+            return false;
+        };
+        // C10a: the movement points the attacker spent walking up (battlefield +0x314; declared here for the gate's blow too).
+        int32_t attackMoved = 0;
+        // C16b: a blow on the gate under way (Exchange::swing) - its damage, applied at the swing's key frame.
+        int32_t gateBlowDamage = -1;
+        bool gateAttack = false; // the acting stack walks up to strike the gate
+        int32_t gateAttackAngle = 0;
+        const auto startGateBlow = [&]( const int32_t angle, const uint32_t now ) {
+            CombatArmies::Figure & self = scene.armies.figures[static_cast<size_t>( acting )];
+            const auto [cx, cy] = gateCentre();
+            const int32_t fx = self.positionX() + self.size * 8, fy = self.positionY() + self.size * 8;
+            gateBlowDamage = CombatMelee::gateDamage( self, cx, cy, scene.blows, attackMoved );
+            // FUN_0056E680: melee_up over the wall (the closed gate counts), when the creature has it.
+            std::string action = "melee";
+            if ( CombatSiege::wallBetween( fx, fy, cx, cy ) != 0 )
+                if ( const AdvActor::Model * actor = self.stack.figure.empty() ? nullptr : AdvActor::combatModel( self.stack.figure ) )
+                    if ( actor->group( "melee_up" ) != nullptr )
+                        action = "melee_up";
+            exchange = CombatMelee::Exchange::swing( scene.armies, static_cast<size_t>( acting ), action, CombatMelee::facingOf( angle ), scene.blows, now );
+            numbersShown = 0;
+            spellAnimsShown = 0;
+            attackMoved = 0;
+            exchangeLogged = exchange.log().size();
+            scene.reach = CombatTurns::Reach{};
+            gateAttack = false;
+            std::cout << "  strikes the gate (" << action << "): " << gateBlowDamage << " damage rolled" << std::endl;
+        };
+        // FUN_005BFF70 at the key frame: the gate takes the blow (at most what is left, at most 50) - its number (white, FUN_00566B60), its
+        // flinch or die sound (FUN_005C0D10), and its art when its state changes (destroyed: it falls, FUN_005C0490(3), and blocks no one).
+        const auto landGateBlow = [&]( const uint32_t now ) {
+            bool changed = false;
+            const int32_t taken = CombatSiege::hitGate( scene.gate, gateBlowDamage, changed );
+            gateBlowDamage = -1;
+            std::cout << "  the gate takes " << taken << " (" << scene.gate.damage << " of " << scene.gate.hitPoints << ", state " << scene.gate.state << ")"
+                      << std::endl;
+            AudioManager::playSoundResource( CombatSiege::gateSound( scene.gate, scene.gate.destroyed() ? "die" : "flinch" ) );
+            if ( combatOptions.damageNumbers && taken > 0 ) {
+                const auto [cx, cy] = gateCentre();
+                const int32_t z = CombatObstacles::heightAt( scene.field, cx, cy ) + 60;
+                const int32_t fieldX = cy - cx + Battlefield::fieldWidth / 2;
+                const int32_t fieldY = ( cx + cy ) / 2 - ( CombatObstacles::gridRowCount * 16 - Battlefield::fieldHeight ) / 2 - z + scene.field.viewRaise;
+                FloatingNumber number;
+                number.colour = 0xFFFFFFFFu; // FUN_005BFF70: white (0xFF, 0xFF, 0xFF)
+                number.x = layout.battlefield.x + static_cast<int32_t>( std::lround( fieldX * static_cast<double>( ground.width() ) / Battlefield::fieldWidth ) );
+                number.y = layout.battlefield.y + static_cast<int32_t>( std::lround( fieldY * static_cast<double>( ground.height() ) / Battlefield::fieldHeight ) );
+                number.start = now;
+                number.life = CombatTurns::scaled( 3000 );
+                number.text = "-" + std::to_string( taken ); // "-%i", no icon (FUN_00566B60 with -1)
+                floats.push_back( number );
+            }
+            if ( changed ) {
+                if ( scene.gate.destroyed() ) {
+                    scene.gate.mode = 3;
+                    scene.gate.frame = scene.gate.fromFrame = 0;
+                    scene.gate.modeStart = now;
+                    scene.obstacleList[static_cast<size_t>( scene.gate.obstacle )].blocking = false;
+                }
+                showGate( true );
+            }
+        };
         // S4d (COMBAT.md 28e): Sparks (t_spell_sparks) is aimed like a blow - over a stack it may go on (FUN_005B7660) the place to strike it from
         // (FUN_0056F600, the melee places; FUN_0056F900 the sword cursor), within the caster's movement this turn ("too_far.sparks" beyond it,
         // "no_angle.sparks" with no place, "no_enemies.spells" off a stack); the caster walks there (FUN_00867720) and sprays.
@@ -2414,7 +2621,6 @@ namespace Game
         // FUN_0056EF40: the blow begins (the acting stack in its place).
         // C10a: the movement points the attacker spent walking up (battlefield +0x314: charging, first strike) and where it
         // stood before (Strike and Return goes back there, FUN_0056EBC0).
-        int32_t attackMoved = 0;
         CombatTurns::Cell attackStart{ -1, -1 };
         const auto startExchange = [&]( const int32_t target, const uint32_t now ) {
             const CombatArmies::Figure & self = scene.armies.figures[static_cast<size_t>( acting )];
@@ -2464,6 +2670,8 @@ namespace Game
                 endTurn( now );
         };
         const auto finishExchange = [&]( const uint32_t now ) {
+            if ( gateBlowDamage >= 0 )
+                landGateBlow( now ); // C16b: a swing without a key frame lands as it ends
             scene.missiles.clear();
             for ( size_t i = exchangeLogged; i < exchange.log().size(); ++i )
                 std::cout << "  " << exchange.log()[i] << std::endl;
@@ -2534,10 +2742,43 @@ namespace Game
             }
             afterBlows( now );
         };
-        // C13a (COMBAT.md 26): the computer's turn for the acting stack. 🟡 NOT heroes4.exe's scoring (its actions - melee, move, ranged single / area, wait, defend,
-        // spell - are scored in combat_ai.cpp, not traced yet): a simple rule of the same shape - a shooter shoots the target it hurts most, else the stack strikes the
-        // enemy that is worth most to hurt (the damage it would do, less what it takes back) from the nearest place it can reach, else it walks towards the nearest
-        // enemy, else it defends. The same turn is Auto Combat's (C14).
+        // C13c (AI.md 3n): FUN_005E2060 for the played side while Auto Combat plays it - once a battle, when the computer's rule would give
+        // up (CombatAi::givesUp), it suggests it: suggest_surrender.misc (%surrender_cost, %town_name) when surrender is possible; refused or
+        // impossible, suggest_retreat_after_refusal.misc / suggest_retreat.misc (%town_name) when retreat is. 1 retreat, 2 surrender, 0 go on.
+        // 🟡 A computer player's own retreat / surrender (request_surrender.misc, forced_surrender.combat) comes with the enemy heroes (C17).
+        bool giveUpAsked = false;
+        const auto suggestGiveUp = [&]() -> int32_t {
+            if ( quick || !autoCombat || giveUpAsked || acting < 0 )
+                return 0;
+            const CombatArmies::Figure & self = scene.armies.figures[static_cast<size_t>( acting )];
+            if ( self.side != 0 || scene.armies.sides[0].computer
+                 || !CombatAi::givesUp( scene.armies, scene.obstacleList, static_cast<size_t>( acting ), scene.blows, false ) )
+                return 0;
+            giveUpAsked = true;
+            const Game::CombatArmy & side = scene.armies.sides[0];
+            const bool hero = std::any_of( scene.armies.figures.begin(), scene.armies.figures.end(),
+                                           []( const CombatArmies::Figure & f ) { return f.side == 0 && f.stack.hero && CombatTurns::alive( f ); } );
+            const int32_t cost = surrenderCost( scene.armies, 0 );
+            const bool canSurrender = scene.armies.sides[1].player < 6 && !side.retreatTown.empty() && cost <= side.gold;
+            const bool canRetreat = hero && !side.retreatTown.empty();
+            const auto ask = [&]( const char * key ) {
+                const std::string question
+                    = replaceAll( replaceAll( Game::Town::stringsText( key ), "%surrender_cost", std::to_string( cost ) ), "%town_name", side.retreatTown );
+                std::cout << "  Suggestion: " << question << std::endl;
+                const bool yes = std::getenv( "H4_AUTO_YES" ) != nullptr || Game::askAdventureQuestion( "", question );
+                std::cout << "  " << key << ( yes ? ": yes" : ": no" ) << std::endl;
+                return yes;
+            };
+            std::cout << "  the computer would give up (surrender " << ( canSurrender ? "possible" : "impossible" ) << ", retreat "
+                      << ( canRetreat ? "possible" : "impossible" ) << ")" << std::endl;
+            if ( canSurrender && ask( "suggest_surrender.misc" ) )
+                return 2;
+            if ( canRetreat && ask( canSurrender ? "suggest_retreat_after_refusal.misc" : "suggest_retreat.misc" ) )
+                return 1;
+            return 0;
+        };
+        // C13a / C13b (COMBAT.md 26, AI.md 3): the computer's turn for the acting stack - heroes4.exe's battle AI (FUN_00573EF0 -> FUN_005E0F00),
+        // CombatAi::choose. The same turn is Auto Combat's (C14).
         const auto autoTurn = [&]( const uint32_t now ) {
             if ( acting < 0 )
                 return;
@@ -2567,96 +2808,50 @@ namespace Game
                 endTurn( now );
                 return;
             }
-            // What a creature's hit point is worth: its experience value over its hit points (a hero: (level + 1) x 100 over its own).
-            const auto pointWorth = []( const CombatArmies::Figure & figure ) {
-                CombatMelee::Numbers numbers;
-                if ( !CombatMelee::numbers( figure, numbers ) )
-                    return 0.0;
-                const double strength = figure.stack.hero ? ( std::max( figure.stack.level, 1 ) + 1 ) * 100.0 : static_cast<double>( AdvActor::creatureStrength( figure.stack.creature ) );
-                return strength / std::max( 1, numbers.hitPoints );
-            };
-            const auto blowWorth = [&]( const CombatArmies::Figure & attacker, const CombatArmies::Figure & target, const bool ranged ) {
-                const auto [least, most] = CombatMelee::estimate( attacker, target );
-                const double damage = ( least + most ) / 2.0 * CombatMelee::attackCount( attacker, ranged );
-                return std::min( damage, static_cast<double>( CombatMelee::totalHitPoints( target ) ) ) * pointWorth( target );
-            };
-            // A shooter shoots the target it hurts most.
-            if ( CombatMelee::canShoot( scene.armies, me ) ) {
-                size_t best = enemies.front();
-                double bestWorth = -1;
-                for ( const size_t enemy : enemies ) {
-                    const double worth = blowWorth( self, scene.armies.figures[enemy], true );
-                    if ( worth > bestWorth ) {
-                        bestWorth = worth;
-                        best = enemy;
-                    }
-                }
-                std::cout << "  the computer shoots defender/attacker slot " << scene.armies.figures[best].slot << std::endl;
-                startShot( static_cast<int32_t>( best ), now );
+            // C13b (AI.md 3): heroes4.exe's scoring (combat_ai.cpp, CombatAi::choose) picks melee, walking towards an enemy, a shot,
+            // waiting or defending.
+            const CombatAi::Decision decision = CombatAi::choose( scene.armies, scene.obstacleList, me, scene.blows );
+            std::cout << "  the computer " << decision.why << std::endl;
+            switch ( decision.kind ) {
+            case CombatAi::Decision::Kind::SHOOT:
+                startShot( decision.target, now );
                 return;
-            }
-            // Melee: the best target with a place it strikes from this turn.
-            int32_t target = -1;
-            CombatMelee::Place strike;
-            double bestWorth = 0;
-            for ( const size_t enemy : enemies ) {
-                const std::vector<CombatMelee::Place> places = CombatMelee::places( scene.armies, scene.reach, enemy, false );
-                if ( places.empty() )
-                    continue;
-                const CombatArmies::Figure & other = scene.armies.figures[enemy];
-                double worth = blowWorth( self, other, false );
-                if ( !CombatMelee::hasAbility( self, "no_retaliation" ) )
-                    worth -= 0.7 * blowWorth( other, self, false );
-                if ( target < 0 || worth > bestWorth ) {
-                    target = static_cast<int32_t>( enemy );
-                    bestWorth = worth;
-                    strike = *std::min_element( places.begin(), places.end(), []( const CombatMelee::Place & a, const CombatMelee::Place & b ) { return a.cost < b.cost; } );
-                }
-            }
-            if ( target >= 0 ) {
+            case CombatAi::Decision::Kind::MELEE: {
+                const CombatMelee::Place & strike = decision.place;
                 attackMoved = static_cast<int32_t>( scene.reach.cost[static_cast<size_t>( CombatTurns::cellIndex( strike.row, strike.col ) )] );
                 attackStart = { self.row, self.col };
                 std::vector<CombatTurns::Cell> path = scene.reach.path( strike.row, strike.col );
-                std::cout << "  the computer attacks slot " << scene.armies.figures[static_cast<size_t>( target )].slot << " from " << strike.row << "," << strike.col << " ("
-                          << ( path.size() > 0 ? path.size() - 1 : 0 ) << " steps)" << std::endl;
                 if ( path.size() > 1 ) {
                     CombatEffects::release( scene.armies, me );
                     walk = CombatTurns::Walk( scene.armies, me, std::move( path ), now );
                     scene.reach = CombatTurns::Reach{};
-                    attackTarget = target;
+                    attackTarget = decision.target;
                 }
                 else {
-                    startExchange( target, now );
+                    startExchange( decision.target, now );
                 }
                 return;
             }
-            // Nothing to strike now: towards the nearest enemy (the place it reaches soonest to strike one from).
-            int32_t headTurns = -1;
-            int32_t headCost = 0;
-            CombatTurns::Cell headFor{ -1, -1 };
-            for ( const size_t enemy : enemies ) {
-                for ( const CombatMelee::Place & place : CombatMelee::places( scene.armies, scene.reach, enemy, true ) ) {
-                    const int32_t turns = scene.reach.turnsTo( place.row, place.col );
-                    if ( turns < 0 )
-                        continue;
-                    if ( headTurns < 0 || turns < headTurns || ( turns == headTurns && static_cast<int32_t>( place.cost ) < headCost ) ) {
-                        headTurns = turns;
-                        headCost = static_cast<int32_t>( place.cost );
-                        headFor = { place.row, place.col };
-                    }
-                }
-            }
-            if ( headFor.first >= 0 ) {
-                std::vector<CombatTurns::Cell> path = scene.reach.thisTurn( headFor.first, headFor.second );
+            case CombatAi::Decision::Kind::MOVE: {
+                std::vector<CombatTurns::Cell> path = scene.reach.thisTurn( decision.row, decision.col );
                 if ( path.size() > 1 ) {
-                    std::cout << "  the computer heads for " << headFor.first << "," << headFor.second << " (" << path.size() - 1 << " steps, " << headTurns << " turns)" << std::endl;
                     CombatEffects::release( scene.armies, me );
                     walk = CombatTurns::Walk( scene.armies, me, std::move( path ), now );
                     scene.reach = CombatTurns::Reach{};
                     return;
                 }
+                break;
             }
-            std::cout << "  the computer defends" << std::endl;
+            case CombatAi::Decision::Kind::WAIT:
+                // FUN_00572EA0, as the panel's Wait.
+                postMessage( acting, "combat_action.wait", now );
+                self.waited = true;
+                scene.reach = CombatTurns::Reach{};
+                startTurn( now );
+                return;
+            case CombatAi::Decision::Kind::DEFEND:
+                break;
+            }
             self.defending = true;
             endTurn( now );
         };
@@ -2671,7 +2866,16 @@ namespace Game
                 power = value;
         if ( power == 0 && info.damage ) // (a spell the hero was not given, headless casts): the spell's power at the hero's level
             power = Game::Spells::power( castingSpell, std::max( caster.stack.level, 1 ), 100 );
-        caster.stack.spellPoints = std::max( 0, caster.stack.spellPoints - combatCost( caster, castingSpell ) );
+        // FUN_00612290: a spell from an item is paid by the item - a potion leaves the backpack - else by the spell points.
+        const auto potion = std::find_if( caster.stack.potions.begin(), caster.stack.potions.end(), [&]( const auto & p ) { return p.second == castingSpell; } );
+        if ( castingPotion && potion != caster.stack.potions.end() ) {
+            std::cout << "  drinks " << potion->first << std::endl;
+            caster.stack.potionsDrunk.push_back( potion->first );
+            caster.stack.potions.erase( potion );
+        }
+        else
+            caster.stack.spellPoints = std::max( 0, caster.stack.spellPoints - combatCost( caster, castingSpell ) );
+        castingPotion = false;
         bool resisted = false;
         const bool takes = CombatEffects::takesHold( caster, target, castingSpell, scene.blows, &resisted );
         std::cout << "  " << info.name << " on " << ( target.side == 0 ? "attacker" : "defender" ) << " slot " << target.slot << ( takes ? "" : ": resisted" ) << " (power " << power
@@ -2741,6 +2945,8 @@ namespace Game
         }
         else if ( takes ) {
             CombatEffects::add( target, castingSpell, target.active, power );
+            if ( std::getenv( "H4_COMBAT_SHOT" ) != nullptr )
+                std::cout << "  now luck " << CombatTurns::luck( target ) << " morale " << CombatTurns::morale( target ) << std::endl;
             if ( const SpellArt * art = spellArtOf( castingSpell ) )
                 playingSpells.push_back( { picked, art, now } );
         }
@@ -3349,6 +3555,11 @@ namespace Game
                 wanted = std::string( "melee." ) + CombatMelee::cursorDirection( strike->angle );
                 layer = std::to_string( std::max( scene.reach.turnsTo( strike->row, strike->col ), 1 ) );
             }
+            else if ( const CombatMelee::Place * blow = gatePlace( mouse ) ) {
+                // C16b: the gate is struck like a stack - the sword the way of the blow (heroes4.exe never loads cursor.combat.attack_gate).
+                wanted = std::string( "melee." ) + CombatMelee::cursorDirection( blow->angle );
+                layer = std::to_string( std::max( scene.reach.turnsTo( blow->row, blow->col ), 1 ) );
+            }
             else if ( !walk.active() && !exchange.active() && scene.reach.figure >= 0 && hovered < 0 ) {
                 // FUN_005718A0 / FUN_005715E0: walk, fly or teleport, the layer the turns it takes.
                 const CombatTurns::Cell place = hoveredPlace( mouse );
@@ -3646,13 +3857,18 @@ namespace Game
                             }
                         }
             }
-            // C10f: H4_COMBAT_LOSE=<side>,<slot>,<n> takes n creatures off the stack first (its starting count stays).
+            // C10f: H4_COMBAT_LOSE=<side>,<slot>,<n>[;<side>,<slot>,<n>...] takes n creatures off the stack first (its starting count stays).
             if ( const char * value = std::getenv( "H4_COMBAT_LOSE" ) ) {
-                int32_t side = -1, slot = -1, lost = 0;
-                std::sscanf( value, "%d,%d,%d", &side, &slot, &lost );
-                for ( CombatArmies::Figure & figure : scene.armies.figures )
-                    if ( figure.side == side && figure.slot == slot )
-                        figure.stack.count = std::max( 1, figure.stack.count - lost );
+                for ( const char * at = value; at != nullptr && *at != '\0'; ) {
+                    int32_t side = -1, slot = -1, lost = 0;
+                    std::sscanf( at, "%d,%d,%d", &side, &slot, &lost );
+                    for ( CombatArmies::Figure & figure : scene.armies.figures )
+                        if ( figure.side == side && figure.slot == slot )
+                            figure.stack.count = std::max( 1, figure.stack.count - lost );
+                    at = std::strchr( at, ';' );
+                    if ( at != nullptr )
+                        ++at;
+                }
             }
             // C12c: H4_COMBAT_LEAVE=retreat|surrender leaves the battle that way: the results dialog is saved as <shot>.results.bmp and the outcome returned.
             if ( const char * how = std::getenv( "H4_COMBAT_LEAVE" ) ) {
@@ -3747,6 +3963,7 @@ namespace Game
                     if ( scene.armies.figures[i].side == side && scene.armies.figures[i].slot == slot )
                         picked = static_cast<int32_t>( i );
                 castingSpell = spell;
+                castingPotion = std::getenv( "H4_COMBAT_DRINK" ) != nullptr; // L3 headless: with H4_COMBAT_DRINK=1 the cast is a potion of the hero's drunk
                 if ( picked >= 0 && acting >= 0 )
                     std::cout << "  target check: " << spellTargetCheck( spell, static_cast<size_t>( picked ) ).second << std::endl;
                 // S4d: Sparks at that stack - from the place nearest its centre the hero reaches, put there at once (the walk skipped).
@@ -3837,6 +4054,21 @@ namespace Game
                 }
             }
             // C13a headless: H4_COMBAT_AIRUN=<turns> lets the computer's rule play both sides for that many stack turns (animations skipped) and lists the stacks.
+            // C13c headless: H4_COMBAT_GIVEUP=1 turns Auto Combat on and asks the give-up test for the acting stack (H4_AUTO_YES answers yes).
+            if ( std::getenv( "H4_COMBAT_GIVEUP" ) != nullptr ) {
+                autoCombat = true;
+                const int32_t wasActing = acting;
+                if ( acting >= 0 && scene.armies.figures[static_cast<size_t>( acting )].side != 0 )
+                    for ( size_t i = 0; i < scene.armies.figures.size(); ++i )
+                        if ( scene.armies.figures[i].side == 0 && CombatTurns::alive( scene.armies.figures[i] ) ) {
+                            acting = static_cast<int32_t>( i );
+                            break;
+                        }
+                const int32_t leave = suggestGiveUp();
+                std::cout << "Give up: " << ( leave == 1 ? "retreats" : leave == 2 ? "surrenders" : "fights on" ) << std::endl;
+                acting = wasActing;
+                autoCombat = false;
+            }
             if ( const char * runs = std::getenv( "H4_COMBAT_AIRUN" ) ) {
                 const uint32_t t = simulate( std::atoi( runs ) );
                 std::cout << "After " << runs << " turns:" << std::endl;
@@ -3964,6 +4196,114 @@ namespace Game
                     draw( t );
                     engine4heroes::save( display, std::string( shot ) + ".shot.bmp" );
                 }
+            }
+            // C16b: H4_COMBAT_GATE=<blows>: the first stack of the played side that fights strikes the castle gate that many times (brought
+            // before it for the check, a blow a turn); <shot>.gate<n>.bmp after each blow (the fall played out).
+            if ( const char * gateTest = std::getenv( "H4_COMBAT_GATE" ); gateTest != nullptr && acting >= 0 && scene.gate.exists() ) {
+                uint32_t t = 0;
+                // The wall between an attacker just outside it and a defender just inside (FUN_00570350) and the blows' estimates both ways.
+                {
+                    int32_t a = -1, d = -1;
+                    for ( size_t i = 0; i < scene.armies.figures.size(); ++i ) {
+                        const CombatArmies::Figure & f = scene.armies.figures[i];
+                        if ( f.side == 0 && a < 0 && !f.stack.hero && CombatMelee::fights( f ) )
+                            a = static_cast<int32_t>( i );
+                        if ( f.side == 1 && d < 0 && CombatMelee::fights( f ) )
+                            d = static_cast<int32_t>( i );
+                    }
+                    if ( a >= 0 && d >= 0 ) {
+                        CombatArmies::Armies probe = scene.armies;
+                        CombatArmies::Figure & af = probe.figures[static_cast<size_t>( a )];
+                        CombatArmies::Figure & df = probe.figures[static_cast<size_t>( d )];
+                        af.row = scene.field.castle.row;
+                        af.col = 30;
+                        df.row = scene.field.castle.row - 3 - df.size;
+                        df.col = 30;
+                        const auto centreOf = []( const CombatArmies::Figure & f ) { return std::make_pair( f.positionX() + f.size * 8, f.positionY() + f.size * 8 ); };
+                        const auto [ax, ay] = centreOf( af );
+                        const auto [dx, dy] = centreOf( df );
+                        const auto [aLow, aHigh] = CombatMelee::estimate( af, df );
+                        const auto [dLow, dHigh] = CombatMelee::estimate( df, af );
+                        std::cout << "Wall test: factor " << CombatSiege::wallFactor() << "; attacker in -> " << CombatSiege::wallBetween( ax, ay, dx, dy ) << " "
+                                  << aLow << "-" << aHigh << ", defender out -> " << CombatSiege::wallBetween( dx, dy, ax, ay ) << " " << dLow << "-" << dHigh << std::endl;
+                        df.row = 64; // the same two side by side in the open, no wall
+                        af.row = df.row + df.size + 1;
+                        const auto [fLow, fHigh] = CombatMelee::estimate( af, df );
+                        const auto [gLow, gHigh] = CombatMelee::estimate( df, af );
+                        std::cout << "Wall test: without the wall " << fLow << "-" << fHigh << " and " << gLow << "-" << gHigh << std::endl;
+                    }
+                }
+                for ( size_t i = 0; i < scene.armies.figures.size(); ++i )
+                    if ( scene.armies.figures[i].side == 0 && CombatTurns::alive( scene.armies.figures[i] ) && !CombatTurns::flies( scene.armies.figures[i] ) ) {
+                        const CombatTurns::Reach before = CombatTurns::search( scene.armies, i, scene.obstacleList );
+                        int32_t inside = 0;
+                        for ( int32_t r = 0; r < scene.field.castle.row - 4; ++r )
+                            for ( int32_t c = 0; c < 102; ++c )
+                                inside += before.reachableLater( r, c ) ? 1 : 0;
+                        std::cout << "Gate test: before, attacker slot " << scene.armies.figures[i].slot << " reaches " << inside << " places inside the walls" << std::endl;
+                        break;
+                    }
+                for ( int32_t blow = 1; blow <= std::atoi( gateTest ) && !scene.gate.destroyed(); ++blow ) {
+                    for ( int32_t guard = 0; guard < 40 && acting >= 0; ++guard ) {
+                        const CombatArmies::Figure & figure = scene.armies.figures[static_cast<size_t>( acting )];
+                        if ( !scene.armies.sides[static_cast<size_t>( figure.side )].computer && CombatMelee::fights( figure ) )
+                            break;
+                        endTurn( t );
+                    }
+                    if ( acting < 0 )
+                        break;
+                    CombatArmies::Figure & self = scene.armies.figures[static_cast<size_t>( acting )];
+                    const auto [cx, cy] = gateCentre();
+                    self.row = cx / 16 + 4;
+                    self.col = cy / 16 - ( self.size - 1 ) / 2;
+                    scene.reach = CombatTurns::search( scene.armies, static_cast<size_t>( acting ), scene.obstacleList );
+                    const std::vector<CombatMelee::Place> places
+                        = CombatMelee::gatePlaces( scene.armies, scene.reach, scene.obstacleList[static_cast<size_t>( scene.gate.obstacle )] );
+                    const CombatMelee::Place * chosen = places.empty() ? nullptr : &places.front();
+                    for ( const CombatMelee::Place & place : places )
+                        if ( place.cost < chosen->cost )
+                            chosen = &place;
+                    std::cout << "Gate test blow " << blow << ": " << places.size() << " places" << std::endl;
+                    if ( chosen == nullptr )
+                        break;
+                    self.row = chosen->row;
+                    self.col = chosen->col;
+                    startGateBlow( chosen->angle, t );
+                    while ( exchange.update( scene.armies, t ) ) {
+                        if ( gateBlowDamage >= 0 && t >= exchange.swingKey() )
+                            landGateBlow( t );
+                        t += 20;
+                    }
+                    finishExchange( t );
+                    while ( scene.gate.mode != 0 ) {
+                        const AdvObject::Model * art = CombatObstacles::objectModel( scene.obstacleList[static_cast<size_t>( scene.gate.obstacle )].resource );
+                        CombatSiege::animateGate( scene.gate, scene.gateFrames, CombatTurns::frameMs( art != nullptr && art->animationSpeed > 0 ? art->animationSpeed : 10 ), t );
+                        showGate( false );
+                        t += 20;
+                    }
+                    ground = scene.render( t );
+                    draw( t );
+                    engine4heroes::save( display, std::string( shot ) + ".gate" + std::to_string( blow ) + ".bmp" );
+                }
+                std::cout << "Gate test: " << scene.gate.damage << " of " << scene.gate.hitPoints << " damage, " << ( scene.gate.destroyed() ? "destroyed" : "standing" )
+                          << std::endl;
+                // The others stood before the gate for their blows: back to the attacker's ground for the check.
+                for ( size_t k = 0, moved = 0; k < scene.armies.figures.size(); ++k )
+                    if ( scene.armies.figures[k].side == 0 && k != static_cast<size_t>( std::max( acting, 0 ) ) ) {
+                        scene.armies.figures[k].row = 80;
+                        scene.armies.figures[k].col = 45 + static_cast<int32_t>( moved++ ) * 9;
+                    }
+                CombatTurns::Reach through;
+                for ( size_t i = 0; i < scene.armies.figures.size(); ++i )
+                    if ( scene.armies.figures[i].side == 0 && CombatTurns::alive( scene.armies.figures[i] ) && !CombatTurns::flies( scene.armies.figures[i] ) ) {
+                        through = CombatTurns::search( scene.armies, i, scene.obstacleList );
+                        int32_t inside = 0;
+                        for ( int32_t r = 0; r < scene.field.castle.row - 4; ++r )
+                            for ( int32_t c = 0; c < 102; ++c )
+                                inside += through.reachableLater( r, c ) ? 1 : 0;
+                        std::cout << "  attacker slot " << scene.armies.figures[i].slot << " reaches " << inside << " places inside the walls" << std::endl;
+                        break;
+                    }
             }
             // H4_COMBAT_ATTACK=<enemy slot>[,<angle>[,<count>]]: the first stack of the played side that fights strikes that
             // enemy - brought in front of it for the check - from the place nearest the angle (12g); the screen is
@@ -4204,10 +4544,29 @@ namespace Game
                         entry.castable = castableSpell( spell ) && entry.cost <= caster.stack.spellPoints;
                         book.spells.push_back( std::move( entry ) );
                     }
+                    // L3, FUN_0086A3B0 -> FUN_0086D9F0: then the backpack's potions whose spell is a combat one, one entry a spell with their
+                    // count ("1 potion" / "<n> potions"), castable without points (FUN_0086E5F0: the cost 0 against the charges).
+                    for ( const auto & [artifact, spell] : caster.stack.potions ) {
+                        if ( !Game::Spells::info( spell ).combat )
+                            continue;
+                        const auto same = std::find_if( book.spells.begin(), book.spells.end(), [spell = spell]( const Game::SpellBookSpell & s ) { return s.potions > 0 && s.spell == spell; } );
+                        if ( same != book.spells.end() ) {
+                            ++same->potions;
+                            continue;
+                        }
+                        Game::SpellBookSpell entry;
+                        entry.spell = spell;
+                        entry.artifact = artifact;
+                        entry.potions = 1;
+                        entry.line = Game::Spells::info( spell ).name;
+                        entry.castable = castableSpell( spell );
+                        book.spells.push_back( std::move( entry ) );
+                    }
                     draw( now );
                     display.render();
                     Cursor::Get().SetThemes( Cursor::POINTER, true );
                     const int32_t spell = Game::showSpellBook( book );
+                    castingPotion = book.picked >= 0 && book.spells[static_cast<size_t>( book.picked )].potions > 0;
                     shownCursor.clear();
                     if ( spell >= 0 && armySpell( spell ) ) {
                         // S4: an army spell has no target to aim; it is cast at once.
@@ -4376,6 +4735,25 @@ namespace Game
                     }
                     changed = true;
                 }
+                else if ( const CombatMelee::Place * blow = gatePlace( events.getMouseCursorPos() ) ) {
+                    // C16b: the gate - walk up (as far as this turn goes when it is further) and strike it.
+                    const bool later = scene.reach.turnsTo( blow->row, blow->col ) > 1;
+                    attackMoved = static_cast<int32_t>( scene.reach.cost[static_cast<size_t>( CombatTurns::cellIndex( blow->row, blow->col ) )] );
+                    attackStart = { figure.row, figure.col };
+                    std::vector<CombatTurns::Cell> path = later ? scene.reach.thisTurn( blow->row, blow->col ) : scene.reach.path( blow->row, blow->col );
+                    std::cout << "  " << ( later ? "heads for" : "attacks" ) << " the gate from " << blow->row << "," << blow->col << " ("
+                              << CombatMelee::cursorDirection( blow->angle ) << ", " << ( path.size() > 0 ? path.size() - 1 : 0 ) << " steps)" << std::endl;
+                    gateAttackAngle = blow->angle;
+                    if ( path.size() > 1 ) {
+                        CombatEffects::release( scene.armies, static_cast<size_t>( acting ) );
+                        walk = CombatTurns::Walk( scene.armies, static_cast<size_t>( acting ), std::move( path ), now );
+                        scene.reach = CombatTurns::Reach{};
+                        gateAttack = !later;
+                    }
+                    else if ( !later )
+                        startGateBlow( gateAttackAngle, now );
+                    changed = true;
+                }
                 else if ( place.first >= 0 && hovered < 0 && ( place.first != figure.row || place.second != figure.col ) ) {
                     // 10i: a place reached in a later turn - as far along the way as it gets this turn.
                     std::vector<CombatTurns::Cell> path = scene.reach.thisTurn( place.first, place.second );
@@ -4389,9 +4767,46 @@ namespace Game
                     }
                 }
             }
-            if ( walk.active() ) {
+            // C16b (COMBAT.md 30h), FUN_0056BC30: a defender whose way crosses the closed gate waits while it opens (FUN_00577BA0: its open
+            // sound, a frame a tick); FUN_005C06B0 plays the gate's opening, closing or fall.
+            bool gateHolds = false;
+            if ( walk.active() && scene.gate.exists() && !CombatSiege::gateOpen( scene.gate, scene.gateFrames ) ) {
+                const CombatArmies::Figure & walker = scene.armies.figures[static_cast<size_t>( walk.figure() )];
+                if ( walker.side == 1
+                     && std::any_of( walk.path().begin(), walk.path().end(), [&]( const CombatTurns::Cell & cell ) { return onGate( cell.first, cell.second, walker.size ); } ) ) {
+                    if ( scene.gate.mode != 1 ) {
+                        scene.gate.mode = 1;
+                        scene.gate.fromFrame = scene.gate.frame;
+                        scene.gate.modeStart = now;
+                        AudioManager::playSoundResource( CombatSiege::gateSound( scene.gate, "open" ) );
+                        std::cout << "  the gate opens" << std::endl;
+                    }
+                    walk.restart( now );
+                    gateHolds = true;
+                }
+            }
+            if ( scene.gate.exists() && scene.gate.mode != 0 ) {
+                const AdvObject::Model * art = CombatObstacles::objectModel( scene.obstacleList[static_cast<size_t>( scene.gate.obstacle )].resource );
+                const int32_t fps = art != nullptr && art->animationSpeed > 0 ? art->animationSpeed : 10;
+                CombatSiege::animateGate( scene.gate, scene.gateFrames, CombatTurns::frameMs( fps ), now );
+                showGate( false );
+                if ( gateHolds && CombatSiege::gateOpen( scene.gate, scene.gateFrames ) )
+                    walk.restart( now ); // open: the walk begins
+                changed = true;
+            }
+            if ( walk.active() && !gateHolds ) {
                 if ( !walk.update( scene.armies, now ) ) {
                     walk = CombatTurns::Walk{};
+                    // FUN_007DD8D0 -> FUN_00577C30: the walk over, an open gate with no one in it closes.
+                    if ( scene.gate.exists() && !scene.gate.destroyed() && scene.gate.frame > 0 && scene.gate.mode != 2
+                         && std::none_of( scene.armies.figures.begin(), scene.armies.figures.end(), [&]( const CombatArmies::Figure & figure ) {
+                                return CombatTurns::alive( figure ) && onGate( figure.row, figure.col, figure.size );
+                            } ) ) {
+                        scene.gate.mode = 2;
+                        scene.gate.fromFrame = scene.gate.frame;
+                        scene.gate.modeStart = now;
+                        std::cout << "  the gate closes" << std::endl;
+                    }
                     if ( fleeWalk ) {
                         fleeWalk = false;
                         afterBlows( now );
@@ -4400,11 +4815,18 @@ namespace Game
                         castSparks( sparksAngle, now ); // S4d: Sparks once the caster arrives
                     else if ( attackTarget >= 0 )
                         startExchange( attackTarget, now );
+                    else if ( gateAttack )
+                        startGateBlow( gateAttackAngle, now ); // C16b: arrived before the gate
                     else
                         endTurn( now );
                 }
                 changed = true;
             }
+            else if ( gateHolds )
+                changed = true;
+            // C16b: the blow on the gate lands at the swing's key frame.
+            if ( gateBlowDamage >= 0 && exchange.active() && now >= exchange.swingKey() )
+                landGateBlow( now );
             if ( exchange.active() ) {
                 scene.missiles = exchange.missiles( scene.field, now );
                 const bool going = exchange.update( scene.armies, now );
@@ -4447,6 +4869,11 @@ namespace Game
             moraleEvents.clear();
             if ( acting >= 0 && computerUntil != 0 && now >= computerUntil ) {
                 computerUntil = 0;
+                if ( const int32_t leave = suggestGiveUp() ) {
+                    const ResultInfo ended{ leave, scene.armies.sides[0].retreatTown };
+                    showCombatResults( scene.armies, 1, &ended );
+                    return finish( leave == 1 ? CombatOutcome::RETREATED : CombatOutcome::SURRENDERED );
+                }
                 autoTurn( now ); // C13a: the computer acts
                 changed = true;
             }
@@ -4615,5 +5042,36 @@ namespace Game
         Cursor::Get().SetThemes( Cursor::POINTER, true );
         std::cout << "Left the battle (no result yet)" << std::endl;
         return finish( CombatOutcome::LEFT );
+    }
+
+    void playGameOverVideo( const bool won )
+    {
+        auto & display = engine4heroes::Display::instance();
+        auto & events = LocalEvent::Get();
+        std::unique_ptr<Video::Player> player = Video::Player::open( won ? "win_game" : "lose_game" );
+        if ( player == nullptr )
+            return;
+        Video::Speaker speaker;
+        engine4heroes::Image picture;
+        const auto started = std::chrono::steady_clock::now();
+        int32_t due = player->next( picture );
+        speaker.queue( player->takeAudio(), player->audioRate() );
+        engine4heroes::Fill( display, 0, 0, display.width(), display.height(), 0xFF000000u );
+        display.render();
+        while ( events.HandleEvents( true, true ) ) {
+            if ( events.MouseClickLeft() || events.isMouseRightButtonPressed() || events.isKeyPressed( engine4heroes::Key::KEY_ESCAPE )
+                 || events.isKeyPressed( engine4heroes::Key::KEY_ENTER ) || events.isKeyPressed( engine4heroes::Key::KEY_SPACE ) )
+                break;
+            if ( due < 0 )
+                continue; // its last picture stays until a click or a key
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - started ).count();
+            if ( elapsed < due )
+                continue;
+            engine4heroes::Blit( picture, display, ( display.width() - picture.width() ) / 2, ( display.height() - picture.height() ) / 2 );
+            display.render();
+            due = player->next( picture );
+            speaker.queue( player->takeAudio(), player->audioRate() );
+        }
+        speaker.clear();
     }
 }

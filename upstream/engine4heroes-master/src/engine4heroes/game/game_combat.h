@@ -60,6 +60,13 @@ namespace Game
             int32_t creature{ -1 };
             int32_t count{ 0 };
             bool hero{ false };
+            int32_t alignment{ -1 }; // a hero's on the wheel (0 life .. 5 might; a creature's is its table.creatures one)
+            int32_t artifactLuck{ 0 }; // L2: a hero's worn artifacts' luck and morale (effects 0x16 / 0x1B; COMBAT.md 17a)
+            int32_t artifactMorale{ 0 };
+            // L3: a hero's backpack potions (the artifact and its spell, COMBAT.md 17a "Potions"), listed in its spell book and drunk by
+            // casting the spell (no spell points; FUN_00612290 takes the potion out), and the ones drunk in this battle.
+            std::vector<std::pair<std::string, int32_t>> potions;
+            std::vector<std::string> potionsDrunk;
             std::string figure;
             bool ranged{ false }; // a shooter (or a hero): the computer's arrangement puts it behind
             int32_t speed{ 0 }; // table.creatures Speed; a hero 6 + its bonus (COMBAT.md 11a)
@@ -146,6 +153,11 @@ namespace Game
         // K9: each side's ship alignment (Ship::alignment, -1 not aboard), which picks the ship decks (battlefield_preset_map).
         int32_t attackerShip{ -1 };
         int32_t defenderShip{ -1 };
+        // C16a (COMBAT.md 30): a battle against a town (battle +0xC4) - the defender is its garrison - and the town's castle:
+        // its faction (CombatSiege::factionIndex) and level (0 no walls, 1 fort, 2 citadel, 3 castle; battlefield +0x60).
+        bool town{ false };
+        int32_t castleFaction{ -1 };
+        int32_t castleLevel{ 0 };
     };
 
     enum class CombatOutcome
@@ -168,6 +180,7 @@ namespace Game
         std::array<std::array<int32_t, 7>, 2> lost{};
         std::array<std::array<int32_t, 7>, 2> left{};
         std::array<std::array<int32_t, 7>, 2> wounds{}; // A1: the wounds the survivors carry on
+        std::array<std::array<std::vector<std::string>, 7>, 2> potionsDrunk{}; // L3: the potions each hero drank, to leave its backpack
         // C12c: what a surrender cost (gold) and the town the retreating or surrendering army goes to.
         int32_t goldPaid{ 0 };
         std::string town;
@@ -177,4 +190,8 @@ namespace Game
 
     // Opens the battle screen over everything and runs it until it is left.
     CombatOutcome showCombatScreen( const CombatSetup & setup, CombatReport * report = nullptr );
+
+    // M10: the game's end (heroes4.exe t_win_lose_window, FUN_004C5D00 -> FUN_004A3450): bink.win_game or bink.lose_game over a
+    // black screen, centred (its offsets 0x70 / 0x54 at 1024, 0xF0 / 0xD4 at 1280); a click or a key ends it.
+    void playGameOverVideo( bool won );
 }

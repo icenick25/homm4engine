@@ -29,6 +29,15 @@
 // FUN_00522560, after Charm and Diplomacy, asks a human player who attacks wandering creatures (with Quick Combat off) whether to
 // let them run, fight or use quick combat, when the attacker's strength is at least five times theirs. Only the rules are here;
 // the dialog is Game::showEnemyRunsDialog and the map applies the answer.
+namespace Game
+{
+    // The army's alignment morale for a member of alignment `a` (heroes4.exe FUN_00640310 - the map's and the battle's morale - and
+    // FUN_00486820 - the strength; COMBAT.md 17a): 1, plus {0, -1, -2, -5} by the wheel (FUN_0051ECF0: the same, neighbours, might,
+    // across) for every alignment among `alignment` (the members' on the wheel, 0 life .. 5 might, -1 an empty slot), 2 less when
+    // `anyUndead` unless `a` is death (2). An army of one alignment has +1.
+    int32_t alignmentMorale( const std::array<int32_t, 7> & alignment, bool anyUndead, int32_t a );
+}
+
 namespace Game::EnemyRuns
 {
     enum class Answer
