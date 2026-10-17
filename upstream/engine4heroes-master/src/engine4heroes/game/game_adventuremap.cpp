@@ -13540,24 +13540,24 @@ namespace Game
                 return true;
             }
 
-            // The kind of school, by its model ("Skill Enhancer.Magic University").
+            // The kind of school, by its minor type - the key heroes4.exe registers each school class under
+            // (ADVENTURE_MAP.md 51), so an alias model ("skill enhancer.war institute") is the same school.
             struct SchoolKind
             {
-                const char * model;
-                const char * minor; // its rows in table.adventure object
+                const char * minor; // also its rows in table.adventure object
                 uint64_t category;
             };
-            static constexpr std::array<SchoolKind, 8> kinds{ { { "magic university", "magic_university", magicSecondaries },
-                                                                { "war college", "war_college", mightSecondaries },
-                                                                { "school of magic", "school_of_magic", magicPrimaries },
-                                                                { "school of war", "school_of_war", mightPrimaries },
-                                                                { "library", "library", magicPrimaries | magicSecondaries },
-                                                                { "veteran", "war_institute", mightPrimaries | mightSecondaries },
-                                                                { "witch", "witchs_hut", magicPrimaries },
-                                                                { "beastmaster", "beastmasters_hut", mightPrimaries } } };
+            static constexpr std::array<SchoolKind, 8> kinds{ { { "magic_university", magicSecondaries },
+                                                                { "war_college", mightSecondaries },
+                                                                { "school_of_magic", magicPrimaries },
+                                                                { "school_of_war", mightPrimaries },
+                                                                { "library", magicPrimaries | magicSecondaries },
+                                                                { "war_institute", mightPrimaries | mightSecondaries },
+                                                                { "witchs_hut", magicPrimaries },
+                                                                { "beastmasters_hut", mightPrimaries } } };
             const SchoolKind * kind = nullptr;
             for ( const SchoolKind & candidate : kinds )
-                if ( lowerName.find( candidate.model ) != std::string::npos )
+                if ( object.minorType == candidate.minor )
                     kind = &candidate;
             if ( kind == nullptr )
                 return true;
