@@ -3022,16 +3022,14 @@ namespace
                     out += static_cast<char>( std::tolower( c ) );
             return out;
         };
-        // By keyword, else by the table's name without its mastery word ("Basic Melee" -> "Melee").
-        std::string byName = skillDisplayName( skill, 0 );
-        if ( const size_t space = byName.find( ' ' ); space != std::string::npos )
-            byName = byName.substr( space + 1 );
+        // By keyword only: every skill's keyword is a layer in each size, and the display name would
+        // match the wrong one (Combat, keyword "toughness", is named like Melee's layer "Combat").
         const engine4heroes::Sprite * base = nullptr;
         const engine4heroes::Sprite * mark = nullptr;
         static constexpr std::array<const char *, 5> marks{ "", "advanced", "expert", "master", "grandmaster" };
         for ( size_t i = 0; i < names.size() && i < images.size(); ++i ) {
             const std::string name = lower( names[i] );
-            if ( base == nullptr && ( name == lower( skillKeywords[static_cast<size_t>( skill )] ) || name == lower( byName ) ) )
+            if ( base == nullptr && ( name == lower( skillKeywords[static_cast<size_t>( skill )] ) ) )
                 base = &images[i];
             if ( mastery > 0 && mastery <= 4 && name == marks[static_cast<size_t>( mastery )] )
                 mark = &images[i];
@@ -12147,10 +12145,8 @@ namespace Game
             };
             const auto skillStat = [&]( const int32_t skill, const int32_t mastery ) {
                 static constexpr std::array<const char *, 9> trees{ "tactics", "combat", "scouting", "nobility", "life", "order", "death", "chaos", "nature" };
-                std::string image = skillDisplayName( skill, 0 );
-                if ( const size_t space = image.find( ' ' ); space != std::string::npos )
-                    image = image.substr( space + 1 );
-                return Game::AdventureStat{ image, 0, "", skillDisplayName( skill, mastery ),
+                // The icon layer is named by the skill's keyword ("Toughness" is Combat, "Combat" is Melee).
+                return Game::AdventureStat{ skillKeywords[static_cast<size_t>( skill )], 0, "", skillDisplayName( skill, mastery ),
                                             std::string( "layers.icons.skills." ) + trees[static_cast<size_t>( primarySkillOf( skill ) )] + ".52.h4d" };
             };
             // The rolled offer of a school (vtable +0x70, from its mask and the map's allowed skills
@@ -17010,6 +17006,15 @@ namespace Game
                 const size_t rows = ( pack.size() + 1 ) / 2;
                 return rows > 5 ? ( rows - 5 ) * 2 : 0;
             };
+            // The scroll bar: shown only when the backpack holds more than its ten cells (FUN_005362C0: under 11 artifacts it
+            // hides the bar, FUN_0071F490(0), and puts the first row back to 0). Drawn 10 px right of the layout's `Scrollbar`
+            // (554,165 25x270), which leaves its 39 px art over the doll's edge (x 553); there it sits centred in the gap to the
+            // backpack frame (x 595). A deliberate change from heroes4.exe's placement.
+            const auto backpackBar = [&]() {
+                engine4heroes::Rect bar = area( "Scrollbar" );
+                bar.x += 10;
+                return bar;
+            };
             const auto dollSlotArea = [&]( const HeroView & view, const int32_t slot ) -> engine4heroes::Rect {
                 std::string key = Game::Inventory::slotMarker( slot );
                 std::transform( key.begin(), key.end(), key.begin(), []( const unsigned char c ) { return static_cast<char>( std::tolower( c ) ); } );
@@ -17208,8 +17213,9 @@ namespace Game
                     backpackFirst = std::min( backpackFirst, backpackLastFirst( *pack ) );
                     for ( size_t i = 0; i < 10 && backpackFirst + i < pack->size(); ++i )
                         artifactIconIn( ( *pack )[backpackFirst + i], area( ( "backpack " + std::to_string( i + 1 ) + " slot" ).c_str() ) );
-                    drawVerticalScrollbar( display, area( "Scrollbar" ), backpackFirst / 2, backpackLastFirst( *pack ) / 2, backpackScrollArt, backpackScrollNames,
-                                           backpackHeld );
+                    if ( backpackLastFirst( *pack ) > 0 )
+                        drawVerticalScrollbar( display, backpackBar(), backpackFirst / 2, backpackLastFirst( *pack ) / 2, backpackScrollArt, backpackScrollNames,
+                                               backpackHeld );
                 }
                 blitPart( "Portrait_Border" );
                 writeCentred( area( "name_text" ), name, engine4heroes::FontSize::NORMAL );
@@ -17576,9 +17582,9 @@ namespace Game
                     item = "backpack";
                     r = area( ( "backpack " + std::to_string( cell + 1 ) + " slot" ).c_str() );
                 }
-                else if ( area( "Scrollbar" ) & point ) {
+                else if ( backpackLastFirst( *pack ) > 0 && ( backpackBar() & point ) ) {
                     item = "backpack_scroll";
-                    r = area( "Scrollbar" );
+                    r = backpackBar();
                 }
                 else
                     return false;
@@ -17621,14 +17627,14 @@ namespace Game
                     return false;
                 }
                 // The backpack's scroll bar and the wheel over the backpack (a row at a time).
-                const engine4heroes::Rect bar = area( "Scrollbar" );
+                const engine4heroes::Rect bar = backpackBar();
                 const int32_t lastRow = static_cast<int32_t>( backpackLastFirst( *pack ) / 2 );
                 backpackScroll.setGeometry( { bar.x, bar.y, bar.width, 50 }, { bar.x, bar.y + bar.height - 56, bar.width, 56 },
                                             { bar.x, bar.y + 50, bar.width, std::max( 0, bar.height - 106 ) }, 27, true );
                 backpackScroll.setRange( 0, lastRow );
                 backpackScroll.setPage( 5 );
                 backpackScroll.setValue( static_cast<int32_t>( backpackFirst / 2 ) );
-                if ( heldArtifact.empty() || !heldByButton )
+                if ( lastRow > 0 && ( heldArtifact.empty() || !heldByButton ) )
                     backpackScroll.handle( events );
                 int32_t row = backpackScroll.value();
                 const engine4heroes::Rect first = area( "backpack 1 slot" ), last = area( "backpack 10 slot" );
@@ -17643,7 +17649,7 @@ namespace Game
                     backpackHeld = heldArrow;
                     paint();
                 }
-                if ( bar & ( pressed ? point : events.getMouseLeftButtonPressedPos() ) ) {
+                if ( lastRow > 0 && ( bar & ( pressed ? point : events.getMouseLeftButtonPressedPos() ) ) ) {
                     if ( released )
                         events.MouseClickLeft();
                     return buttonDown || released;
