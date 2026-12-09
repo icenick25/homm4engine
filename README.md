@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <b>Version 0.3.22</b> · release candidate in testing · Windows 64-bit · GPLv3
+  <b>Version 0.3.23</b> · release candidate · Windows 64-bit · GPLv3
 </p>
 
 ![The adventure map at 1920x1080](images/adventure-map.jpg)
@@ -129,7 +129,7 @@ The engine contains **none of the game's files**. You need your own copy of Hero
 - In-game **Send Feedback** (a note with a screenshot, the game and the log, straight to the developer) and optional
   crash reports.
 - An **installer** that takes your GOG offline installer and sets up the game and the engine side by side - the original
-  `heroes4.exe` and campaign editor stay as they were - and an **updater** for new releases (both arrive with the public release).
+  `heroes4.exe` and campaign editor stay as they were - and an **updater** that installs new releases.
 - Over 1,400 automated test cases that play maps, battles, spells, saves and whole games headlessly against recorded
   results.
 
@@ -170,7 +170,6 @@ list, please send it with **Send Feedback**.
 - Original Heroes IV saves load only when made by version 3.0; older saves do not load.
 - Engine games cannot be saved back as original `.h4s` files.
 - No network multiplayer: Multiplayer on the main menu says "Work in progress"; hot seat works.
-- The installer and the automatic updater are switched off until the public release.
 - Windows only, and the installer unpacks the English version of the game.
 - Modding (new creatures, spells and artifacts from data files) has not started.
 
@@ -184,23 +183,36 @@ list, please send it with **Send Feedback**.
 
 ## Getting it
 
-The releases are currently shared **with testers only**. Download the latest release's
-`homm4engine-<version>-win64.zip` from the [Releases](../../releases) page, then:
+Download the latest release from the [Releases](../../releases/latest) page. The release page has the full
+instructions; in short:
 
-1. Unzip it into your Heroes of Might and Magic IV folder - the one that holds `Data`, `Maps` and `heroes4.exe` (a GOG copy
-   is often in `C:\GOG Games\Heroes of Might and Magic 4`). Nothing of the original game is replaced.
+**With the installer (GOG edition)** - you need GOG's offline installer of Heroes of Might and Magic IV Complete
+(`setup_heroes_of_might_and_magic_4_complete_....exe` and its `.bin`, from your GOG library's "offline backup game
+installers").
+
+1. Start `homm4engine-<version>-setup.exe`, or drag GOG's setup exe onto it.
+2. Pick a folder for the game - not under `C:\Program Files` - and GOG's setup if it was not found on its own.
+3. The installer unpacks the game from GOG's installer (the original `heroes4.exe` and campaign editor stay playable) and
+   downloads the engine beside it.
+
+**From the zip (any edition)**
+
+1. Unzip `homm4engine-<version>-win64.zip` into your Heroes of Might and Magic IV folder - the one that holds `Data`,
+   `Maps` and `heroes4.exe` (a GOG copy is often in `C:\GOG Games\Heroes of Might and Magic 4`). Nothing of the original
+   game is replaced.
 2. Start `homm4engine.exe`.
 
 If the game folder is under `C:\Program Files`, Windows may not let the engine save there: copy the whole folder somewhere
 you can write to (your Documents, for example).
 
+**Updates** - when a new version is out, the engine offers it on the main menu, and the updater downloads it, checks it
+and puts it in place. Only the engine's own files change, never the game's, your saves or your settings. (Version 0.3.22
+had updates switched off: install 0.3.23 or later once by hand.)
+
 **Where things are kept**
 - Saved games and turn autosaves: the `save` folder beside `homm4engine.exe`.
 - Settings: `%APPDATA%\homm4engine\homm4engine.cfg` - delete it to go back to the defaults.
 - Your original Heroes IV saves (from the game's `games` folder) are listed in the Load window next to the engine's own.
-
-**The installer and updates** - the installer (which unpacks the game from GOG's offline installer and fetches the
-engine) and the automatic updater arrive with the public release. Until then, install each new version from its zip.
 
 **Feedback** - System Menu (or the battle's Options) > **Send Feedback**. Please use it for anything that looks or plays
 wrong.
@@ -212,7 +224,7 @@ release candidate and the computer players.
 
 | | |
 |---|---|
-| **Release 0.3.22** | The release candidate: the full test suite (1,400+ automated cases), long soak runs over eight maps, in-game checks by testers, then the public release with the installer and updater. |
+| **Release candidate** | 0.3.23 is out with the installer and the updater: the full test suite (1,400+ automated cases) passed; in-game checks by testers and their feedback come next. |
 | **Computer players** | Built to play as the original's do, then improved: smarter recruiting, trades, defending towns. Long simulated games and a log of every decision come next. |
 | **Saving in battle** | Saving and loading in the middle of a battle, as the original allows. |
 | **Export to Heroes IV** | Writing an engine game back as an original `.h4s` save. |
