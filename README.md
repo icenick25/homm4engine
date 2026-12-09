@@ -1,127 +1,145 @@
-# HoMM IV Open Engine Workspace
+<p align="center">
+  <img src="images/icon.png" width="128" alt="homm4engine icon">
+</p>
 
-This workspace holds an open-source engine that runs Heroes of Might and Magic IV
-data files. It is a fork of the GPLv3
-[`engine4heroes`](https://github.com/ihhub/engine4heroes) project, extended with
-behavior verified against the original `heroes4.exe` through reverse engineering.
-Decompiler output is used as research evidence only, never as source.
+<h1 align="center">homm4engine</h1>
 
-![The engine running "A Land without a King" at 1280x1024](docs/images/adventure-map.jpg)
+<p align="center">
+  An open-source engine that plays <b>Heroes of Might and Magic IV</b> - with your own copy of the game.<br>
+  Faithful to the original, rebuilt for modern Windows: GPU rendering, 1080p and 1440p, crash reports and in-game feedback.
+</p>
 
-*Version 0.1.5 at 1280x1024 on "A Land without a King", with the hero selected and a
-path planned. Captured with `--shot-map` using user-owned game data.*
+<p align="center">
+  <b>Version 0.3.21</b> · release candidate 0.3.22 in testing · Windows 64-bit · GPLv3
+</p>
 
-## Goals
+![The adventure map at 1920x1080](images/adventure-map.jpg)
 
-1. Reach behavioral compatibility with Heroes IV Complete 3.0 WoW.
-2. Load game data from a user-owned installation; never redistribute Ubisoft/3DO assets.
-3. Decouple logical UI layout from render resolution and support 1080p, 1440p, 4K,
-   ultrawide, window resizing, and UI scaling.
-4. Move rules, creatures, spells, objects, and AI parameters into documented,
-   versioned data definitions.
-5. Add new creatures and improved AI without breaking original campaigns or saves.
+*The adventure map at 1920x1080 ("A Land without a King"): the hero's planned path, the wider map view and the panel from
+the widescreen layouts.*
 
-## Current state (version 0.1.5, 2026-09-25)
+---
 
-The engine builds, starts, and runs a single-hero adventure map on original
-scenarios. It is **not yet a playable game**: combat, the rules around a turn
-(income, growth, levelling), AI opponents, and full save restoration are missing.
+## What it is
 
-### Working
+homm4engine is a new engine for Heroes of Might and Magic IV (Complete: The Gathering Storm and Winds of War, version 3.0).
+It reads the original game's data - maps, art, music, video, campaigns and saves - from an installation you own, and plays
+them with the original rules.
 
-- **Build and runtime.** MSVC 2022 x64 Release/Debug builds of the fork
-  (`homm4engine.exe`); the startup crashes from the upstream 0.0.1 build are fixed.
-- **Assets.** H4R archives, H4D layers/images/animations, tables, `.h4c` scenario
-  maps, terrain rasterisation with patches and vertex lighting, roads, object and
-  actor (hero) models including expansion heroes.
-- **Menus.** Main menu, the New Scenario list with column filters, the scenario
-  setup screen, the Options dialog, and the Load/Save game dialogs.
-- **Adventure map.** Scrolling and smooth panning, follow camera, pathfinding with
-  path arrows, movement points (daily allowance, red arrows, stopping on the last
-  affordable step), day/turn end with the day scroll and hourglass, player flags,
-  the selected-army ring, the army list and army info panel.
-- **Map objects.** Resource pickups, mines and generators, chests, campfires,
-  artifacts, hero boosters, town capture, message dialogs, pickup sounds.
-- **Town screen.** Opened from the map: faction backdrops and menus. Building and
-  recruiting do not work yet.
-- **Audio.** Terrain music with crossfades and ambient sounds.
-- **Saves.** The `.h4s` envelope (see [docs/H4S_SAVE_FORMAT.md](docs/H4S_SAVE_FORMAT.md)),
-  autosave rotation, and manual slots. Engine saves store only the map, seed, turn,
-  and hero position. Original saves are validated but cannot be restored yet.
-- **Diagnostics.** Command-line tools for inspecting resources and maps and for
-  headless rendering (`--list-resources`, `--dump-layers`, `--dump-table`,
-  `--dump-animation`, `--parse-map`, `--render-terrain16`, `--shot-map`, and others;
-  see `main()` in `src/engine4heroes/game/engine4heroes.cpp`).
+The rules come from careful study of how the original `heroes4.exe` behaves: every system is traced, written down and
+then rebuilt and tested against it. Where the engine deliberately does something differently from the original (a few
+readability and comfort changes), it says so.
 
-### Not started
+The engine contains **none of the game's files**. You need your own copy of Heroes of Might and Magic IV - for example the
+[GOG edition](https://www.gog.com/game/heroes_of_might_and_magic_4_complete).
 
-- Combat (the tactical battle screen and rules).
-- Town economy: building, recruiting, weekly creature growth, daily income.
-- Hero progression: experience, levels, skill effects, spells, artifact bonuses.
-- Multiple players, AI opponents, map scripting/events, victory and loss conditions.
-- Campaigns and multiplayer.
-- Resolution-independent layout (roadmap M2). The UI still uses the original
-  800x600, 1024x768, and 1280x1024 layouts.
-- Automated tests beyond the built-in self-tests (`--save-self-test`,
-  `--terrain-raster-self-test`).
+## Features
 
-## Building
+**The whole game**
+- Adventure map: movement, pathfinding, fog of war, both map levels, ships, gates, portals, the Window of the Magi,
+  every adventure object, guards and patrolling monsters, mines, dwellings, creature banks, graves of fallen heroes.
+- Towns for all six factions: building, recruiting with daily growth, the mage guild, the tavern, the marketplace,
+  caravans, garrisons with heroes, prisons.
+- Battles: the full tactical combat - creature abilities, morale and luck, hero fighters, sieges, every combat spell,
+  Quick Combat, and a combat speed slider with faster settings than the original.
+- Heroes: experience and levels, all skills, every spell on the map and in battle, artifacts, staffs and potions.
+- Map scripting, quests, victory and loss conditions, timed events, month-of-the-creature weeks, the grail.
+- The campaigns and the tutorial, with their cut scenes, prologues and epilogues.
+- Computer players on every difficulty level, and hot-seat games between people at one computer.
+- The Quest Log, the Thieves Guild, trading with allies, Replay Turn, the high scores and the cheat box.
+- Saving and loading, turn autosaves, and **loading your saved games from the original Heroes IV** (`.h4s`).
 
-Requirements: Visual Studio 2022 Build Tools (MSVC v143) and the SDL3 packages
-(SDL3, SDL3_mixer, SDL3_image) in `VisualStudio/packages/sdl3`. Fetch them with
-`tools\fetch-sdl3-packages.ps1`. It takes zlib from the upstream dependency bundle
-that `script\windows\install_packages.bat` downloads, so run that script first.
+**Made for today**
+- A GPU renderer (OpenGL) with smooth scrolling and animation.
+- Screen sizes: 800x600, 1024x768, 1280x1024, 1920x1080 and 2560x1440 (the larger screens use the community's widescreen
+  layouts; 3840x2160 shows the 1920x1080 view scaled up).
+- In-game **Send Feedback** (a note with a screenshot, the game and the log, straight to the developer) and optional
+  crash reports.
+- An installer that takes your GOG offline installer and sets up the game and the engine side by side - the original
+  `heroes4.exe` and campaign editor stay as they were.
 
-The cut scenes of the original game (Bink videos in `movies.h4r`) are decoded with FFmpeg (an LGPL shared build:
-libavformat, libavcodec, libavutil, libswscale, libswresample) in `VisualStudio/packages/ffmpeg`. Fetch it with
-`tools\fetch-ffmpeg-packages.ps1`; the build copies its DLLs next to the exe too.
+<table>
+  <tr>
+    <td><img src="images/battle.jpg" alt="A battle at 1920x1080"></td>
+    <td><img src="images/town-chaos.jpg" alt="The Asylum town screen"></td>
+  </tr>
+  <tr>
+    <td align="center"><i>A battle on snow, at 1920x1080</i></td>
+    <td align="center"><i>A Chaos town (Asylum) with every building</i></td>
+  </tr>
+</table>
 
-```text
-tools\build-upstream-release.cmd   -> upstream\engine4heroes-master\build\x64\Release-SDL3\homm4engine.exe
-tools\build-upstream-debug.cmd     -> Debug build
-```
+## Getting it
 
-The build copies the SDL3 DLLs next to the exe; copy them into the runtime folder too.
+The releases are currently shared **with testers only**. Download the latest release's
+`homm4engine-<version>-win64.zip` from the [Releases](../../releases) page, then:
 
-The runtime folder is `local/patched-runtime/`. Its `DATA` and `MAPS` entries are
-links to the sibling `original game files` directory. Copy each new build there
-(the previous exe is kept as `homm4engine-<version>-<label>.exe`) and launch it
-from that folder.
+1. Unzip it into your Heroes of Might and Magic IV folder - the one that holds `Data`, `Maps` and `heroes4.exe` (a GOG copy
+   is often in `C:\GOG Games\Heroes of Might and Magic 4`). Nothing of the original game is replaced.
+2. Start `homm4engine.exe`.
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for milestones,
-[docs/LAUNCH_BASELINE.md](docs/LAUNCH_BASELINE.md) for the verified runtime state,
-and [docs/CLEAN_ROOM.md](docs/CLEAN_ROOM.md) for the source/asset boundary.
+If the game folder is under `C:\Program Files`, Windows may not let the engine save there: copy the whole folder somewhere
+you can write to (your Documents, for example).
 
-## Directory contract
+**Where things are kept**
+- Saved games and turn autosaves: the `save` folder beside `homm4engine.exe`.
+- Settings: `%APPDATA%\homm4engine\homm4engine.cfg` - delete it to go back to the defaults.
+- Your original Heroes IV saves (from the game's `games` folder) are listed in the Load window next to the engine's own.
 
-```text
-upstream/       engine4heroes fork (GPLv3) - the engine source
-docs/           specifications and verified behavior notes
-tools/          build scripts and independently authored inspection tools
-local/          ignored: runtime, reverse-engineering notes, Ghidra project, dumps
-build/          ignored build output
-```
+**The installer and updates** - the installer (which unpacks the game from GOG's offline installer and fetches the
+engine) and the automatic updater arrive with the public release. Until then, install each new version from its zip.
 
-Reverse-engineering findings about the original game are kept in
-`local/h4-modding-reference/` (ADVENTURE_MAP, UI, TOWN_SCREEN, SKILLS,
-MAP_SCRIPTING, COMBAT, AI). They are not committed.
+**Feedback** - System Menu (or the battle's Options) > **Send Feedback**. Please use it for anything that looks or plays
+wrong.
 
-Do not copy `heroes4.exe`, H4R/H4D archives, maps, music, video, or extracted artwork
-into commits. Developers configure a local game path and the engine reads assets at
-runtime.
+## Status and roadmap
 
-The recommended local layout is:
+The game is playable from start to finish: scenarios, campaigns, battles, towns and saves. The work now is the first
+release candidate and the computer players.
 
-```text
-homm4engine/
-├── open-engine/          this repository
-└── original game files/ user-owned Data and maps directories
-```
+| | |
+|---|---|
+| **Release 0.3.22** | The release candidate: the full test suite (1,400+ automated cases), long soak runs over eight maps, in-game checks by testers, then the public release with the installer and updater. |
+| **Computer players** | Built to play as the original's do, then improved: smarter recruiting, trades, defending towns. Long simulated games and a log of every decision come next. |
+| **Saving in battle** | Saving and loading in the middle of a battle, as the original allows. |
+| **Export to Heroes IV** | Writing an engine game back as an original `.h4s` save. |
+| **Modding** | New creatures, spells and artifacts from data files, without rebuilding the engine. |
 
-## Next milestones
+## Credits
 
-1. One complete turn loop: daily resource income, weekly creature growth, and
-   building and recruiting in towns.
-2. A minimal combat slice: the battle screen, creature stacks, movement, melee and
-   ranged attacks, and results written back to the adventure map.
-3. Save/load that restores the full engine game state.
+**The original game** - Heroes of Might and Magic IV was made by New World Computing and published by The 3DO Company;
+the rights now belong to Ubisoft. Heroes of Might and Magic is a trademark of Ubisoft. This project is not affiliated with
+or endorsed by Ubisoft or 3DO, and distributes none of their files. Please buy the game.
+
+**Projects this engine is built on**
+- [engine4heroes](https://github.com/ihhub/engine4heroes) by ihhub and its contributors (GPLv3) - the engine this one is a
+  fork of: its foundations for reading the game's archives, images and maps made all of this possible.
+- The Heroes IV community's **3.0 patch** and its widescreen layouts (`res_mod.h4r`), which the engine uses for its
+  1920x1080 and 2560x1440 screens.
+- The community **Equilibris** mod, studied as a reference for the original's behaviour.
+
+**Libraries in the release** (each under its own licence, included in the `licenses` folder)
+- [SDL3](https://www.libsdl.org), [SDL3_image](https://github.com/libsdl-org/SDL_image) and
+  [SDL3_mixer](https://github.com/libsdl-org/SDL_mixer) - window, input, rendering, images and sound.
+- The codecs that come with them: libpng, libtiff, libwebp, libavif (with aom and dav1d), libogg and libvorbis, Opus and
+  opusfile, WavPack, libxmp and Game_Music_Emu.
+- [FFmpeg](https://ffmpeg.org) (LGPL build) - plays the original cut scenes.
+- [zlib](https://zlib.net) - the game's compressed archives.
+
+**Tools used to make it**
+- [Claude Code](https://claude.com/claude-code) by Anthropic - the AI coding assistant this engine was developed with.
+- [Ghidra](https://ghidra-sre.org) (NSA) - studying how the original `heroes4.exe` behaves.
+- [Debugging Tools for Windows](https://learn.microsoft.com/windows-hardware/drivers/debugger/) (cdb) - watching the
+  original game and campaign editor run.
+- H4RExplorer and [ILSpy](https://github.com/icsharpcode/ILSpy) - looking inside the game's archives.
+- [Visual Studio 2022](https://visualstudio.microsoft.com) Build Tools (MSVC) - building the engine and the updater.
+- [Inno Setup](https://jrsoftware.org/isinfo.php) - the installer; [innoextract](https://constexpr.org/innoextract/) by
+  Daniel Scharrer - unpacking GOG's installer.
+- [Sentry](https://sentry.io) and sentry-cli - crash reports and in-game feedback.
+- [Git](https://git-scm.com), [GitHub](https://github.com) and the [GitHub CLI](https://cli.github.com); Python for the
+  test-map generators; PowerShell for the test runner and the release scripts.
+
+## Licence
+
+homm4engine is free software under the [GNU General Public License, version 3](LICENSE), like engine4heroes. The source code
+of each release is published with it as a source zip.
