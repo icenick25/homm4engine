@@ -102,7 +102,7 @@ The engine contains **none of the game's files**. You need your own copy of Hero
 > [!WARNING]
 > **The AI is still in development and has a lot of bugs.** Computer players may make poor or strange moves, stall,
 > or behave differently from the original. Games against them are playable, but expect problems - please report what
-> you see with **Send Feedback**.
+> you see with **Send Feedback**. The problems known so far are listed under [Known issues](#known-issues).
 
 - Computer players on every difficulty: exploring, collecting, building, recruiting, trading, fighting, taking towns,
   using spells and artifacts.
@@ -143,6 +143,44 @@ The engine contains **none of the game's files**. You need your own copy of Hero
     <td align="center"><i>A Chaos town (Asylum) with every building</i></td>
   </tr>
 </table>
+
+## Known issues
+
+This is a release candidate: everything below is known and being worked on. If you meet something that is not on the
+list, please send it with **Send Feedback**.
+
+**Computer players (AI)**
+- The AI as a whole is new and largely untested in real games: every part of it (turns, choosing where to go, visiting
+  objects, buying and building, defending towns, caravans, neutral armies, its battles, map scripts in its turn, saving
+  it) is built but still waits to be checked in play. Expect odd moves.
+- Computer heroes are slow to take to the sea: on water maps they may take many days to board a ship, and buying ships
+  at shipyards and Summon Boat are not checked yet.
+- Computer heroes do not cast spells from scrolls or use the spell charges of their artifacts on the map.
+- Computer players' moves in towns (buying creatures, swapping armies between heroes and the garrison, staying home or
+  leaving when a town is threatened) still need checking; heroes may hold a town too long or leave it too early.
+- Victory and loss conditions that name a computer's town, hero or army are not checked yet with the computer playing
+  towards them.
+- The computer's battle tactics (choosing targets, spells, sieges) and the difficulty levels' effect on the AI are not
+  checked yet in real games.
+- Some of the AI's behaviour is still being changed on purpose (planning more carefully on higher difficulties, more
+  scouts early, larger armies on big maps, re-equipping heroes), so how it plays will change between versions.
+
+**Not in this version**
+- No saving in the middle of a battle (the original allows it) - save before or after.
+- Original Heroes IV saves load only when made by version 3.0; older saves do not load.
+- Engine games cannot be saved back as original `.h4s` files.
+- No network multiplayer: Multiplayer on the main menu says "Work in progress"; hot seat works.
+- The installer and the automatic updater are switched off until the public release.
+- Windows only, and the installer unpacks the English version of the game.
+- Modding (new creatures, spells and artifacts from data files) has not started.
+
+**Known problems**
+- At the bottom edge of the map, on raised ground, the cursor may pick the wrong tile or none (the hero and path can show
+  over the empty space below the edge).
+- The screenshot attached by Send Feedback can show an older picture of the map than what is on screen.
+- Campaign saves and caravans on the road in original `.h4s` saves are built but not yet tried on real saves from players.
+- Most of the game has passed its automated tests, but the full in-game check list (about 80 checks over the menus, map,
+  towns, battles, campaigns and saves) is still being played through by testers.
 
 ## Getting it
 
