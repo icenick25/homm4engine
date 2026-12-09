@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <b>Version 0.3.21</b> · release candidate 0.3.22 in testing · Windows 64-bit · GPLv3
+  <b>Version 0.3.22</b> · release candidate in testing · Windows 64-bit · GPLv3
 </p>
 
 ![The adventure map at 1920x1080](images/adventure-map.jpg)
