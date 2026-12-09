@@ -35,28 +35,94 @@ The engine contains **none of the game's files**. You need your own copy of Hero
 
 ## Features
 
-**The whole game**
-- Adventure map: movement, pathfinding, fog of war, both map levels, ships, gates, portals, the Window of the Magi,
-  every adventure object, guards and patrolling monsters, mines, dwellings, creature banks, graves of fallen heroes.
-- Towns for all six factions: building, recruiting with daily growth, the mage guild, the tavern, the marketplace,
-  caravans, garrisons with heroes, prisons.
-- Battles: the full tactical combat - creature abilities, morale and luck, hero fighters, sieges, every combat spell,
-  Quick Combat, and a combat speed slider with faster settings than the original.
-- Heroes: experience and levels, all skills, every spell on the map and in battle, artifacts, staffs and potions.
-- Map scripting, quests, victory and loss conditions, timed events, month-of-the-creature weeks, the grail.
-- The campaigns and the tutorial, with their cut scenes, prologues and epilogues.
-- Computer players on every difficulty level, and hot-seat games between people at one computer.
-- The Quest Log, the Thieves Guild, trading with allies, Replay Turn, the high scores and the cheat box.
-- Saving and loading, turn autosaves, and **loading your saved games from the original Heroes IV** (`.h4s`).
+### The adventure map
+- Movement and pathfinding with the path arrows, movement points and terrain costs, both map levels (surface and
+  underground), ships and boarding, sea and land movement, gates, portals and the Window of the Magi tour.
+- Every adventure object of the original: mines, sawmills and generators, resource piles, chests and campfires,
+  artifacts, shrines and hero boosters, Huts and Eyes of the Magi, observatories, creature dwellings, creature banks,
+  the Coliseum, the tavern, prisons, keymasters and quest gates, garrisons, lighthouses and shipyards.
+- **Fog of war** as the original: the starfield shroud, the half-veiled explored ground, objects remembered as last seen,
+  sight from heroes, towns and shroud removers, Scouting and Stealth (and an option to switch the shroud off).
+- **Guards and wandering monsters**: their zones of control, attacking an army that steps next to them, walking back to
+  their posts, patrols, and "the enemy turns to flee at your approach".
+- **Fallen heroes**: a beaten hero leaves a grave on the map; carry it to a town to raise the hero.
+- **The grail**: the Obelisk puzzle map, digging, and the grail buildings of every faction.
+- The mini-map, View World, the kingdom overview, the town and army lists, the day scroll and hourglass, the month of
+  the creature and the other weekly events, and right-click help and tooltips on everything on the map.
+- Terrain music with crossfades, ambient sounds and the original's sound effects.
 
-**Made for today**
-- A GPU renderer (OpenGL) with smooth scrolling and animation.
-- Screen sizes: 800x600, 1024x768, 1280x1024, 1920x1080 and 2560x1440 (the larger screens use the community's widescreen
-  layouts; 3840x2160 shows the 1920x1080 view scaled up).
+### Towns
+- All six factions (Life, Order, Death, Chaos, Nature, Might) with every building, built one a day with the original
+  requirements and costs.
+- Recruiting, with the creatures' growth every day; the town's garrison and visiting armies, garrison heroes and the
+  governor (Nobility).
+- The Tavern (hiring heroes), the mage guild with its spells and libraries, the marketplace, the equipment shops, the
+  shipyard and the prison.
+- Each faction's own buildings: the Treasury, Seminary and University (learning skills), Skeleton Transformer, Mana
+  Vortex, Creature Portal and the rest.
+- **Caravans** as in the original: sending creatures from dwellings and towns, routes, arrivals and redirects, heroes
+  travelling by caravan.
+- Right-click help on every building, ring and button, and the "Purchase All" summary.
+
+### Battles
+- The full tactical combat: the battlefield from the map's terrain, obstacles, deployment, turn order, movement, melee
+  with all its attack directions and retaliation, shooting with range and obstacle penalties.
+- **Every creature ability**: breath, multi-headed and area attacks, first strike, stone gaze, vampirism, mana leech,
+  terror, binding, hypnotize, teleporting, flying, regeneration, the casters and many more.
+- **Heroes as fighters**: heroes fight, get hit and fall, with their combat skills, Tactics, Leadership, Luck and their
+  artifacts.
+- **Sieges**: walls, gates, archer towers and moats, and bridge and ship battles.
+- **Every combat spell**: single-target, mass, area, field and obstacle spells, summons and raising the dead, Magic
+  Mirror, Smoke, Quicksand, illusions - with their animations and sounds.
+- Morale and luck, retreat and surrender, necromancy, prisoners, booty and creatures joining after the fight.
+- The computer side plays its own battles and decides when to retreat or surrender.
+- **Quick Combat** through the original's battle simulator, Auto Combat, and a combat speed slider with two settings
+  faster than the original's.
+
+### Heroes
+- Experience and levels with the level-up choice, every skill and its effects on the map and in battle (Estates,
+  Mining, Pathfinding, Scouting, Diplomacy, Charm, Summoning, Nobility, Seamanship, the magic schools ...).
+- **Every spell** of the five schools, on the map and in battle, the spell book, scrolls and parchments.
+- **Artifacts**: the 14 equipment slots and backpack, drag and drop between heroes and creatures, every artifact's
+  effect, combined sets and fragments, staffs and wands with their charges.
+- **Potions** (all 22): drunk on the map, drunk or thrown in battle.
+- Morale and luck from every source: alignments, skills, artifacts, potions, buildings and map objects.
+
+### Scenarios and campaigns
+- **Map scripting**: timed, triggered, placed and continuous events, the scripts' commands and conditions, scripted
+  battles, quests and their rewards, custom victory and loss conditions.
+- **The campaigns** of the original, The Gathering Storm and Winds of War: the campaign window, prologues and epilogues
+  with their voices, heroes carried to the next scenario and between campaigns, the campaign score.
+- The **tutorial**, the cut scenes and the intro.
+- The difficulty levels as the original (neutral armies, creature banks, experience), the end-of-game score and the
+  high scores.
+
+### Players
+- **Computer players** on every difficulty: exploring, collecting, building, recruiting, trading, fighting, taking
+  towns, using spells and artifacts - built to play as the original's, then improved (smarter recruiting and town
+  defence on Hard and above).
+- **Hot seat**: several people at one computer, battles between two people included.
+- Teams and allies, trading between allies, the Thieves Guild, the Quest Log and **Replay Turn** (the computers' moves of
+  the last round).
+
+### Saving
+- Saving and loading the whole game, and turn autosaves (this turn and the last).
+- **Loading your saved games from the original Heroes IV** (`.h4s`), campaign saves included - those
+  made by the 3.0 version.
+
+### Made for today
+- A **GPU renderer** (OpenGL) with smooth scrolling and animation.
+- **Screen sizes** 800x600, 1024x768, 1280x1024, 1920x1080 and 2560x1440 - the larger ones from the community's
+  widescreen layouts, with longer lists on the map panel at 1440p; 3840x2160 shows the 1920x1080 view scaled up.
+- Large numbers shortened (1.23M), slightly larger texts where the original's were hard to read, and other small
+  comfort changes - each one listed as a deliberate difference from the original.
+- **The cheat box** (Tab) with all the original's cheats, and a Cheat List on the main menu.
 - In-game **Send Feedback** (a note with a screenshot, the game and the log, straight to the developer) and optional
   crash reports.
-- An installer that takes your GOG offline installer and sets up the game and the engine side by side - the original
-  `heroes4.exe` and campaign editor stay as they were.
+- An **installer** that takes your GOG offline installer and sets up the game and the engine side by side - the original
+  `heroes4.exe` and campaign editor stay as they were - and an **updater** for new releases (both arrive with the public release).
+- Over 1,400 automated test cases that play maps, battles, spells, saves and whole games headlessly against recorded
+  results.
 
 <table>
   <tr>
