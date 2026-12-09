@@ -97,10 +97,19 @@ The engine contains **none of the game's files**. You need your own copy of Hero
 - The difficulty levels as the original (neutral armies, creature banks, experience), the end-of-game score and the
   high scores.
 
+### Computer players (AI)
+
+> [!WARNING]
+> **The AI is still in development and has a lot of bugs.** Computer players may make poor or strange moves, stall,
+> or behave differently from the original. Games against them are playable, but expect problems - please report what
+> you see with **Send Feedback**.
+
+- Computer players on every difficulty: exploring, collecting, building, recruiting, trading, fighting, taking towns,
+  using spells and artifacts.
+- Built first to play as the original's do, then improved: smarter recruiting and town defence on Hard and above.
+- The computer's side in battle: its tactics, spells, retreat and surrender.
+
 ### Players
-- **Computer players** on every difficulty: exploring, collecting, building, recruiting, trading, fighting, taking
-  towns, using spells and artifacts - built to play as the original's, then improved (smarter recruiting and town
-  defence on Hard and above).
 - **Hot seat**: several people at one computer, battles between two people included.
 - Teams and allies, trading between allies, the Thieves Guild, the Quest Log and **Replay Turn** (the computers' moves of
   the last round).
