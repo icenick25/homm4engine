@@ -13,10 +13,6 @@
   <b>Version 0.4.0</b> · release candidate · Windows 64-bit · GPLv3
 </p>
 
-> [!NOTE]
-> **This page describes version 0.4.0.** Its download is not out yet: the [Releases](../../releases/latest) page still has
-> 0.3.23, which has none of what is marked "new in 0.4.0" below.
-
 ![The adventure map at 1920x1080](images/adventure-map.jpg)
 
 *The adventure map at 1920x1080 ("A Land without a King"): the hero's planned path, the wider map view and the panel from
@@ -249,7 +245,7 @@ release candidate and the computer players.
 
 | | |
 |---|---|
-| **Release candidate** | 0.3.23 is out with the installer and the updater; 0.4.0, with the shared saves, is next. In-game checks by testers and their feedback go on. |
+| **Release candidate** | 0.4.0 is out, with one save for both games and saves in battle: the full test suite (1,700+ automated cases) passed. In-game checks by testers and their feedback go on. |
 | **Computer players** | Built to play as the original's do, then improved: smarter recruiting, trades, defending towns. Long simulated games and a log of every decision come next. |
 | **Saves** | Done in 0.4.0: one save for both games, and saving in battle. Left: the few points under [Known issues](#known-issues). |
 | **Modding** | New creatures, spells and artifacts from data files, without rebuilding the engine. |
