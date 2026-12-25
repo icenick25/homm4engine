@@ -10,8 +10,12 @@
 </p>
 
 <p align="center">
-  <b>Version 0.3.23</b> · release candidate · Windows 64-bit · GPLv3
+  <b>Version 0.4.0</b> · release candidate · Windows 64-bit · GPLv3
 </p>
+
+> [!NOTE]
+> **This page describes version 0.4.0.** Its download is not out yet: the [Releases](../../releases/latest) page still has
+> 0.3.23, which has none of what is marked "new in 0.4.0" below.
 
 ![The adventure map at 1920x1080](images/adventure-map.jpg)
 
@@ -116,8 +120,19 @@ The engine contains **none of the game's files**. You need your own copy of Hero
 
 ### Saving
 - Saving and loading the whole game, and turn autosaves (this turn and the last).
-- **Loading your saved games from the original Heroes IV** (`.h4s`), campaign saves included - those
-  made by the 3.0 version.
+- **One save for both games** (new in 0.4.0): every save the engine writes is also an original Heroes IV `.h4s` save. Start
+  a game in the engine and go on in `heroes4.exe`, or the other way round - nothing to export or convert. Single
+  scenarios, long games and the original campaigns, with their towns, heroes, artifacts, quests, scripts, caravans and
+  explored ground.
+- **Saving in the middle of a battle** (new in 0.4.0), as the original allows: field battles, sieges, guarded mines,
+  creature banks, garrisons and the computers' attacks on you. Battle saves work in both games too (see
+  [Known issues](#known-issues) for what does not carry over).
+- **Loading your saved games from the original Heroes IV**, campaign and battle saves included - those made by the 3.0
+  version.
+- When your Heroes IV is in another folder than the engine, a copy of each save goes into its `games` folder, so it is in
+  the original's Load list. A save of the original's own is not overwritten by these copies.
+- How it was checked: 110 games of 28 days, played by the engine on 110 different maps, were opened and saved again by
+  the original `heroes4.exe` with nothing lost.
 
 ### Made for today
 - A **GPU renderer** (OpenGL) with smooth scrolling and animation.
@@ -130,7 +145,7 @@ The engine contains **none of the game's files**. You need your own copy of Hero
   crash reports.
 - An **installer** that takes your GOG offline installer and sets up the game and the engine side by side - the original
   `heroes4.exe` and campaign editor stay as they were - and an **updater** that installs new releases.
-- Over 1,400 automated test cases that play maps, battles, spells, saves and whole games headlessly against recorded
+- Over 1,700 automated test cases that play maps, battles, spells, saves and whole games headlessly against recorded
   results.
 
 <table>
@@ -166,18 +181,27 @@ list, please send it with **Send Feedback**.
   scouts early, larger armies on big maps, re-equipping heroes), so how it plays will change between versions.
 
 **Not in this version**
-- No saving in the middle of a battle (the original allows it) - save before or after.
 - Original Heroes IV saves load only when made by version 3.0; older saves do not load.
-- Engine games cannot be saved back as original `.h4s` files.
 - No network multiplayer: Multiplayer on the main menu says "Work in progress"; hot seat works.
 - Windows only, and the installer unpacks the English version of the game.
 - Modding (new creatures, spells and artifacts from data files) has not started.
+
+**Saves shared with Heroes IV**
+- Quicksand, smoke clouds and binding spells that are active in a battle are not carried over when a battle save moves to
+  the other game; the rest of the battle is.
+- A save made during a Coliseum fight opens in Heroes IV as the game was just before the fight: the original cannot open its
+  own saves made there. The engine opens them with the fight.
+- Saves of campaigns that players made themselves are not supported between the two games yet; the original campaigns are
+  (three of their scenarios are still untested).
+- Random rolls can come out differently after moving a save to the other game.
+- With the engine installed in the Heroes IV folder, both games share one `games` folder: each one's turn autosaves
+  replace the other's.
 
 **Known problems**
 - At the bottom edge of the map, on raised ground, the cursor may pick the wrong tile or none (the hero and path can show
   over the empty space below the edge).
 - The screenshot attached by Send Feedback can show an older picture of the map than what is on screen.
-- Campaign saves and caravans on the road in original `.h4s` saves are built but not yet tried on real saves from players.
+- Campaign saves shared with Heroes IV are tested automatically, but not yet tried on many real saves from players.
 - Most of the game has passed its automated tests, but the full in-game check list (about 80 checks over the menus, map,
   towns, battles, campaigns and saves) is still being played through by testers.
 
@@ -210,7 +234,8 @@ and puts it in place. Only the engine's own files change, never the game's, your
 had updates switched off: install 0.3.23 or later once by hand.)
 
 **Where things are kept**
-- Saved games and turn autosaves: the `save` folder beside `homm4engine.exe`.
+- Saved games and turn autosaves: the `games` folder beside `homm4engine.exe`, named as Heroes IV's own. (Up to 0.3.24 it was
+  `save`; from 0.4.0 the engine moves your saves over by itself.)
 - Settings: `%APPDATA%\homm4engine\homm4engine.cfg` - delete it to go back to the defaults.
 - Your original Heroes IV saves (from the game's `games` folder) are listed in the Load window next to the engine's own.
 
@@ -224,10 +249,9 @@ release candidate and the computer players.
 
 | | |
 |---|---|
-| **Release candidate** | 0.3.23 is out with the installer and the updater: the full test suite (1,400+ automated cases) passed; in-game checks by testers and their feedback come next. |
+| **Release candidate** | 0.3.23 is out with the installer and the updater; 0.4.0, with the shared saves, is next. In-game checks by testers and their feedback go on. |
 | **Computer players** | Built to play as the original's do, then improved: smarter recruiting, trades, defending towns. Long simulated games and a log of every decision come next. |
-| **Saving in battle** | Saving and loading in the middle of a battle, as the original allows. |
-| **Export to Heroes IV** | Writing an engine game back as an original `.h4s` save. |
+| **Saves** | Done in 0.4.0: one save for both games, and saving in battle. Left: the few points under [Known issues](#known-issues). |
 | **Modding** | New creatures, spells and artifacts from data files, without rebuilding the engine. |
 
 ## Credits
